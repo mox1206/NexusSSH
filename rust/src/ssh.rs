@@ -1021,11 +1021,67 @@ async fn wait_for_transport_disconnect(
     }
 }
 
-async fn wait_for_disconnect_cmd(cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PtyWindowSize {
+    cols: u32,
+    rows: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+}
+
+impl PtyWindowSize {
+    fn normalized(cols: u32, rows: u32, pixel_width: u32, pixel_height: u32) -> Self {
+        Self {
+            cols: cols.max(10),
+            rows: rows.max(4),
+            pixel_width,
+            pixel_height,
+        }
+    }
+}
+
+async fn wait_for_disconnect_cmd(
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    latest_size: &mut PtyWindowSize,
+) {
     loop {
         match cmd_rx.recv().await {
             Some(SessionCommand::Disconnect) | None => return,
-            Some(SessionCommand::Write(_)) | Some(SessionCommand::Resize { .. }) => {}
+            Some(SessionCommand::Resize {
+                cols,
+                rows,
+                pixel_width,
+                pixel_height,
+            }) => {
+                *latest_size = PtyWindowSize::normalized(cols, rows, pixel_width, pixel_height);
+            }
+            Some(SessionCommand::Write(_)) => {}
+        }
+    }
+}
+
+/// Drains queued commands before requesting the PTY so any `Resize` emitted by
+/// the UI's first layout frame during SSH handshake is preserved instead of
+/// lost. Returns `true` if a `Disconnect` was already queued.
+fn drain_pending_handshake_cmds(
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    latest_size: &mut PtyWindowSize,
+) -> bool {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(SessionCommand::Disconnect) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                return true;
+            }
+            Ok(SessionCommand::Resize {
+                cols,
+                rows,
+                pixel_width,
+                pixel_height,
+            }) => {
+                *latest_size = PtyWindowSize::normalized(cols, rows, pixel_width, pixel_height);
+            }
+            Ok(SessionCommand::Write(_)) => {}
+            Err(mpsc::error::TryRecvError::Empty) => return false,
         }
     }
 }
@@ -1062,8 +1118,7 @@ pub fn start_session(
         }
     }
 
-    let initial_cols = cols.max(20);
-    let initial_rows = rows.max(8);
+    let mut latest_pty_size = PtyWindowSize::normalized(cols.max(20), rows.max(8), 0, 0);
 
     runtime().spawn(async move {
         emit_status(SessionStatusEvent::Connecting {
@@ -1080,7 +1135,7 @@ pub fn start_session(
                 Some(session_id.clone()),
                 Duration::from_secs(12),
             ) => Some(res),
-            _ = wait_for_disconnect_cmd(&mut cmd_rx) => None,
+            _ = wait_for_disconnect_cmd(&mut cmd_rx, &mut latest_pty_size) => None,
         };
 
         // Wipe authentication secrets from the spawned task stack immediately after handshake
@@ -1125,7 +1180,7 @@ pub fn start_session(
 
         let open_channel_res = tokio::select! {
             res = tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session()) => Some(res),
-            _ = wait_for_disconnect_cmd(&mut cmd_rx) => None,
+            _ = wait_for_disconnect_cmd(&mut cmd_rx, &mut latest_pty_size) => None,
         };
         let mut channel = match open_channel_res {
             None => {
@@ -1166,20 +1221,35 @@ pub fn start_session(
             }
         };
 
+        if drain_pending_handshake_cmds(&mut cmd_rx, &mut latest_pty_size) {
+            cleanup_session(&session_id);
+            drop(handle);
+            emit_status(SessionStatusEvent::Disconnected {
+                session_id,
+                exit_code: None,
+                reason: "已主动断开连接".to_string(),
+            });
+            if !jump_handles.is_empty() {
+                runtime().spawn(disconnect_jump_handles(jump_handles));
+            }
+            return;
+        }
+
+        let requested_pty_size = latest_pty_size;
         let pty_res = tokio::select! {
             res = tokio::time::timeout(
                 Duration::from_secs(10),
                 channel.request_pty(
                     true,
                     "xterm-256color",
-                    initial_cols,
-                    initial_rows,
-                    0,
-                    0,
+                    requested_pty_size.cols,
+                    requested_pty_size.rows,
+                    requested_pty_size.pixel_width,
+                    requested_pty_size.pixel_height,
                     &[],
                 ),
             ) => Some(res),
-            _ = wait_for_disconnect_cmd(&mut cmd_rx) => None,
+            _ = wait_for_disconnect_cmd(&mut cmd_rx, &mut latest_pty_size) => None,
         };
         match pty_res {
             None => {
@@ -1222,7 +1292,7 @@ pub fn start_session(
 
         let shell_res = tokio::select! {
             res = tokio::time::timeout(Duration::from_secs(10), channel.request_shell(true)) => Some(res),
-            _ = wait_for_disconnect_cmd(&mut cmd_rx) => None,
+            _ = wait_for_disconnect_cmd(&mut cmd_rx, &mut latest_pty_size) => None,
         };
         match shell_res {
             None => {
@@ -1261,6 +1331,22 @@ pub fn start_session(
                 }
                 return;
             }
+        }
+
+        // If a Resize arrived while `request_pty` or `request_shell` was in flight,
+        // flush the latest dimensions immediately so remote `$COLUMNS`/`$LINES`
+        // stay in lockstep with the terminal canvas.
+        if latest_pty_size != requested_pty_size && !handle.is_closed() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                channel.window_change(
+                    latest_pty_size.cols,
+                    latest_pty_size.rows,
+                    latest_pty_size.pixel_width,
+                    latest_pty_size.pixel_height,
+                ),
+            )
+            .await;
         }
 
         store::mark_host_connected(&profile.id);

@@ -1421,6 +1421,8 @@ class AppController extends ChangeNotifier {
       controller: TerminalController(),
       utf8ByteSink: _buildUtf8SinkForTerminal(terminal),
     );
+    sessionItem.lastCols = terminal.viewWidth;
+    sessionItem.lastRows = terminal.viewHeight;
 
     _sessions.add(sessionItem);
     _activeSessionId = sessionId;
@@ -1571,15 +1573,27 @@ class AppController extends ChangeNotifier {
 
   /// Called by [TerminalSessionView] immediately after its first layout frame
   /// so pending local PTY sessions spawn with the exact measured grid size
-  /// (even when the measured size happens to equal Terminal's default 80x24).
+  /// (even when the measured size happens to equal Terminal's default 80x24),
+  /// and remote SSH sessions sync if their laid-out grid differs from the
+  /// initially reported size.
   void notifyTerminalViewLaidOut(
     String sessionId, {
     required int cols,
     required int rows,
   }) {
     final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
-    if (item == null || !item.pendingLocalConnect) return;
-    unawaited(_startPendingLocalSession(item, cols, rows));
+    if (item == null) return;
+    if (item.pendingLocalConnect) {
+      unawaited(_startPendingLocalSession(item, cols, rows));
+      return;
+    }
+    if (cols > 0 &&
+        rows > 0 &&
+        (cols != item.lastCols || rows != item.lastRows)) {
+      item.lastCols = cols;
+      item.lastRows = rows;
+      backend.resizeSession(sessionId, cols: cols, rows: rows);
+    }
   }
 
   Future<void> _startPendingLocalSession(
@@ -1621,6 +1635,10 @@ class AppController extends ChangeNotifier {
 
     backend.disconnectSession(sessionId);
     item.resetDecoder(_buildUtf8SinkForTerminal(item.terminal));
+    if (item.terminal.viewWidth > 0 && item.terminal.viewHeight > 0) {
+      item.lastCols = item.terminal.viewWidth;
+      item.lastRows = item.terminal.viewHeight;
+    }
     item.phase = SessionPhase.connecting;
     item.statusMessage = item.isLocal ? '正在重新启动本地终端...' : '正在重新连接...';
     notifyListeners();
@@ -2242,6 +2260,15 @@ class AppController extends ChangeNotifier {
       case SessionPhase.sftpProgress:
         break;
       case SessionPhase.connected:
+        final curCols = item.terminal.viewWidth;
+        final curRows = item.terminal.viewHeight;
+        if (curCols > 0 &&
+            curRows > 0 &&
+            (curCols != item.lastCols || curRows != item.lastRows)) {
+          item.lastCols = curCols;
+          item.lastRows = curRows;
+          backend.resizeSession(item.id, cols: curCols, rows: curRows);
+        }
         if (!item.isLocal) {
           _writeBannerLine(
             item.terminal,

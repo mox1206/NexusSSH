@@ -808,3 +808,181 @@ fn server_eof_without_close_exits_gracefully_without_hanging() {
         elapsed
     );
 }
+
+struct DelayedHandshakeResizeHandler {
+    pty_sizes: Arc<Mutex<Vec<(u32, u32)>>>,
+    window_changes: Arc<Mutex<Vec<(u32, u32)>>>,
+    auth_entered: Arc<tokio::sync::Notify>,
+    pty_entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl server::Handler for DelayedHandshakeResizeHandler {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.auth_entered.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if user == "tester" && password == "s3cr3t!" {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+            })
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.pty_sizes.lock().unwrap().push((col_width, row_height));
+        self.pty_entered.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, CryptoVec::from_slice(b"RESIZE_READY$ "))?;
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        _channel: ChannelId,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.window_changes
+            .lock()
+            .unwrap()
+            .push((col_width, row_height));
+        Ok(())
+    }
+}
+
+#[test]
+fn handshake_and_pty_inflight_resizes_are_not_dropped() {
+    let pty_sizes = Arc::new(Mutex::new(Vec::new()));
+    let window_changes = Arc::new(Mutex::new(Vec::new()));
+    let auth_entered = Arc::new(tokio::sync::Notify::new());
+    let pty_entered = Arc::new(tokio::sync::Notify::new());
+
+    let listener = ssh::runtime()
+        .block_on(TcpListener::bind("127.0.0.1:0"))
+        .expect("bind resize loopback");
+    let port = listener.local_addr().unwrap().port();
+
+    let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("generate ed25519");
+    let mut server_cfg = server::Config::default();
+    server_cfg.auth_rejection_time = Duration::from_millis(20);
+    server_cfg.keys.push(host_key);
+    let server_cfg = Arc::new(server_cfg);
+
+    let pty_sizes_srv = Arc::clone(&pty_sizes);
+    let window_changes_srv = Arc::clone(&window_changes);
+    let auth_entered_srv = Arc::clone(&auth_entered);
+    let pty_entered_srv = Arc::clone(&pty_entered);
+
+    ssh::runtime().spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let cfg = Arc::clone(&server_cfg);
+            let handler = DelayedHandshakeResizeHandler {
+                pty_sizes: pty_sizes_srv,
+                window_changes: window_changes_srv,
+                auth_entered: auth_entered_srv,
+                pty_entered: pty_entered_srv,
+            };
+            tokio::spawn(async move {
+                if let Ok(session) = server::run_stream(cfg, stream, handler).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+
+    ssh::register_sinks(on_test_output, on_test_status, false);
+
+    let sid = "handshake_resize_sess".to_string();
+    let profile = HostProfile {
+        name: "ResizeTest".to_string(),
+        host: "127.0.0.1".to_string(),
+        port,
+        username: "tester".to_string(),
+        auth_method: AuthMethod::Password,
+        password: "s3cr3t!".to_string(),
+        ..Default::default()
+    };
+
+    let auth_wait = ssh::runtime().spawn({
+        let auth_entered = Arc::clone(&auth_entered);
+        let sid = sid.clone();
+        async move {
+            auth_entered.notified().await;
+            // Simulates TerminalView's first layout frame firing onResize during SSH auth
+            ssh::resize_session(&sid, 146, 38, 0, 0).expect("resize during auth");
+        }
+    });
+    let pty_wait = ssh::runtime().spawn({
+        let pty_entered = Arc::clone(&pty_entered);
+        let sid = sid.clone();
+        async move {
+            pty_entered.notified().await;
+            // Simulates another resize arriving while request_pty is still in flight
+            ssh::resize_session(&sid, 162, 44, 0, 0).expect("resize during pty_request");
+        }
+    });
+
+    // Start with default 80x24 before layout completes
+    ssh::start_session(sid.clone(), profile, 80, 24).expect("start resize session");
+
+    ssh::runtime()
+        .block_on(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), auth_wait).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), pty_wait).await;
+        });
+
+    let mut reached_latest = false;
+    for _ in 0..80 {
+        let pty_seen = pty_sizes.lock().unwrap().clone();
+        let wc_seen = window_changes.lock().unwrap().clone();
+        if pty_seen.contains(&(146, 38)) && wc_seen.contains(&(162, 44)) {
+            reached_latest = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    ssh::disconnect_session(&sid).expect("disconnect resize session");
+
+    let pty_seen = pty_sizes.lock().unwrap().clone();
+    let wc_seen = window_changes.lock().unwrap().clone();
+    assert!(
+        reached_latest,
+        "expected remote PTY to receive handshake resize (146x38) and post-pty window_change (162x44), got pty_sizes={pty_seen:?}, window_changes={wc_seen:?}"
+    );
+}

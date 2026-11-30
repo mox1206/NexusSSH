@@ -1,0 +1,288 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_ssh/src/models/ssh_models.dart';
+import 'package:nexus_ssh/src/rust/ssh_bridge.dart';
+import 'package:nexus_ssh/src/state/app_controller.dart';
+
+class _RecordingSshBackend implements SshBackend {
+  final _outputCtrl = StreamController<SessionOutputChunk>.broadcast();
+  final _statusCtrl = StreamController<SessionStatusEvent>.broadcast();
+
+  final List<({String sessionId, int cols, int rows})> connectCalls = [];
+  final List<({String sessionId, int cols, int rows})> resizeCalls = [];
+
+  @override
+  Stream<SessionOutputChunk> get outputStream => _outputCtrl.stream;
+
+  @override
+  Stream<SessionStatusEvent> get statusStream => _statusCtrl.stream;
+
+  void emitStatus(SessionStatusEvent event) {
+    _statusCtrl.add(event);
+  }
+
+  @override
+  Future<List<HostProfile>> init(String dataDir) async => const [];
+
+  @override
+  Future<List<HostProfile>> listHosts() async => const [];
+
+  @override
+  Future<HostProfile> upsertHost(HostProfile profile) async => profile;
+
+  @override
+  Future<bool> deleteHost(String hostId) async => true;
+
+  @override
+  Future<List<SnippetItem>> listSnippets() async => const [];
+
+  @override
+  Future<SnippetItem> upsertSnippet(SnippetItem snippet) async => snippet;
+
+  @override
+  Future<bool> deleteSnippet(String snippetId) async => true;
+
+  @override
+  Future<bool> respondHostKey({
+    required String requestId,
+    required bool accept,
+    bool persist = true,
+  }) async => true;
+
+  @override
+  Future<List<KnownHostEntry>> listKnownHosts() async => const [];
+
+  @override
+  Future<bool> deleteKnownHost(String hostKey) async => true;
+
+  @override
+  Future<AppLockConfig> getAppLockConfig() async => const AppLockConfig();
+
+  @override
+  Future<AppLockConfig> setAppLockPasscode({
+    required String passcode,
+    required bool biometricsEnabled,
+    required bool lockOnStartup,
+    required int autoLockMinutes,
+  }) async => const AppLockConfig();
+
+  @override
+  Future<bool> verifyAppLockPasscode(String passcode) async => true;
+
+  @override
+  Future<AppLockConfig> updateAppLockSettings({
+    required bool biometricsEnabled,
+    required bool lockOnStartup,
+    required int autoLockMinutes,
+  }) async => const AppLockConfig();
+
+  @override
+  Future<AppLockConfig> disableAppLock({
+    String currentPasscode = '',
+    bool bypassVerified = false,
+  }) async => const AppLockConfig();
+
+  @override
+  Future<SftpDirListing> sftpListDir(String sessionId, {String path = ''}) =>
+      throw UnimplementedError();
+
+  @override
+  Future<void> sftpMkdir(String sessionId, String path) async {}
+
+  @override
+  Future<void> sftpRename(
+    String sessionId,
+    String oldPath,
+    String newPath,
+  ) async {}
+
+  @override
+  Future<void> sftpDelete(
+    String sessionId,
+    String path, {
+    required bool isDir,
+  }) async {}
+
+  @override
+  Future<void> sftpChmod(String sessionId, String path, int modeOctal) async {}
+
+  @override
+  Future<int> sftpDownload({
+    required String sessionId,
+    required String transferId,
+    required String remotePath,
+    required String localPath,
+  }) async => 0;
+
+  @override
+  Future<int> sftpUpload({
+    required String sessionId,
+    required String transferId,
+    required String localPath,
+    required String remotePath,
+  }) async => 0;
+
+  @override
+  Future<ServerMetrics> fetchServerMetrics(String sessionId) =>
+      throw UnimplementedError();
+
+  @override
+  Future<List<String>> fetchRemoteHistory(
+    String sessionId, {
+    int maxEntries = 250,
+  }) async => const [];
+
+  @override
+  Future<QuickConnectTarget> parseQuickConnect(String expr) =>
+      throw UnimplementedError();
+
+  @override
+  Future<KeyInspectionResult> inspectPrivateKey({
+    String pemContent = '',
+    String filePath = '',
+    String passphrase = '',
+  }) => throw UnimplementedError();
+
+  @override
+  Future<List<DiscoveredSshKey>> discoverLocalKeys() async => const [];
+
+  @override
+  Future<WebDavConfig> getWebDavConfig() async => const WebDavConfig();
+
+  @override
+  Future<WebDavConfig> saveWebDavConfig(WebDavConfig config) async => config;
+
+  @override
+  Future<ConnectionTestResult> testWebDav(WebDavConfig config) async =>
+      const ConnectionTestResult(ok: true, latencyMs: 1, message: 'ok');
+
+  @override
+  Future<WebDavSyncResult> syncWebDav({
+    WebDavConfig? config,
+    SyncMode mode = SyncMode.merge,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<ConnectionTestResult> testConnection(
+    HostProfile profile, {
+    int timeoutSecs = 10,
+  }) async => const ConnectionTestResult(ok: true, latencyMs: 1, message: 'ok');
+
+  @override
+  Future<void> connectSession({
+    required String sessionId,
+    required HostProfile profile,
+    required int cols,
+    required int rows,
+  }) async {
+    connectCalls.add((sessionId: sessionId, cols: cols, rows: rows));
+  }
+
+  @override
+  Future<List<LocalShellOption>> listLocalShells() async => const [];
+
+  @override
+  Future<String> connectLocalSession({
+    required String sessionId,
+    String shellProgram = '',
+    String cwd = '',
+    required int cols,
+    required int rows,
+  }) async => 'sh';
+
+  @override
+  void writeSession(String sessionId, Uint8List data) {}
+
+  @override
+  bool fillSudoPassword(String sessionId) => false;
+
+  @override
+  void resizeSession(
+    String sessionId, {
+    required int cols,
+    required int rows,
+    int pixelWidth = 0,
+    int pixelHeight = 0,
+  }) {
+    resizeCalls.add((sessionId: sessionId, cols: cols, rows: rows));
+  }
+
+  @override
+  void disconnectSession(String sessionId) {}
+
+  @override
+  void prepareShutdown() {}
+
+  @override
+  void dispose() {
+    _outputCtrl.close();
+    _statusCtrl.close();
+  }
+}
+
+void main() {
+  test(
+    'SSH session initializes with terminal grid size and syncs post-layout/reconnect dimensions',
+    () async {
+      final backend = _RecordingSshBackend();
+      final controller = AppController(backend: backend);
+      addTearDown(controller.dispose);
+
+      final profile = HostProfile(
+        id: 'host-ubuntu-1',
+        name: 'Ubuntu App',
+        host: '10.0.0.10',
+        username: 'ubuntu',
+      );
+
+      final sid = await controller.openSession(profile);
+      final session = controller.sessions.single;
+
+      // Must match Terminal's real initial grid (80x24) rather than a mismatched 100x30
+      expect(backend.connectCalls, hasLength(1));
+      expect(backend.connectCalls.single.cols, session.terminal.viewWidth);
+      expect(backend.connectCalls.single.rows, session.terminal.viewHeight);
+      expect(session.lastCols, session.terminal.viewWidth);
+      expect(session.lastRows, session.terminal.viewHeight);
+
+      // Post-layout notification pushes real dimensions even if onResize was not re-fired
+      controller.notifyTerminalViewLaidOut(sid, cols: 142, rows: 38);
+      expect(
+        backend.resizeCalls,
+        contains((sessionId: sid, cols: 142, rows: 38)),
+      );
+      expect(session.lastCols, 142);
+      expect(session.lastRows, 38);
+
+      // When Connected arrives and Terminal's actual grid differs from lastCols/lastRows,
+      // controller reconciles with an immediate resizeSession call.
+      session.terminal.resize(154, 42);
+      backend.resizeCalls.clear();
+      session.lastCols = 100;
+      session.lastRows = 30;
+      backend.emitStatus(
+        SessionStatusEvent(
+          sessionId: sid,
+          phase: SessionPhase.connected,
+          message: 'connected',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(
+        backend.resizeCalls,
+        contains((sessionId: sid, cols: 154, rows: 42)),
+      );
+      expect(session.lastCols, 154);
+      expect(session.lastRows, 42);
+
+      // Reconnecting uses the current laid-out Terminal dimensions
+      await controller.reconnectSession(sid);
+      expect(backend.connectCalls, hasLength(2));
+      expect(backend.connectCalls.last.cols, 154);
+      expect(backend.connectCalls.last.rows, 42);
+    },
+  );
+}
