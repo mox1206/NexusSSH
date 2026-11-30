@@ -659,8 +659,8 @@ void main() {
       expect(backend.sentCommands.last, equals('mock-sudo-password\r'));
       expect(find.text('填入主机密码'), findsNothing);
 
-      // Verify Termius-style cursor-following autocomplete popup with ZERO TerminalView height shift
-      // and keyboard navigation (ArrowDown selects next without leaking ESC[B; Enter accepts navigated item)
+      // Verify Termius-style cursor-following autocomplete popup with ZERO TerminalView height shift:
+      // passive mode passes bare Up/Down to shell history; Alt+Down activates popup navigation.
       backend.emitOutput(session.id, '\r\ndemo@server:~\$ sys');
       await tester.pump();
       expect(
@@ -671,24 +671,62 @@ void main() {
         'systemctl restart nginx-proxy',
       );
       expect(suggestionFinder, findsOneWidget);
+      expect(session.autocompleteNavigated, isFalse);
 
+      // Passive mode: bare ArrowUp passes straight through to shell history (ESC[A)
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      expect(session.autocompleteNavigated, isFalse);
+      expect(backend.sentCommands.last, equals('\x1b[A'));
+
+      // Re-display prompt line (loopback mock echoed ESC[A and moved cursor up)
+      backend.emitOutput(session.id, '\r\ndemo@server:~\$ sys');
+      await tester.pump();
+      expect(session.autocompleteSuggestions, isNotEmpty);
+      expect(session.autocompleteNavigated, isFalse);
+
+      // Alt+ArrowDown activates popup at index 0 without leaking escape bytes
       final countBeforeArrow = backend.sentCommands.length;
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
       await tester.pump();
       expect(session.autocompleteNavigated, isTrue);
       expect(session.autocompleteSelectedIndex, equals(0));
+      expect(backend.sentCommands.length, equals(countBeforeArrow));
+
+      // Once activated, bare ArrowDown/ArrowUp navigate the popup
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pump();
       expect(session.autocompleteSelectedIndex, equals(1));
       expect(backend.sentCommands.length, equals(countBeforeArrow));
 
-      // ArrowUp returns to index 0, then Enter accepts navigated item (Tab stays native to shell)
+      // ArrowUp returns to index 0, then Enter fills command (without executing) & closes popup
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
       await tester.pump();
       expect(session.autocompleteSelectedIndex, equals(0));
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pump();
       expect(backend.sentCommands.last, equals('temctl restart nginx-proxy'));
+      expect(session.autocompleteSuggestions, isEmpty);
+      expect(session.autocompleteNavigated, isFalse);
+
+      // Verify Alt+ArrowUp from passive mode activates at the last suggestion
+      backend.emitOutput(session.id, '\r\ndemo@server:~\$ sys');
+      await tester.pump();
+      final totalSug = session.autocompleteSuggestions.length;
+      expect(totalSug, greaterThan(1));
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.pump();
+      expect(session.autocompleteNavigated, isTrue);
+      expect(session.autocompleteSelectedIndex, equals(totalSug - 1));
+
+      // Typing a regular character / Backspace exits activation back to passive mode
+      await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+      await tester.pump();
+      expect(session.autocompleteNavigated, isFalse);
 
       // Verify when popup is hidden, ArrowUp falls back to native terminal history sequence (ESC[A)
       backend.emitOutput(session.id, '\r\ndemo@server:~\$ ');
@@ -698,14 +736,17 @@ void main() {
       await tester.pump();
       expect(backend.sentCommands.last, equals('\x1b[A'));
 
-      // Verify on-screen tactile extra-keys bar arrows control popup when open & send ESC[A/D when closed
+      // Verify on-screen tactile extra-keys bar: ALT+↓ activates popup, then ↓/↑ navigate & ESC dismisses
       await tester.tap(find.byTooltip('扩展快捷按键栏'));
       await tester.pump();
       backend.emitOutput(session.id, '\r\ndemo@server:~\$ sys');
       await tester.pump();
       expect(session.autocompleteSuggestions, isNotEmpty);
+      await tester.tap(find.text('ALT'));
+      await tester.pump();
       await tester.tap(find.text('↓'));
       await tester.pump();
+      expect(session.autocompleteNavigated, isTrue);
       expect(session.autocompleteSelectedIndex, equals(0));
       await tester.tap(find.text('↓'));
       await tester.pump();
@@ -1449,10 +1490,23 @@ void main() {
       await tester.pump();
       expect(backend.sentCommands, equals([firstSuffix]));
 
-      // Re-trigger and verify ArrowDown selects index 0, then Enter accepts it
+      // Re-trigger and verify passive ArrowDown passes to shell, Alt+ArrowDown activates index 0,
+      // then Enter fills command without executing and closes popup.
       backend.emitOutput(sid, '\r\ndemo@server:~\$ doc');
       await tester.pump();
       expect(controller.activeSession!.autocompleteNavigated, isFalse);
+      backend.sentCommands.clear();
+      controller.sendVirtualKey(sid, TerminalKey.arrowDown);
+      await tester.pump();
+      expect(controller.activeSession!.autocompleteNavigated, isFalse);
+      expect(backend.sentCommands, equals(['\x1b[B']));
+
+      // Re-display prompt line (loopback mock echoed ESC[B and moved cursor down)
+      backend.emitOutput(sid, '\r\ndemo@server:~\$ doc');
+      await tester.pump();
+      expect(controller.activeSession!.autocompleteSuggestions, isNotEmpty);
+
+      controller.toggleAltArmed();
       controller.sendVirtualKey(sid, TerminalKey.arrowDown);
       await tester.pump();
       expect(controller.activeSession!.autocompleteNavigated, isTrue);
@@ -1461,6 +1515,23 @@ void main() {
       controller.sendVirtualKey(sid, TerminalKey.enter);
       await tester.pump();
       expect(backend.sentCommands, equals([firstSuffix]));
+      expect(controller.activeSession!.autocompleteSuggestions, isEmpty);
+
+      // Entering alternate screen (vim/tmux/htop) hides popup and passes Alt+ArrowDown through
+      backend.emitOutput(sid, '\r\ndemo@server:~\$ doc');
+      await tester.pump();
+      expect(controller.activeSession!.autocompleteSuggestions, isNotEmpty);
+      backend.emitOutput(sid, '\x1b[?1049h');
+      await tester.pump();
+      expect(controller.activeSession!.autocompleteSuggestions, isEmpty);
+      backend.sentCommands.clear();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.pump();
+      expect(backend.sentCommands, isNotEmpty);
+      backend.emitOutput(sid, '\x1b[?1049l');
+      await tester.pump();
 
       // Desktop double-click on TerminalView must NOT send Tab (keeps word selection)
       backend.sentCommands.clear();

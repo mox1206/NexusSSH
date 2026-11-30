@@ -644,3 +644,167 @@ fn proxy_jump_direct_tcpip_tunnel_and_cycle_guard() {
         "expected target connection to fall back to exec stdio forwarding"
     );
 }
+
+struct ShutdownEofOnlyHandler;
+
+#[async_trait]
+impl server::Handler for ShutdownEofOnlyHandler {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if user == "tester" && password == "s3cr3t!" {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+            })
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, CryptoVec::from_slice(b"SHUTDOWN_READY$ "))?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if std::str::from_utf8(data).unwrap_or_default().contains("shutdown") {
+            session.data(
+                channel,
+                CryptoVec::from_slice(b"Broadcast message: system is going down NOW!\r\n"),
+            )?;
+            // Simulate `sudo shutdown now` where sshd sends EOF right before host poweroff
+            // and never gets a chance to send ChannelMsg::Close.
+            session.eof(channel)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn server_eof_without_close_exits_gracefully_without_hanging() {
+    let listener = ssh::runtime()
+        .block_on(TcpListener::bind("127.0.0.1:0"))
+        .expect("bind shutdown loopback");
+    let port = listener.local_addr().unwrap().port();
+
+    let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("generate ed25519");
+    let mut server_cfg = server::Config::default();
+    server_cfg.auth_rejection_time = Duration::from_millis(20);
+    server_cfg.keys.push(host_key);
+    let server_cfg = Arc::new(server_cfg);
+
+    ssh::runtime().spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let cfg = Arc::clone(&server_cfg);
+            tokio::spawn(async move {
+                if let Ok(session) = server::run_stream(cfg, stream, ShutdownEofOnlyHandler).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+
+    ssh::register_sinks(on_test_output, on_test_status, false);
+
+    let sid = "shutdown_eof_sess".to_string();
+    let profile = HostProfile {
+        name: "ShutdownTest".to_string(),
+        host: "127.0.0.1".to_string(),
+        port,
+        username: "tester".to_string(),
+        auth_method: AuthMethod::Password,
+        password: "s3cr3t!".to_string(),
+        ..Default::default()
+    };
+
+    ssh::start_session(sid.clone(), profile, 80, 24).expect("start shutdown session");
+
+    // Wait for Connected event
+    let mut connected = false;
+    for _ in 0..80 {
+        let events = CAPTURED_EVENTS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap();
+        if events.iter().any(|e| {
+            matches!(e, SessionStatusEvent::Connected { session_id, .. } if session_id == &sid)
+        }) {
+            connected = true;
+            break;
+        }
+        drop(events);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(connected, "session failed to reach Connected state");
+
+    let started = std::time::Instant::now();
+    ssh::write_to_session(&sid, b"sudo shutdown now\r").expect("write shutdown");
+
+    let mut disconnected_reason: Option<String> = None;
+    for _ in 0..100 {
+        let events = CAPTURED_EVENTS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap();
+        for ev in events.iter() {
+            if let SessionStatusEvent::Disconnected {
+                session_id, reason, ..
+            } = ev
+            {
+                if session_id == &sid {
+                    disconnected_reason = Some(reason.clone());
+                    break;
+                }
+            }
+        }
+        drop(events);
+        if disconnected_reason.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let elapsed = started.elapsed();
+    assert!(
+        disconnected_reason.is_some(),
+        "expected graceful Disconnected after EOF without Close within 5s"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "disconnect took too long after EOF: {:?}",
+        elapsed
+    );
+}

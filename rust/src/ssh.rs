@@ -9,7 +9,7 @@ use russh::{ChannelMsg, CryptoVec, Disconnect};
 use russh_keys::key::PrivateKeyWithHashAlg;
 use russh_keys::{decode_secret_key, HashAlg};
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -28,6 +28,7 @@ pub struct ClientHandler {
     session_id_for_tofu: Option<String>,
     fingerprint: Arc<Mutex<Option<String>>>,
     tofu_rejected: Arc<AtomicBool>,
+    disconnect_tx: watch::Sender<Option<String>>,
 }
 
 struct ActiveSessionEntry {
@@ -238,6 +239,56 @@ impl client::Handler for ClientHandler {
         }
         Ok(())
     }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let formatted = format_disconnect_reason(&reason);
+        self.disconnect_tx.send_if_modified(|cur| {
+            if cur.is_none() {
+                *cur = Some(formatted);
+                true
+            } else {
+                false
+            }
+        });
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(e) => Err(e),
+        }
+    }
+}
+
+fn format_disconnect_reason(reason: &client::DisconnectReason<russh::Error>) -> String {
+    match reason {
+        client::DisconnectReason::ReceivedDisconnect(info) => {
+            let msg = info.message.trim();
+            if msg.is_empty() {
+                "远程服务器已关闭连接".to_string()
+            } else {
+                format!("远程服务器已关闭连接: {msg}")
+            }
+        }
+        client::DisconnectReason::Error(err) => match err {
+            russh::Error::KeepaliveTimeout => {
+                "连接心跳超时（服务器可能已关机或网络中断）".to_string()
+            }
+            russh::Error::InactivityTimeout => "连接长时间无活动已自动断开".to_string(),
+            russh::Error::IO(io_err) => match io_err.kind() {
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => {
+                    "远程连接已重置（服务器可能已关机或重启）".to_string()
+                }
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof => {
+                    "远程连接已中断（服务器可能已关闭）".to_string()
+                }
+                std::io::ErrorKind::TimedOut => "网络连接超时（服务器无响应）".to_string(),
+                _ => format!("网络连接异常: {io_err}"),
+            },
+            russh::Error::Disconnect => "远程主机已断开连接".to_string(),
+            other => format!("连接已断开: {other}"),
+        },
+    }
 }
 
 struct EstablishedSshChain {
@@ -246,12 +297,23 @@ struct EstablishedSshChain {
     server_fingerprint: String,
     auth_used: String,
     latency_ms: u64,
+    disconnect_rx: watch::Receiver<Option<String>>,
+}
+
+struct HopConnection {
+    handle: client::Handle<ClientHandler>,
+    server_fingerprint: String,
+    auth_used: String,
+    latency_ms: u64,
+    disconnect_rx: watch::Receiver<Option<String>>,
 }
 
 fn build_client_config() -> Arc<client::Config> {
     let mut config = client::Config::default();
-    config.keepalive_interval = Some(Duration::from_secs(30));
-    config.keepalive_max = 6;
+    // Detect powered-off / blackholed servers within ~15-20s (3 missed 5s keepalives)
+    // instead of hanging for minutes.
+    config.keepalive_interval = Some(Duration::from_secs(5));
+    config.keepalive_max = 2;
     config.inactivity_timeout = Some(Duration::from_secs(3600));
     Arc::new(config)
 }
@@ -279,11 +341,12 @@ async fn connect_tcp_hop(
     profile: &HostProfile,
     session_id_for_tofu: Option<String>,
     connect_timeout: Duration,
-) -> Result<(client::Handle<ClientHandler>, String, String, u64), String> {
+) -> Result<HopConnection, String> {
     profile.validate()?;
     let config = build_client_config();
     let fingerprint_slot = Arc::new(Mutex::new(None));
     let tofu_rejected = Arc::new(AtomicBool::new(false));
+    let (disconnect_tx, disconnect_rx) = watch::channel::<Option<String>>(None);
     let session_id_for_auth = session_id_for_tofu.clone();
     let handler = ClientHandler {
         host: profile.host.trim().to_string(),
@@ -291,46 +354,58 @@ async fn connect_tcp_hop(
         session_id_for_tofu,
         fingerprint: Arc::clone(&fingerprint_slot),
         tofu_rejected: Arc::clone(&tofu_rejected),
+        disconnect_tx,
     };
 
     let target_addr = (profile.host.trim(), profile.port);
     let started = Instant::now();
     let effective_timeout = effective_hop_timeout(connect_timeout);
 
-    let mut handle = tokio::time::timeout(
-        effective_timeout,
-        client::connect(config, target_addr, handler),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "连接超时 ({}:{}，超过 {} 秒)",
-            profile.host,
-            profile.port,
-            connect_timeout.as_secs()
-        )
-    })?
-    .map_err(|e| {
-        if tofu_rejected.load(Ordering::Acquire) {
+    let tcp_connect_and_handshake = async {
+        let stream = tokio::net::TcpStream::connect(target_addr)
+            .await
+            .map_err(russh::Error::from)?;
+        let _ = stream.set_nodelay(true);
+        client::connect_stream(config, stream, handler).await
+    };
+
+    let mut handle = tokio::time::timeout(effective_timeout, tcp_connect_and_handshake)
+        .await
+        .map_err(|_| {
             format!(
-                "已取消连接：未信任主机 {}:{} 的公钥指纹",
-                profile.host, profile.port
+                "连接超时 ({}:{}，超过 {} 秒)",
+                profile.host,
+                profile.port,
+                connect_timeout.as_secs()
             )
-        } else {
-            format!("无法连接到 {}:{}: {e}", profile.host, profile.port)
-        }
-    })?;
+        })?
+        .map_err(|e| {
+            if tofu_rejected.load(Ordering::Acquire) {
+                format!(
+                    "已取消连接：未信任主机 {}:{} 的公钥指纹",
+                    profile.host, profile.port
+                )
+            } else {
+                format!("无法连接到 {}:{}: {e}", profile.host, profile.port)
+            }
+        })?;
 
     let latency_ms = started.elapsed().as_millis() as u64;
     let auth_used =
         authenticate_session(&mut handle, profile, session_id_for_auth.as_deref()).await?;
-    let server_fp = fingerprint_slot
+    let server_fingerprint = fingerprint_slot
         .lock()
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_else(|| "SHA256:unknown".to_string());
 
-    Ok((handle, server_fp, auth_used, latency_ms))
+    Ok(HopConnection {
+        handle,
+        server_fingerprint,
+        auth_used,
+        latency_ms,
+        disconnect_rx,
+    })
 }
 
 async fn connect_stream_hop<S>(
@@ -338,7 +413,7 @@ async fn connect_stream_hop<S>(
     profile: &HostProfile,
     session_id_for_tofu: Option<String>,
     connect_timeout: Duration,
-) -> Result<(client::Handle<ClientHandler>, String, String, u64), String>
+) -> Result<HopConnection, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -346,6 +421,7 @@ where
     let config = build_client_config();
     let fingerprint_slot = Arc::new(Mutex::new(None));
     let tofu_rejected = Arc::new(AtomicBool::new(false));
+    let (disconnect_tx, disconnect_rx) = watch::channel::<Option<String>>(None);
     let session_id_for_auth = session_id_for_tofu.clone();
     let handler = ClientHandler {
         host: profile.host.trim().to_string(),
@@ -353,6 +429,7 @@ where
         session_id_for_tofu,
         fingerprint: Arc::clone(&fingerprint_slot),
         tofu_rejected: Arc::clone(&tofu_rejected),
+        disconnect_tx,
     };
 
     let started = Instant::now();
@@ -385,13 +462,19 @@ where
     let latency_ms = started.elapsed().as_millis() as u64;
     let auth_used =
         authenticate_session(&mut handle, profile, session_id_for_auth.as_deref()).await?;
-    let server_fp = fingerprint_slot
+    let server_fingerprint = fingerprint_slot
         .lock()
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_else(|| "SHA256:unknown".to_string());
 
-    Ok((handle, server_fp, auth_used, latency_ms))
+    Ok(HopConnection {
+        handle,
+        server_fingerprint,
+        auth_used,
+        latency_ms,
+        disconnect_rx,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,14 +608,14 @@ async fn establish_authenticated_chain(
     let mut jump_chain = store::resolve_jump_chain(profile)?;
 
     if jump_chain.is_empty() {
-        let (handle, server_fingerprint, auth_used, latency_ms) =
-            connect_tcp_hop(profile, session_id_for_tofu, connect_timeout).await?;
+        let hop = connect_tcp_hop(profile, session_id_for_tofu, connect_timeout).await?;
         return Ok(EstablishedSshChain {
-            handle,
+            handle: hop.handle,
             jump_handles: Vec::new(),
-            server_fingerprint,
-            auth_used,
-            latency_ms,
+            server_fingerprint: hop.server_fingerprint,
+            auth_used: hop.auth_used,
+            latency_ms: hop.latency_ms,
+            disconnect_rx: hop.disconnect_rx,
         });
     }
 
@@ -600,7 +683,7 @@ async fn establish_authenticated_chain(
         hop.private_key.zeroize();
         hop.passphrase.zeroize();
 
-        let (hop_handle, _fp, _auth, hop_ms) = match hop_result {
+        let hop_conn = match hop_result {
             Ok(v) => v,
             Err(err) => {
                 // Zeroize any remaining jump profiles before returning
@@ -620,13 +703,13 @@ async fn establish_authenticated_chain(
                 idx + 1,
                 total_jumps,
                 hop_label,
-                hop_ms
+                hop_conn.latency_ms
             );
             emit_output(sid, line.as_bytes());
         }
 
         prev_jump_name = hop_label;
-        jump_handles.push(hop_handle);
+        jump_handles.push(hop_conn.handle);
     }
 
     if let Some(ref sid) = session_id_for_tofu {
@@ -661,7 +744,7 @@ async fn establish_authenticated_chain(
         }
     };
 
-    let (target_handle, server_fingerprint, auth_used, _target_ms) = match connect_stream_hop(
+    let target_conn = match connect_stream_hop(
         target_stream,
         profile,
         session_id_for_tofu,
@@ -684,11 +767,12 @@ async fn establish_authenticated_chain(
 
     let total_latency = total_started.elapsed().as_millis() as u64;
     Ok(EstablishedSshChain {
-        handle: target_handle,
+        handle: target_conn.handle,
         jump_handles,
-        server_fingerprint,
-        auth_used,
+        server_fingerprint: target_conn.server_fingerprint,
+        auth_used: target_conn.auth_used,
         latency_ms: total_latency,
+        disconnect_rx: target_conn.disconnect_rx,
     })
 }
 
@@ -928,6 +1012,24 @@ pub fn test_connection_blocking(mut profile: HostProfile, timeout_secs: u64) -> 
     })
 }
 
+async fn wait_for_transport_disconnect(
+    disconnect_rx: &mut watch::Receiver<Option<String>>,
+) -> Option<String> {
+    match disconnect_rx.wait_for(|reason| reason.is_some()).await {
+        Ok(guard) => guard.clone(),
+        Err(_) => None,
+    }
+}
+
+async fn wait_for_disconnect_cmd(cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>) {
+    loop {
+        match cmd_rx.recv().await {
+            Some(SessionCommand::Disconnect) | None => return,
+            Some(SessionCommand::Write(_)) | Some(SessionCommand::Resize { .. }) => {}
+        }
+    }
+}
+
 pub fn start_session(
     session_id: String,
     mut profile: HostProfile,
@@ -972,24 +1074,39 @@ pub fn start_session(
             ),
         });
 
+        let established = tokio::select! {
+            res = establish_authenticated_chain(
+                &profile,
+                Some(session_id.clone()),
+                Duration::from_secs(12),
+            ) => Some(res),
+            _ = wait_for_disconnect_cmd(&mut cmd_rx) => None,
+        };
+
+        // Wipe authentication secrets from the spawned task stack immediately after handshake
+        profile.password.zeroize();
+        profile.private_key.zeroize();
+        profile.passphrase.zeroize();
+
         let EstablishedSshChain {
             handle: raw_handle,
             jump_handles,
             server_fingerprint,
             auth_used,
             latency_ms,
-        } = match establish_authenticated_chain(
-            &profile,
-            Some(session_id.clone()),
-            Duration::from_secs(12),
-        )
-        .await
-        {
-            Ok(chain) => chain,
-            Err(err) => {
-                profile.password.zeroize();
-                profile.private_key.zeroize();
-                profile.passphrase.zeroize();
+            mut disconnect_rx,
+        } = match established {
+            None => {
+                cleanup_session(&session_id);
+                emit_status(SessionStatusEvent::Disconnected {
+                    session_id,
+                    exit_code: None,
+                    reason: "已取消连接".to_string(),
+                });
+                return;
+            }
+            Some(Ok(chain)) => chain,
+            Some(Err(err)) => {
                 cleanup_session(&session_id);
                 emit_status(SessionStatusEvent::Error {
                     session_id,
@@ -999,11 +1116,6 @@ pub fn start_session(
             }
         };
 
-        // Wipe authentication secrets from the spawned task stack immediately after handshake
-        profile.password.zeroize();
-        profile.private_key.zeroize();
-        profile.passphrase.zeroize();
-
         let handle = Arc::new(raw_handle);
         if let Ok(mut map) = sessions().lock() {
             if let Some(entry) = map.get_mut(&session_id) {
@@ -1011,48 +1123,144 @@ pub fn start_session(
             }
         }
 
-        let mut channel = match handle.channel_open_session().await {
-            Ok(ch) => ch,
-            Err(e) => {
+        let open_channel_res = tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session()) => Some(res),
+            _ = wait_for_disconnect_cmd(&mut cmd_rx) => None,
+        };
+        let mut channel = match open_channel_res {
+            None => {
                 cleanup_session(&session_id);
-                disconnect_jump_handles(jump_handles).await;
+                drop(handle);
+                emit_status(SessionStatusEvent::Disconnected {
+                    session_id,
+                    exit_code: None,
+                    reason: "已主动断开连接".to_string(),
+                });
+                if !jump_handles.is_empty() {
+                    runtime().spawn(disconnect_jump_handles(jump_handles));
+                }
+                return;
+            }
+            Some(Ok(Ok(ch))) => ch,
+            Some(Ok(Err(e))) => {
+                cleanup_session(&session_id);
                 emit_status(SessionStatusEvent::Error {
                     session_id,
                     message: format!("打开 SSH 会话通道失败: {e}"),
                 });
+                if !jump_handles.is_empty() {
+                    runtime().spawn(disconnect_jump_handles(jump_handles));
+                }
+                return;
+            }
+            Some(Err(_)) => {
+                cleanup_session(&session_id);
+                emit_status(SessionStatusEvent::Error {
+                    session_id,
+                    message: "打开 SSH 会话通道超时".to_string(),
+                });
+                if !jump_handles.is_empty() {
+                    runtime().spawn(disconnect_jump_handles(jump_handles));
+                }
                 return;
             }
         };
 
-        if let Err(e) = channel
-            .request_pty(
-                true,
-                "xterm-256color",
-                initial_cols,
-                initial_rows,
-                0,
-                0,
-                &[],
-            )
-            .await
-        {
-            cleanup_session(&session_id);
-            disconnect_jump_handles(jump_handles).await;
-            emit_status(SessionStatusEvent::Error {
-                session_id,
-                message: format!("请求 PTY 终端失败: {e}"),
-            });
-            return;
+        let pty_res = tokio::select! {
+            res = tokio::time::timeout(
+                Duration::from_secs(10),
+                channel.request_pty(
+                    true,
+                    "xterm-256color",
+                    initial_cols,
+                    initial_rows,
+                    0,
+                    0,
+                    &[],
+                ),
+            ) => Some(res),
+            _ = wait_for_disconnect_cmd(&mut cmd_rx) => None,
+        };
+        match pty_res {
+            None => {
+                cleanup_session(&session_id);
+                drop(handle);
+                emit_status(SessionStatusEvent::Disconnected {
+                    session_id,
+                    exit_code: None,
+                    reason: "已主动断开连接".to_string(),
+                });
+                if !jump_handles.is_empty() {
+                    runtime().spawn(disconnect_jump_handles(jump_handles));
+                }
+                return;
+            }
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(e))) => {
+                cleanup_session(&session_id);
+                emit_status(SessionStatusEvent::Error {
+                    session_id,
+                    message: format!("请求 PTY 终端失败: {e}"),
+                });
+                if !jump_handles.is_empty() {
+                    runtime().spawn(disconnect_jump_handles(jump_handles));
+                }
+                return;
+            }
+            Some(Err(_)) => {
+                cleanup_session(&session_id);
+                emit_status(SessionStatusEvent::Error {
+                    session_id,
+                    message: "请求 PTY 终端超时".to_string(),
+                });
+                if !jump_handles.is_empty() {
+                    runtime().spawn(disconnect_jump_handles(jump_handles));
+                }
+                return;
+            }
         }
 
-        if let Err(e) = channel.request_shell(true).await {
-            cleanup_session(&session_id);
-            disconnect_jump_handles(jump_handles).await;
-            emit_status(SessionStatusEvent::Error {
-                session_id,
-                message: format!("启动远程 Shell 失败: {e}"),
-            });
-            return;
+        let shell_res = tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(10), channel.request_shell(true)) => Some(res),
+            _ = wait_for_disconnect_cmd(&mut cmd_rx) => None,
+        };
+        match shell_res {
+            None => {
+                cleanup_session(&session_id);
+                drop(handle);
+                emit_status(SessionStatusEvent::Disconnected {
+                    session_id,
+                    exit_code: None,
+                    reason: "已主动断开连接".to_string(),
+                });
+                if !jump_handles.is_empty() {
+                    runtime().spawn(disconnect_jump_handles(jump_handles));
+                }
+                return;
+            }
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(e))) => {
+                cleanup_session(&session_id);
+                emit_status(SessionStatusEvent::Error {
+                    session_id,
+                    message: format!("启动远程 Shell 失败: {e}"),
+                });
+                if !jump_handles.is_empty() {
+                    runtime().spawn(disconnect_jump_handles(jump_handles));
+                }
+                return;
+            }
+            Some(Err(_)) => {
+                cleanup_session(&session_id);
+                emit_status(SessionStatusEvent::Error {
+                    session_id,
+                    message: "启动远程 Shell 超时".to_string(),
+                });
+                if !jump_handles.is_empty() {
+                    runtime().spawn(disconnect_jump_handles(jump_handles));
+                }
+                return;
+            }
         }
 
         store::mark_host_connected(&profile.id);
@@ -1066,10 +1274,23 @@ pub fn start_session(
 
         let channel_id = channel.id();
         let mut exit_code: Option<u32> = None;
-        let mut disconnect_reason = "远程会话已关闭".to_string();
+        let mut explicit_reason: Option<String> = None;
+        // When a remote server executes `sudo shutdown now`, sshd often sends
+        // ChannelMsg::Eof / ExitStatus / ExitSignal and then the host powers off
+        // before ChannelMsg::Close can arrive. Give a short grace window to drain
+        // any trailing output or exit status, then exit cleanly instead of hanging.
+        let mut eof_grace_deadline: Option<tokio::time::Instant> = None;
 
         loop {
+            let eof_sleep = async {
+                match eof_grace_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
             tokio::select! {
+                biased;
                 maybe_msg = channel.wait() => {
                     match maybe_msg {
                         Some(ChannelMsg::Data { ref data }) => {
@@ -1080,41 +1301,119 @@ pub fn start_session(
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
                             exit_code = Some(exit_status);
+                            eof_grace_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + Duration::from_millis(1200)
+                            });
                         }
                         Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
-                            disconnect_reason = format!("远程进程因信号 {:?} 退出", signal_name);
+                            explicit_reason = Some(format!("远程进程因信号 {:?} 退出", signal_name));
+                            eof_grace_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + Duration::from_millis(1200)
+                            });
                         }
-                        Some(ChannelMsg::Eof) => {}
+                        Some(ChannelMsg::Eof) => {
+                            eof_grace_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + Duration::from_millis(1200)
+                            });
+                        }
                         Some(ChannelMsg::Close) | None => {
                             break;
                         }
                         _ => {}
                     }
                 }
+                transport_reason = wait_for_transport_disconnect(&mut disconnect_rx) => {
+                    if explicit_reason.is_none() {
+                        explicit_reason = transport_reason;
+                    }
+                    // Drain any already-buffered terminal output or exit status briefly
+                    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+                    while let Ok(Some(msg)) = tokio::time::timeout_at(drain_deadline, channel.wait()).await {
+                        match msg {
+                            ChannelMsg::Data { ref data } | ChannelMsg::ExtendedData { ref data, .. } => {
+                                emit_output(&session_id, data);
+                            }
+                            ChannelMsg::ExitStatus { exit_status } => {
+                                exit_code = Some(exit_status);
+                            }
+                            ChannelMsg::ExitSignal { signal_name, .. } => {
+                                explicit_reason = Some(format!("远程进程因信号 {:?} 退出", signal_name));
+                            }
+                            ChannelMsg::Close => break,
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+                _ = eof_sleep => {
+                    if explicit_reason.is_none() {
+                        explicit_reason = Some(if exit_code.is_some() {
+                            "远程会话已结束".to_string()
+                        } else {
+                            "远程主机已关闭会话".to_string()
+                        });
+                    }
+                    break;
+                }
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
                         Some(SessionCommand::Write(bytes)) => {
-                            if !bytes.is_empty()
-                                && handle.data(channel_id, CryptoVec::from_slice(&bytes)).await.is_err()
-                            {
-                                disconnect_reason = "写入通道失败，连接已断开".to_string();
-                                break;
+                            if !bytes.is_empty() {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    handle.data(channel_id, CryptoVec::from_slice(&bytes)),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(_)) => {
+                                        explicit_reason = Some("写入通道失败，连接已断开".to_string());
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        explicit_reason = Some("写入超时，远程主机可能已关机或失联".to_string());
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Some(SessionCommand::Resize { cols, rows, pixel_width, pixel_height }) => {
-                            let _ = channel
-                                .window_change(cols.max(10), rows.max(4), pixel_width, pixel_height)
+                            if !handle.is_closed() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    channel.window_change(
+                                        cols.max(10),
+                                        rows.max(4),
+                                        pixel_width,
+                                        pixel_height,
+                                    ),
+                                )
                                 .await;
+                            }
                         }
                         Some(SessionCommand::Disconnect) | None => {
-                            disconnect_reason = "已主动断开连接".to_string();
-                            let _ = channel.eof().await;
-                            let _ = channel.close().await;
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(500),
-                                handle.disconnect(Disconnect::ByApplication, "closed by user", "en"),
-                            )
-                            .await;
+                            explicit_reason = Some("已主动断开连接".to_string());
+                            if !handle.is_closed() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(200),
+                                    channel.eof(),
+                                )
+                                .await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(200),
+                                    channel.close(),
+                                )
+                                .await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(350),
+                                    handle.disconnect(
+                                        Disconnect::ByApplication,
+                                        "closed by user",
+                                        "en",
+                                    ),
+                                )
+                                .await;
+                            }
                             break;
                         }
                     }
@@ -1122,14 +1421,20 @@ pub fn start_session(
             }
         }
 
+        let disconnect_reason = explicit_reason
+            .or_else(|| disconnect_rx.borrow().clone())
+            .unwrap_or_else(|| "远程会话已关闭".to_string());
+
         cleanup_session(&session_id);
         drop(handle);
-        disconnect_jump_handles(jump_handles).await;
         emit_status(SessionStatusEvent::Disconnected {
             session_id,
             exit_code,
             reason: disconnect_reason,
         });
+        if !jump_handles.is_empty() {
+            runtime().spawn(disconnect_jump_handles(jump_handles));
+        }
     });
 
     Ok(())

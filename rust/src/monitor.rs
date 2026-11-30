@@ -135,18 +135,21 @@ pub fn fetch_metrics_blocking(session_id: &str) -> Result<ServerMetrics, String>
 
 async fn exec_readonly_command(session_id: &str, command: &str) -> Result<String, String> {
     let handle = ssh::get_session_handle(session_id)?;
-    let mut channel = tokio::time::timeout(Duration::from_secs(8), handle.channel_open_session())
+    if handle.is_closed() {
+        return Err("当前 SSH 会话已断开".to_string());
+    }
+    let mut channel = tokio::time::timeout(Duration::from_secs(6), handle.channel_open_session())
         .await
         .map_err(|_| "打开监控探测通道超时".to_string())?
         .map_err(|e| format!("打开监控探测通道失败: {e}"))?;
 
-    channel
-        .exec(true, command)
+    tokio::time::timeout(Duration::from_secs(6), channel.exec(true, command))
         .await
+        .map_err(|_| "发送监控采集指令超时".to_string())?
         .map_err(|e| format!("发送监控采集指令失败: {e}"))?;
 
     let mut output = Vec::with_capacity(4096);
-    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+    let _ = tokio::time::timeout(Duration::from_secs(6), async {
         while let Some(msg) = channel.wait().await {
             match msg {
                 ChannelMsg::Data { ref data } => output.extend_from_slice(data),

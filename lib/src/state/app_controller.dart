@@ -75,6 +75,8 @@ class TerminalSessionItem {
   List<AutocompleteSuggestion> autocompleteSuggestions = const [];
   int autocompleteSelectedIndex = 0;
   bool autocompleteNavigated = false;
+  int? autocompleteSuppressedLineY;
+  String? autocompleteSuppressedPrefix;
   bool remoteHistoryLoaded = false;
 
   AutocompleteShellKind get shellKind =>
@@ -1664,6 +1666,13 @@ class AppController extends ChangeNotifier {
   }
 
   void disconnectSession(String sessionId) {
+    final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    if (item != null &&
+        (item.phase == SessionPhase.connected ||
+            item.phase == SessionPhase.connecting)) {
+      item.statusMessage = '正在断开连接...';
+      notifyListeners();
+    }
     backend.disconnectSession(sessionId);
   }
 
@@ -1701,36 +1710,47 @@ class AppController extends ChangeNotifier {
 
     final popupVisible =
         !ctrl &&
-        !alt &&
         item.phase == SessionPhase.connected &&
         _autocompleteEnabled &&
         item.sudoPromptLabel == null &&
+        !item.terminal.buffer.isAltBuffer &&
         item.autocompleteSuggestions.isNotEmpty;
 
     if (popupVisible) {
-      if (key == TerminalKey.arrowDown) {
-        moveAutocompleteSelection(sessionId, 1);
+      if (alt &&
+          (key == TerminalKey.arrowDown || key == TerminalKey.arrowUp)) {
+        moveAutocompleteSelection(
+          sessionId,
+          key == TerminalKey.arrowDown ? 1 : -1,
+        );
         return;
       }
-      if (key == TerminalKey.arrowUp) {
-        moveAutocompleteSelection(sessionId, -1);
-        return;
-      }
-      if (key == TerminalKey.arrowRight &&
-          isAutocompleteCursorAtLineEnd(sessionId)) {
-        acceptSelectedAutocomplete(sessionId);
-        return;
-      }
-      if (key == TerminalKey.tab) {
-        // Return Tab directly to the shell for native path/argument completion
-        _clearAutocompleteForSession(item);
-      } else if (key == TerminalKey.escape) {
-        dismissAutocomplete(sessionId);
-        return;
-      } else if ((key == TerminalKey.enter || key == TerminalKey.numpadEnter) &&
-          item.autocompleteNavigated) {
-        acceptSelectedAutocomplete(sessionId);
-        return;
+      if (!alt) {
+        if (item.autocompleteNavigated && key == TerminalKey.arrowDown) {
+          moveAutocompleteSelection(sessionId, 1);
+          return;
+        }
+        if (item.autocompleteNavigated && key == TerminalKey.arrowUp) {
+          moveAutocompleteSelection(sessionId, -1);
+          return;
+        }
+        if (key == TerminalKey.arrowRight &&
+            isAutocompleteCursorAtLineEnd(sessionId)) {
+          acceptSelectedAutocomplete(sessionId);
+          return;
+        }
+        if (key == TerminalKey.tab) {
+          // Return Tab directly to the shell for native path/argument completion
+          _clearAutocompleteForSession(item);
+        } else if (key == TerminalKey.escape) {
+          dismissAutocomplete(sessionId);
+          return;
+        } else if ((key == TerminalKey.enter ||
+                key == TerminalKey.numpadEnter) &&
+            item.autocompleteNavigated) {
+          acceptSelectedAutocomplete(sessionId);
+          return;
+        }
       }
     }
 
@@ -1778,8 +1798,12 @@ class AppController extends ChangeNotifier {
     if (suggestion.insertSuffix.isEmpty) return;
     final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
     if (item != null) {
+      item.autocompleteSuggestions = const [];
       item.autocompleteSelectedIndex = 0;
       item.autocompleteNavigated = false;
+      item.autocompleteSuppressedLineY = item.terminal.buffer.absoluteCursorY;
+      item.autocompleteSuppressedPrefix = suggestion.fullText.trim();
+      notifyListeners();
     }
     backend.writeSession(
       sessionId,
@@ -1885,7 +1909,24 @@ class AppController extends ChangeNotifier {
           fullLineTrimmed: line.getText().trimRight(),
           shellKind: item.shellKind,
         );
-        if (prefix != null && prefix.trimLeft().length >= 2) {
+        if (item.autocompleteSuppressedLineY != null &&
+            item.autocompleteSuppressedLineY != y) {
+          item.autocompleteSuppressedLineY = null;
+          item.autocompleteSuppressedPrefix = null;
+        }
+        final suppressed =
+            item.autocompleteSuppressedLineY == y &&
+            prefix != null &&
+            prefix.trim() == item.autocompleteSuppressedPrefix;
+        if (!suppressed && item.autocompleteSuppressedPrefix != null) {
+          // Clear suppression once the user edits past the accepted command
+          if (prefix == null ||
+              !item.autocompleteSuppressedPrefix!.startsWith(prefix.trim())) {
+            item.autocompleteSuppressedLineY = null;
+            item.autocompleteSuppressedPrefix = null;
+          }
+        }
+        if (!suppressed && prefix != null && prefix.trimLeft().length >= 2) {
           next = CommandAutocompleteEngine.suggest(
             rawPrefix: prefix,
             localHistory: item.localHistory,
@@ -2001,12 +2042,18 @@ class AppController extends ChangeNotifier {
   void _sendTerminalInput(String sessionId, String data) {
     if (data.isEmpty) return;
 
+    final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    if (item != null &&
+        (item.phase == SessionPhase.disconnected ||
+            item.phase == SessionPhase.error)) {
+      return;
+    }
+
     if (data == '\x1b' ||
         data.contains('\r') ||
         data.contains('\n') ||
         data.contains('\x03') ||
         data.contains('\x04')) {
-      final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
       if (item != null) {
         if (data.contains('\r') || data.contains('\n')) {
           _recordCurrentCommandIfAny(item);
@@ -2016,6 +2063,12 @@ class AppController extends ChangeNotifier {
         }
         _clearAutocompleteForSession(item);
       }
+    } else if (item != null && item.autocompleteNavigated) {
+      // Typing any regular character or Backspace drops popup activation so
+      // subsequent Up/Down arrows return to native shell history navigation.
+      item.autocompleteNavigated = false;
+      item.autocompleteSelectedIndex = 0;
+      notifyListeners();
     }
 
     if ((_ctrlArmed || _altArmed) && data.length == 1) {

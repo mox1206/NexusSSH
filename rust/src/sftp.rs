@@ -26,18 +26,28 @@ pub fn drop_cached_sftp(session_id: &str) {
 
 async fn open_fresh_sftp(session_id: &str) -> Result<Arc<AsyncMutex<SftpSession>>, String> {
     let handle = ssh::get_session_handle(session_id)?;
-    let channel = handle
-        .channel_open_session()
+    if handle.is_closed() {
+        return Err("当前 SSH 会话已断开".to_string());
+    }
+    let channel = tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session())
         .await
+        .map_err(|_| "打开 SFTP 通道超时".to_string())?
         .map_err(|e| format!("打开 SFTP 通道失败: {e}"))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| format!("服务端拒绝启动 SFTP 子系统: {e}"))?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        channel.request_subsystem(true, "sftp"),
+    )
+    .await
+    .map_err(|_| "启动 SFTP 子系统超时".to_string())?
+    .map_err(|e| format!("服务端拒绝启动 SFTP 子系统: {e}"))?;
 
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| format!("初始化 SFTP 会话失败: {e}"))?;
+    let sftp = tokio::time::timeout(
+        Duration::from_secs(10),
+        SftpSession::new(channel.into_stream()),
+    )
+    .await
+    .map_err(|_| "初始化 SFTP 会话超时".to_string())?
+    .map_err(|e| format!("初始化 SFTP 会话失败: {e}"))?;
     sftp.set_timeout(30);
 
     let arc = Arc::new(AsyncMutex::new(sftp));
@@ -240,17 +250,27 @@ pub fn download_file_blocking(
     ssh::runtime().block_on(async move {
         // Open a dedicated SFTP channel for large file transfers so directory browsing never stalls!
         let handle = ssh::get_session_handle(&sid)?;
-        let channel = handle
-            .channel_open_session()
+        if handle.is_closed() {
+            return Err("当前 SSH 会话已断开".to_string());
+        }
+        let channel = tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session())
             .await
+            .map_err(|_| "打开下载通道超时".to_string())?
             .map_err(|e| format!("打开下载通道失败: {e}"))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| format!("启动下载 SFTP 子系统失败: {e}"))?;
-        let sftp = SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| format!("初始化下载会话失败: {e}"))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            channel.request_subsystem(true, "sftp"),
+        )
+        .await
+        .map_err(|_| "启动下载 SFTP 子系统超时".to_string())?
+        .map_err(|e| format!("启动下载 SFTP 子系统失败: {e}"))?;
+        let sftp = tokio::time::timeout(
+            Duration::from_secs(10),
+            SftpSession::new(channel.into_stream()),
+        )
+        .await
+        .map_err(|_| "初始化下载会话超时".to_string())?
+        .map_err(|e| format!("初始化下载会话失败: {e}"))?;
         sftp.set_timeout(60);
 
         let total_bytes = sftp
@@ -383,17 +403,27 @@ pub fn upload_file_blocking(
             .map_err(|e| format!("打开本地文件失败: {e}"))?;
 
         let handle = ssh::get_session_handle(&sid)?;
-        let channel = handle
-            .channel_open_session()
+        if handle.is_closed() {
+            return Err("当前 SSH 会话已断开".to_string());
+        }
+        let channel = tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session())
             .await
+            .map_err(|_| "打开上传通道超时".to_string())?
             .map_err(|e| format!("打开上传通道失败: {e}"))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| format!("启动上传 SFTP 子系统失败: {e}"))?;
-        let sftp = SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| format!("初始化上传会话失败: {e}"))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            channel.request_subsystem(true, "sftp"),
+        )
+        .await
+        .map_err(|_| "启动上传 SFTP 子系统超时".to_string())?
+        .map_err(|e| format!("启动上传 SFTP 子系统失败: {e}"))?;
+        let sftp = tokio::time::timeout(
+            Duration::from_secs(10),
+            SftpSession::new(channel.into_stream()),
+        )
+        .await
+        .map_err(|_| "初始化上传会话超时".to_string())?
+        .map_err(|e| format!("初始化上传会话失败: {e}"))?;
         sftp.set_timeout(60);
 
         let mut remote_file = sftp

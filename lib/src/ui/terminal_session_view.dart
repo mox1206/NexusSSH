@@ -41,6 +41,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
   Timer? _delayedFocusTimer;
   SessionPhase? _lastObservedPhase;
   bool _hadHostKeyPrompt = false;
+  bool _hadAppLock = false;
   DateTime? _lastMobileTapAt;
   Offset? _lastMobileTapPos;
 
@@ -49,6 +50,8 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
     super.initState();
     _lastObservedPhase = widget.session.phase;
     _hadHostKeyPrompt = widget.controller.nextHostKeyPrompt != null;
+    _hadAppLock =
+        widget.controller.isAppLocked || widget.controller.privacyShieldActive;
     _scheduleTerminalFocus();
   }
 
@@ -80,6 +83,10 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
   }
 
   void _activateKeyboard() {
+    if (widget.controller.isAppLocked ||
+        widget.controller.privacyShieldActive) {
+      return;
+    }
     _terminalFocus.requestFocus();
     _terminalViewKey.currentState?.requestKeyboard();
   }
@@ -509,28 +516,48 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
         session.phase == SessionPhase.connected &&
         widget.controller.autocompleteEnabled &&
         session.sudoPromptLabel == null &&
+        !session.terminal.buffer.isAltBuffer &&
         session.autocompleteSuggestions.isNotEmpty;
 
     if (!popupVisible) {
       return KeyEventResult.ignored;
     }
 
-    // Do not hijack keys when Ctrl / Alt / Meta modifiers are held
-    if (hw.isControlPressed || hw.isAltPressed || hw.isMetaPressed) {
+    // Do not hijack keys when Ctrl / Meta modifiers are held
+    if (hw.isControlPressed || hw.isMetaPressed) {
       return KeyEventResult.ignored;
     }
 
     final isPressOrRepeat =
         event is KeyDownEvent || event is KeyRepeatEvent;
 
-    if (key == LogicalKeyboardKey.arrowDown) {
+    // Alt/Option + ArrowUp/ArrowDown activates (or steps through) the popup
+    // only while the popup is visible (never hijacked in alt-screen or hidden state).
+    if (hw.isAltPressed) {
+      if (!hw.isShiftPressed &&
+          (key == LogicalKeyboardKey.arrowDown ||
+              key == LogicalKeyboardKey.arrowUp)) {
+        if (isPressOrRepeat) {
+          widget.controller.moveAutocompleteSelection(
+            session.id,
+            key == LogicalKeyboardKey.arrowDown ? 1 : -1,
+          );
+        }
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    // Bare ArrowUp/ArrowDown only navigate the popup after Alt+Arrow activation;
+    // in passive mode they pass straight through to native shell history.
+    if (session.autocompleteNavigated && key == LogicalKeyboardKey.arrowDown) {
       if (isPressOrRepeat) {
         widget.controller.moveAutocompleteSelection(session.id, 1);
       }
       return KeyEventResult.handled;
     }
 
-    if (key == LogicalKeyboardKey.arrowUp) {
+    if (session.autocompleteNavigated && key == LogicalKeyboardKey.arrowUp) {
       if (isPressOrRepeat) {
         widget.controller.moveAutocompleteSelection(session.id, -1);
       }
@@ -662,13 +689,18 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
   Widget build(BuildContext context) {
     final session = widget.session;
     final hasPrompt = widget.controller.nextHostKeyPrompt != null;
+    final isLocked =
+        widget.controller.isAppLocked || widget.controller.privacyShieldActive;
     if ((_hadHostKeyPrompt && !hasPrompt) ||
+        (_hadAppLock && !isLocked && !hasPrompt) ||
         (_lastObservedPhase != SessionPhase.connected &&
             session.phase == SessionPhase.connected &&
-            !hasPrompt)) {
+            !hasPrompt &&
+            !isLocked)) {
       _scheduleTerminalFocus();
     }
     _hadHostKeyPrompt = hasPrompt;
+    _hadAppLock = isLocked;
     _lastObservedPhase = session.phase;
 
     final palette = widget.controller.palette;
@@ -984,6 +1016,34 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                           ),
                         ),
                         ?overlay,
+                        if (canReconnect)
+                          Positioned(
+                            left: 14,
+                            right: 14,
+                            bottom: 14,
+                            child: Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 520,
+                                ),
+                                child: _DisconnectedFloatingBanner(
+                                  isError: session.phase == SessionPhase.error,
+                                  isLocal: session.isLocal,
+                                  message: session.statusMessage.isNotEmpty
+                                      ? session.statusMessage
+                                      : '连接已断开',
+                                  onReconnect: () {
+                                    widget.controller.reconnectSession(
+                                      session.id,
+                                    );
+                                    _activateKeyboard();
+                                  },
+                                  onClose: () => widget.controller
+                                      .closeSessionTab(session.id),
+                                ),
+                              ),
+                            ),
+                          ),
                         if (session.browserAuthUrl != null)
                           Positioned(
                             top: 12,
@@ -1065,6 +1125,127 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
             onRefocus: _activateKeyboard,
           ),
       ],
+    );
+  }
+}
+
+class _DisconnectedFloatingBanner extends StatelessWidget {
+  const _DisconnectedFloatingBanner({
+    required this.isError,
+    required this.isLocal,
+    required this.message,
+    required this.onReconnect,
+    required this.onClose,
+  });
+
+  final bool isError;
+  final bool isLocal;
+  final String message;
+  final VoidCallback onReconnect;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = isError ? NexusColors.rose : NexusColors.amber;
+    return Material(
+      color: NexusColors.bgElevated.withValues(alpha: 0.96),
+      elevation: 10,
+      shadowColor: Colors.black54,
+      borderRadius: BorderRadius.circular(13),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(13),
+          border: Border.all(
+            color: accent.withValues(alpha: 0.42),
+            width: 1,
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 30,
+              height: 30,
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Icon(
+                isError
+                    ? Icons.error_outline_rounded
+                    : Icons.link_off_rounded,
+                size: 16.5,
+                color: accent,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    isError
+                        ? '连接异常'
+                        : (isLocal ? '本地终端已退出' : 'SSH 会话已断开'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.2,
+                      fontWeight: FontWeight.w600,
+                      color: NexusColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    message,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11.2,
+                      color: NexusColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.icon(
+              onPressed: onReconnect,
+              style: FilledButton.styleFrom(
+                backgroundColor: NexusColors.emerald,
+                foregroundColor: const Color(0xFF042219),
+                minimumSize: const Size(0, 30),
+                padding: const EdgeInsets.symmetric(horizontal: 11),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              icon: const Icon(Icons.refresh_rounded, size: 14.5),
+              label: Text(
+                isLocal ? '重启' : '重连',
+                style: const TextStyle(
+                  fontSize: 11.8,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            const SizedBox(width: 2),
+            IconButton(
+              tooltip: '关闭标签页',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              padding: EdgeInsets.zero,
+              onPressed: onClose,
+              icon: const Icon(
+                Icons.close_rounded,
+                size: 16,
+                color: NexusColors.textMuted,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -1292,7 +1473,7 @@ class _FloatingAutocompletePopupState
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(11),
           border: Border.all(
-            color: NexusColors.borderActive.withValues(alpha: 0.9),
+            color: NexusColors.borderActive.withValues(alpha: 0.85),
             width: 0.9,
           ),
         ),
@@ -1307,7 +1488,7 @@ class _FloatingAutocompletePopupState
                 itemBuilder: (context, idx) {
                   final s = widget.suggestions[idx];
                   final isActiveSelected = widget.isNavigated && idx == safeIdx;
-                  final isSoftPreview = !widget.isNavigated && idx == 0;
+                  final isFirstPassive = !widget.isNavigated && idx == 0;
                   final splitAt = s.matchedPrefixLength.clamp(
                     0,
                     s.fullText.length,
@@ -1322,18 +1503,14 @@ class _FloatingAutocompletePopupState
                       padding: const EdgeInsets.symmetric(horizontal: 10),
                       decoration: BoxDecoration(
                         color: isActiveSelected
-                            ? NexusColors.emerald.withValues(alpha: 0.16)
-                            : (isSoftPreview
-                                  ? Colors.white.withValues(alpha: 0.045)
-                                  : Colors.transparent),
+                            ? NexusColors.emerald.withValues(alpha: 0.22)
+                            : Colors.transparent,
                         border: Border(
                           left: BorderSide(
                             color: isActiveSelected
                                 ? NexusColors.emerald
-                                : (isSoftPreview
-                                      ? NexusColors.borderActive
-                                      : Colors.transparent),
-                            width: 2.5,
+                                : Colors.transparent,
+                            width: 3,
                           ),
                         ),
                       ),
@@ -1373,7 +1550,7 @@ class _FloatingAutocompletePopupState
                             ),
                           ),
                           const SizedBox(width: 8),
-                          if (isSoftPreview && widget.showKeyboardHints) ...[
+                          if (isFirstPassive && widget.showKeyboardHints) ...[
                             Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 4.5,
@@ -1391,7 +1568,7 @@ class _FloatingAutocompletePopupState
                                 '→',
                                 style: TextStyle(
                                   fontSize: 9.5,
-                                  color: NexusColors.textSecondary,
+                                  color: NexusColors.textMuted,
                                   height: 1.1,
                                 ),
                               ),
@@ -1416,11 +1593,15 @@ class _FloatingAutocompletePopupState
               Container(
                 height: 22,
                 padding: const EdgeInsets.symmetric(horizontal: 10),
-                decoration: const BoxDecoration(
-                  color: NexusColors.bgSidebar,
+                decoration: BoxDecoration(
+                  color: widget.isNavigated
+                      ? NexusColors.emerald.withValues(alpha: 0.08)
+                      : NexusColors.bgSidebar,
                   border: Border(
                     top: BorderSide(
-                      color: NexusColors.borderSubtle,
+                      color: widget.isNavigated
+                          ? NexusColors.emerald.withValues(alpha: 0.28)
+                          : NexusColors.borderSubtle,
                       width: 0.6,
                     ),
                   ),
@@ -1428,13 +1609,18 @@ class _FloatingAutocompletePopupState
                 alignment: Alignment.centerLeft,
                 child: Text(
                   widget.isNavigated
-                      ? '↑↓ 切换 · Enter 上屏 · Tab 原生补全 · Esc 关闭'
-                      : '→ 采纳首项 · ↑↓ 选择 · Tab 原生补全 · Esc 关闭',
+                      ? '↑↓ 切换 · Enter 填入 · Esc 取消'
+                      : '${!kIsWeb && Platform.isMacOS ? '⌥' : 'Alt'} + ↓ 选择 · → 采纳 · Tab 补全 · Esc 关闭',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 10,
-                    color: NexusColors.textMuted,
+                    fontWeight: widget.isNavigated
+                        ? FontWeight.w500
+                        : FontWeight.w400,
+                    color: widget.isNavigated
+                        ? NexusColors.emerald.withValues(alpha: 0.9)
+                        : NexusColors.textMuted,
                   ),
                 ),
               ),
