@@ -387,9 +387,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 onPointerDown: (e) => _activePointers.add(e.pointer),
                 onPointerUp: (e) => _activePointers.remove(e.pointer),
                 onPointerCancel: (e) => _activePointers.remove(e.pointer),
-                child: AbsorbPointer(
-                  absorbing: _suppressResizePointers,
-                  child: SafeArea(child: mainLayout),
+                child: ExcludeFocus(
+                  excluding:
+                      controller.isAppLocked || controller.privacyShieldActive,
+                  child: AbsorbPointer(
+                    absorbing: _suppressResizePointers,
+                    child: SafeArea(child: mainLayout),
+                  ),
                 ),
               ),
               if (pendingPrompt != null)

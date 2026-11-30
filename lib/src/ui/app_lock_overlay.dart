@@ -16,6 +16,7 @@ class AppLockOverlay extends StatefulWidget {
 class _AppLockOverlayState extends State<AppLockOverlay> {
   final _passcodeCtrl = TextEditingController();
   final _focusNode = FocusNode();
+  final _toggleObscureFocus = FocusNode(canRequestFocus: false);
 
   bool _verifying = false;
   bool _obscure = true;
@@ -34,6 +35,16 @@ class _AppLockOverlayState extends State<AppLockOverlay> {
   void _onControllerChanged() {
     if (!mounted) return;
     _maybeAutoPromptBiometrics();
+  }
+
+  void _refocusPasscodeField() {
+    if (!mounted) return;
+    _focusNode.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_focusNode.hasFocus) {
+        _focusNode.requestFocus();
+      }
+    });
   }
 
   void _maybeAutoPromptBiometrics() {
@@ -56,30 +67,48 @@ class _AppLockOverlayState extends State<AppLockOverlay> {
     widget.controller.removeListener(_onControllerChanged);
     _passcodeCtrl.dispose();
     _focusNode.dispose();
+    _toggleObscureFocus.dispose();
     super.dispose();
   }
 
   Future<void> _submitPasscode() async {
     final pin = _passcodeCtrl.text;
-    if (pin.isEmpty || _verifying) return;
+    if (_verifying) return;
+    if (pin.isEmpty) {
+      _refocusPasscodeField();
+      return;
+    }
     setState(() {
       _verifying = true;
       _errorText = null;
     });
+    var shouldRefocus = false;
     try {
       final ok = await widget.controller.unlockWithPasscode(pin);
       if (!mounted) return;
       if (!ok) {
         _passcodeCtrl.clear();
-        setState(() => _errorText = '应用密码错误，请重试');
-        _focusNode.requestFocus();
+        shouldRefocus = true;
+        setState(() {
+          _verifying = false;
+          _errorText = '应用密码错误，请重试';
+        });
       }
     } catch (e) {
       if (!mounted) return;
-      setState(() => _errorText = e.toString());
+      shouldRefocus = true;
+      setState(() {
+        _verifying = false;
+        _errorText = e.toString();
+      });
     } finally {
       if (mounted) {
-        setState(() => _verifying = false);
+        if (_verifying) {
+          setState(() => _verifying = false);
+        }
+        if (shouldRefocus) {
+          _refocusPasscodeField();
+        }
       }
     }
   }
@@ -90,16 +119,27 @@ class _AppLockOverlayState extends State<AppLockOverlay> {
       _verifying = true;
       _errorText = null;
     });
+    var shouldRefocus = false;
     try {
       final outcome = await widget.controller.unlockWithBiometrics();
       if (!mounted) return;
-      if (!outcome.succeeded && outcome.errorMessage != null) {
-        setState(() => _errorText = outcome.errorMessage);
-        _focusNode.requestFocus();
+      if (!outcome.succeeded) {
+        shouldRefocus = true;
+        setState(() {
+          _verifying = false;
+          if (outcome.errorMessage != null) {
+            _errorText = outcome.errorMessage;
+          }
+        });
       }
     } finally {
       if (mounted) {
-        setState(() => _verifying = false);
+        if (_verifying) {
+          setState(() => _verifying = false);
+        }
+        if (shouldRefocus) {
+          _refocusPasscodeField();
+        }
       }
     }
   }
@@ -213,7 +253,7 @@ class _AppLockOverlayState extends State<AppLockOverlay> {
                       controller: _passcodeCtrl,
                       focusNode: _focusNode,
                       obscureText: _obscure,
-                      enabled: !_verifying,
+                      readOnly: _verifying,
                       textInputAction: TextInputAction.done,
                       onSubmitted: (_) => _submitPasscode(),
                       style: const TextStyle(
@@ -229,6 +269,7 @@ class _AppLockOverlayState extends State<AppLockOverlay> {
                           color: NexusColors.textMuted,
                         ),
                         suffixIcon: IconButton(
+                          focusNode: _toggleObscureFocus,
                           visualDensity: VisualDensity.compact,
                           onPressed: () => setState(() => _obscure = !_obscure),
                           icon: Icon(

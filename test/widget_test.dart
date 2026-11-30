@@ -1123,13 +1123,24 @@ void main() {
       expect(find.text('Nexus SSH 已锁定'), findsOneWidget);
       expect(find.text('使用 指纹识别 解锁'), findsOneWidget);
 
-      // 2. Wrong passcode shows error and stays locked
+      // 2. Wrong passcode shows error, stays locked, and keeps focus on passcode field
       final lockField = find.widgetWithText(TextField, '输入应用锁密码');
+      expect(tester.widget<TextField>(lockField).focusNode?.hasFocus, isTrue);
+
       await tester.enterText(lockField, '0000');
       await tester.tap(find.text('解锁'));
       await tester.pumpAndSettle();
       expect(find.text('应用密码错误，请重试'), findsOneWidget);
       expect(controller.isAppLocked, isTrue);
+      expect(tester.widget<TextField>(lockField).focusNode?.hasFocus, isTrue);
+
+      // Submitting wrong passcode via keyboard Enter also retains focus on passcode field
+      await tester.enterText(lockField, '1111');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(find.text('应用密码错误，请重试'), findsOneWidget);
+      expect(controller.isAppLocked, isTrue);
+      expect(tester.widget<TextField>(lockField).focusNode?.hasFocus, isTrue);
 
       // 3. Correct passcode unlocks immediately
       await tester.enterText(lockField, '6789');
