@@ -8,6 +8,19 @@
 
 #include "win32_window.h"
 
+// Single-instance synchronization primitives for Nexus SSH on Windows.
+inline constexpr const wchar_t kNexusSingleInstanceMutexName[] =
+    L"Local\\dev.nexusssh.nexus_ssh.single_instance";
+inline constexpr const wchar_t kNexusWindowTitle[] = L"Nexus SSH";
+inline constexpr const wchar_t kNexusWindowClassName[] =
+    L"FLUTTER_RUNNER_WIN32_WINDOW";
+
+inline UINT GetNexusActivateWindowMessage() {
+  static const UINT message =
+      ::RegisterWindowMessageW(L"dev.nexusssh.nexus_ssh.activate");
+  return message;
+}
+
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
  public:
@@ -28,6 +41,9 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Registered Win32 message posted by a secondary launch to wake this window.
+  UINT activate_window_message_ = 0;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

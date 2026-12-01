@@ -281,9 +281,36 @@ class AppUpdateService {
     return digestSink.digest.toString().toLowerCase();
   }
 
+  /// Verifies that [installDir] is writable before exiting the app for
+  /// self-update. Throws a user-facing [StateError] when the directory is
+  /// read-only or UAC-protected (e.g., `C:\Program Files`).
+  @visibleForTesting
+  static Future<void> ensureInstallDirWritable(String installDir) async {
+    final probePath = p.join(
+      installDir,
+      '.nexus_update_write_test_${pid}_${DateTime.now().microsecondsSinceEpoch}.tmp',
+    );
+    final probeFile = File(probePath);
+    try {
+      await probeFile.writeAsString('ok', flush: true);
+      if (probeFile.existsSync()) {
+        await probeFile.delete();
+      }
+    } on FileSystemException catch (e) {
+      final detail = e.osError?.message.trim().isNotEmpty == true
+          ? e.osError!.message.trim()
+          : e.message;
+      throw StateError(
+        '当前安装目录（$installDir）没有写入权限，无法自动覆盖更新。'
+        '请将 Nexus SSH 移动到普通可写目录，或点击「浏览器打开」手动下载替换。（$detail）',
+      );
+    }
+  }
+
   /// Launches the Windows detached updater script that waits for the current
-  /// `nexus_ssh.exe` PID to exit, extracts the verified ZIP into the app folder
-  /// via `robocopy`, and relaunches the new binary.
+  /// `nexus_ssh.exe` PID (and any other instances in the same folder) to exit,
+  /// extracts the verified ZIP into the app folder via `robocopy`, and
+  /// relaunches the new binary.
   Future<void> launchWindowsSelfUpdate({
     required String zipFilePath,
     required VoidCallback onRequestExit,
@@ -302,6 +329,8 @@ class AppUpdateService {
     if (!exeName.toLowerCase().endsWith('.exe')) {
       throw StateError('当前运行路径不支持自动覆盖更新');
     }
+
+    await ensureInstallDirWritable(installDir);
 
     final scriptDir = zipFile.parent;
     final scriptFile = File(p.join(scriptDir.path, 'apply_nexus_update.ps1'));
@@ -329,12 +358,15 @@ class AppUpdateService {
 
     // Use wscript.exe (GUI subsystem) so detached launch from Flutter GUI never
     // fails under DETACHED_PROCESS stdio rules and flashes zero console windows.
+    // Explicitly set workingDirectory to scriptDir so the updater process never
+    // inherits a directory handle on installDir.
     await vbsFile.writeAsString(buildWindowsVbsLauncher(), encoding: ascii);
 
     try {
       await Process.start(
         'wscript.exe',
         ['//B', '//Nologo', vbsFile.path, scriptFile.path],
+        workingDirectory: scriptDir.path,
         mode: ProcessStartMode.detached,
       );
     } catch (_) {
@@ -351,6 +383,7 @@ class AppUpdateService {
           '-File',
           scriptFile.path,
         ],
+        workingDirectory: scriptDir.path,
         mode: ProcessStartMode.detached,
         runInShell: true,
       );
@@ -391,6 +424,11 @@ class AppUpdateService {
 \$exePath = ${psQuote(exePath)}
 \$logPath = ${psQuote(resolvedLog)}
 \$vbsPath = ${psQuote(vbsPath)}
+\$processBaseName = [System.IO.Path]::GetFileNameWithoutExtension(\$exePath)
+\$updateSucceeded = \$false
+
+# Ensure the updater itself never holds a working-directory handle on \$installDir
+Set-Location -LiteralPath \$env:TEMP -ErrorAction SilentlyContinue
 
 function Write-Log([string]\$msg) {
   try {
@@ -398,16 +436,89 @@ function Write-Log([string]\$msg) {
   } catch {}
 }
 
+function Show-UpdateError([string]\$message) {
+  try {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    [void][System.Windows.Forms.MessageBox]::Show(
+      \$message,
+      'Nexus SSH 更新失败',
+      [System.Windows.Forms.MessageBoxButtons]::OK,
+      [System.Windows.Forms.MessageBoxIcon]::Error
+    )
+  } catch {
+    try {
+      \$wshell = New-Object -ComObject WScript.Shell
+      \$null = \$wshell.Popup(\$message, 0, 'Nexus SSH 更新失败', 16)
+    } catch {}
+  }
+}
+
+function Get-LockingAppProcesses {
+  \$normalizedInstall = \$installDir.TrimEnd('\\') + '\\'
+  \$matched = @()
+  foreach (\$proc in @(Get-Process -Name \$processBaseName -ErrorAction SilentlyContinue)) {
+    if (\$proc.Id -eq \$targetPid) {
+      \$matched += \$proc
+      continue
+    }
+    \$procPath = \$null
+    try { \$procPath = \$proc.Path } catch {}
+    if (-not \$procPath) {
+      try {
+        \$cim = Get-CimInstance Win32_Process -Filter "ProcessId=\$(\$proc.Id)" -ErrorAction SilentlyContinue
+        if (\$cim) { \$procPath = \$cim.ExecutablePath }
+      } catch {}
+    }
+    if (\$procPath) {
+      if (\$procPath.Equals(\$exePath, [System.StringComparison]::OrdinalIgnoreCase) -or
+          \$procPath.StartsWith(\$normalizedInstall, [System.StringComparison]::OrdinalIgnoreCase)) {
+        \$matched += \$proc
+      }
+    }
+  }
+  return \$matched
+}
+
 Write-Log "Updater started (targetPid=\$targetPid, installDir=\$installDir)"
 
-# Wait up to 30 seconds for Nexus SSH to exit cleanly
-for (\$i = 0; \$i -lt 120; \$i++) {
+# Phase 1: Wait up to 15 seconds for the launching Nexus SSH process to exit cleanly
+for (\$i = 0; \$i -lt 60; \$i++) {
   if (-not (Get-Process -Id \$targetPid -ErrorAction SilentlyContinue)) {
     break
   }
   Start-Sleep -Milliseconds 250
 }
-Start-Sleep -Milliseconds 350
+
+# Phase 2: Ensure any other Nexus SSH instances running from the same installDir also exit
+\$remaining = @(Get-LockingAppProcesses)
+if (\$remaining.Count -gt 0) {
+  \$pids = (\$remaining | ForEach-Object { \$_.Id }) -join ', '
+  Write-Log "Found remaining same-directory processes: \$pids; requesting graceful close"
+  foreach (\$proc in \$remaining) {
+    try { [void]\$proc.CloseMainWindow() } catch {}
+  }
+  for (\$i = 0; \$i -lt 16; \$i++) {
+    \$remaining = @(Get-LockingAppProcesses)
+    if (\$remaining.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 250
+  }
+}
+
+\$remaining = @(Get-LockingAppProcesses)
+if (\$remaining.Count -gt 0) {
+  \$pids = (\$remaining | ForEach-Object { \$_.Id }) -join ', '
+  Write-Log "Force-stopping lingering same-directory processes: \$pids"
+  foreach (\$proc in \$remaining) {
+    try { Stop-Process -Id \$proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  for (\$i = 0; \$i -lt 20; \$i++) {
+    \$remaining = @(Get-LockingAppProcesses)
+    if (\$remaining.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 250
+  }
+}
+
+Start-Sleep -Milliseconds 400
 
 try {
   if (Test-Path \$stagingDir) {
@@ -419,22 +530,39 @@ try {
 
   # Use robocopy /E (never /MIR) so nested folders merge cleanly while preserving extra user files
   Write-Log "Syncing files to \$installDir via robocopy"
-  & robocopy.exe \$stagingDir \$installDir /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
-  \$rc = \$LASTEXITCODE
+  \$prevEap = \$ErrorActionPreference
+  \$ErrorActionPreference = 'Continue'
+  try {
+    \$roboOut = & robocopy.exe \$stagingDir \$installDir /E /IS /IT /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS 2>&1
+    \$rc = \$LASTEXITCODE
+  } finally {
+    \$ErrorActionPreference = \$prevEap
+  }
   Write-Log "robocopy exit code=\$rc"
   if (\$rc -ge 8) {
-    throw "robocopy failed with exit code \$rc"
+    \$errorLines = @(\$roboOut | ForEach-Object { "\$_".Trim() } | Where-Object { \$_.Length -gt 0 })
+    foreach (\$line in \$errorLines) {
+      Write-Log "robocopy: \$line"
+    }
+    \$detail = if (\$errorLines.Count -gt 0) { (\$errorLines | Select-Object -First 3) -join ' | ' } else { "exit code \$rc" }
+    throw "文件覆盖失败（robocopy exit code=\$rc）：\$detail"
   }
 
   Write-Log "Launching updated \$exePath"
   Start-Process -FilePath \$exePath -WorkingDirectory \$installDir
+  \$updateSucceeded = \$true
   Write-Log "Update completed successfully"
 } catch {
-  Write-Log "ERROR: \$_"
+  \$errText = "\$_"
+  Write-Log "ERROR: \$errText"
+  \$dialogMsg = "Nexus SSH 自动更新未能完成，可能是安装目录被其他程序占用或缺少写入权限。`r`n`r`n详细信息：\$errText`r`n更新日志：\$logPath`r`n`r`n请关闭占用安装目录的程序后重新打开应用重试，或手动下载安装包替换。"
+  Show-UpdateError \$dialogMsg
   throw
 } finally {
   Remove-Item -Recurse -Force \$stagingDir -ErrorAction SilentlyContinue
-  Remove-Item -Force \$zipPath -ErrorAction SilentlyContinue
+  if (\$updateSucceeded) {
+    Remove-Item -Force \$zipPath -ErrorAction SilentlyContinue
+  }
   if (\$vbsPath) {
     Remove-Item -Force \$vbsPath -ErrorAction SilentlyContinue
   }

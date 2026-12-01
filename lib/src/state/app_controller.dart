@@ -2151,10 +2151,15 @@ class AppController extends ChangeNotifier {
     }
     try {
       if (!kIsWeb && Platform.isWindows) {
+        // Explicitly set workingDirectory to systemTemp and detach so the
+        // spawned rundll32 / browser process never inherits the app install
+        // directory as its CWD and locks the folder after Nexus SSH exits.
         await Process.start(
           'rundll32.exe',
           ['url.dll,FileProtocolHandler', trimmed],
+          workingDirectory: Directory.systemTemp.path,
           runInShell: false,
+          mode: ProcessStartMode.detached,
         );
         return true;
       }

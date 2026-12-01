@@ -107,7 +107,7 @@ void main() {
     );
   });
 
-  test('buildWindowsUpdaterScript escapes quotes and targets PID cleanly', () {
+  test('buildWindowsUpdaterScript escapes quotes, checks same-dir locks, and has valid PowerShell syntax', () {
     final script = AppUpdateService.buildWindowsUpdaterScript(
       targetPid: 4321,
       zipPath: r"C:\Temp\it's\nexus.zip",
@@ -117,13 +117,69 @@ void main() {
     );
     expect(script, contains(r'$targetPid = 4321'));
     expect(script, contains(r"'C:\Temp\it''s\nexus.zip'"));
+    expect(script, contains('Set-Location -LiteralPath'));
+    expect(script, contains('Get-LockingAppProcesses'));
+    expect(script, contains('CloseMainWindow'));
+    expect(script, contains('Stop-Process'));
     expect(script, contains('Expand-Archive'));
     expect(script, contains('robocopy.exe'));
+    expect(script, contains('Show-UpdateError'));
+    expect(script, contains(r'if ($updateSucceeded)'));
     expect(script, contains('Start-Process'));
     expect(
       AppUpdateService.buildWindowsVbsLauncher(),
       contains('WScript.Shell'),
     );
+
+    if (Platform.isWindows) {
+      final tempDir = Directory.systemTemp.createTempSync('nexus_ps_parse_');
+      try {
+        final psFile = File('${tempDir.path}\\test_updater.ps1');
+        psFile.writeAsBytesSync(<int>[0xEF, 0xBB, 0xBF, ...utf8.encode(script)]);
+        final result = Process.runSync('powershell.exe', [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          r'$errors = $null; '
+              '[void][System.Management.Automation.Language.Parser]::ParseFile('
+              "'${psFile.path.replaceAll("'", "''")}', [ref]\$null, [ref]\$errors); "
+              r'if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 1 }',
+        ]);
+        expect(
+          result.exitCode,
+          equals(0),
+          reason: 'PowerShell parse errors: ${result.stdout}\n${result.stderr}',
+        );
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    }
+  });
+
+  test('ensureInstallDirWritable succeeds on writable dir and cleans up probe file', () async {
+    final tempDir = await Directory.systemTemp.createTemp('nexus_writable_');
+    try {
+      await AppUpdateService.ensureInstallDirWritable(tempDir.path);
+      expect(tempDir.listSync(), isEmpty);
+
+      final missingDir = '${tempDir.path}${Platform.pathSeparator}nonexistent_dir';
+      await expectLater(
+        AppUpdateService.ensureInstallDirWritable(missingDir),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('没有写入权限'),
+          ),
+        ),
+      );
+    } finally {
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
+    }
   });
 
   test(

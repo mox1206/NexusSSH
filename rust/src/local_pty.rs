@@ -27,6 +27,60 @@ mod desktop_pty {
         LOCAL_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    /// Process-wide Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    /// Every local PTY child process is assigned to this job so if Nexus SSH exits
+    /// (gracefully, via fast `exit(0)`, or unexpectedly), the OS immediately tears
+    /// down all child shells and grandchild processes without leaving orphan handles.
+    #[cfg(windows)]
+    fn windows_pty_job_handle() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        static JOB_HANDLE: OnceLock<Option<isize>> = OnceLock::new();
+        *JOB_HANDLE.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job == 0 {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(job)
+        })
+    }
+
+    #[cfg(windows)]
+    fn assign_child_to_pty_job(pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        let Some(job) = windows_pty_job_handle() else {
+            return;
+        };
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc_handle != 0 {
+                let _ = AssignProcessToJobObject(job, proc_handle);
+                CloseHandle(proc_handle);
+            }
+        }
+    }
+
     fn find_in_path(binary: &str) -> Option<PathBuf> {
         let path_var = std::env::var_os("PATH")?;
         for dir in std::env::split_paths(&path_var) {
@@ -399,6 +453,7 @@ mod desktop_pty {
 
         let Ok(output) = std::process::Command::new(wsl_exe)
             .args(["-l", "-q"])
+            .current_dir(default_home_dir().unwrap_or_else(std::env::temp_dir))
             .env("WSL_UTF8", "1")
             .stdin(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
@@ -547,6 +602,11 @@ mod desktop_pty {
             .map_err(|e| format!("启动本地终端 ({program}) 失败: {e}"))?;
         // Drop slave end immediately so EOF is observed cleanly when the child exits.
         drop(pair.slave);
+
+        #[cfg(windows)]
+        if let Some(child_pid) = child.process_id() {
+            assign_child_to_pty_job(child_pid);
+        }
 
         let killer = child.clone_killer();
         let mut reader = pair
@@ -707,13 +767,18 @@ mod desktop_pty {
         if entries.is_empty() {
             return;
         }
+        // Terminate child shells synchronously (non-blocking TerminateProcess on Windows)
+        // before process exit can race ahead of the cleanup thread, then drop PTY
+        // master handles (ClosePseudoConsole) off the UI thread.
+        for entry in &entries {
+            if let Ok(mut killer) = entry.killer.lock() {
+                let _ = killer.kill();
+            }
+        }
         let _ = std::thread::Builder::new()
             .name("nexus-pty-shutdown".to_string())
             .spawn(move || {
                 for entry in entries {
-                    if let Ok(mut killer) = entry.killer.lock() {
-                        let _ = killer.kill();
-                    }
                     drop(entry);
                 }
             });

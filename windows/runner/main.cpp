@@ -5,8 +5,50 @@
 #include "flutter_window.h"
 #include "utils.h"
 
+namespace {
+
+void ActivateExistingNexusWindow() {
+  const UINT activate_msg = GetNexusActivateWindowMessage();
+  if (activate_msg == 0) {
+    return;
+  }
+
+  HWND existing = nullptr;
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    existing = ::FindWindowW(kNexusWindowClassName, kNexusWindowTitle);
+    if (existing != nullptr) {
+      break;
+    }
+    ::Sleep(50);
+  }
+  if (existing == nullptr) {
+    return;
+  }
+
+  DWORD existing_pid = 0;
+  ::GetWindowThreadProcessId(existing, &existing_pid);
+  if (existing_pid != 0) {
+    ::AllowSetForegroundWindow(existing_pid);
+  }
+  ::PostMessageW(existing, activate_msg, 0, 0);
+}
+
+}  // namespace
+
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
+  // Enforce a single running instance per Windows user session so a second
+  // launch wakes the existing window (even when hidden to tray) instead of
+  // leaving duplicate processes locking files during updates.
+  HANDLE instance_mutex =
+      ::CreateMutexW(nullptr, FALSE, kNexusSingleInstanceMutexName);
+  if (instance_mutex != nullptr &&
+      ::GetLastError() == ERROR_ALREADY_EXISTS) {
+    ActivateExistingNexusWindow();
+    ::CloseHandle(instance_mutex);
+    return EXIT_SUCCESS;
+  }
+
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {
@@ -27,7 +69,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);
-  if (!window.Create(L"Nexus SSH", origin, size)) {
+  if (!window.Create(kNexusWindowTitle, origin, size)) {
+    ::CoUninitialize();
+    if (instance_mutex != nullptr) {
+      ::CloseHandle(instance_mutex);
+    }
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
@@ -39,5 +85,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   ::CoUninitialize();
+  if (instance_mutex != nullptr) {
+    ::CloseHandle(instance_mutex);
+  }
   return EXIT_SUCCESS;
 }
