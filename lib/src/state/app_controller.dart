@@ -11,6 +11,7 @@ import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/rust/ssh_bridge.dart';
 import 'package:nexus_ssh/src/security/biometric_auth_service.dart';
 import 'package:nexus_ssh/src/terminal/command_autocomplete.dart';
+import 'package:nexus_ssh/src/terminal/desktop_ime_backspace_guard.dart';
 import 'package:nexus_ssh/src/terminal/sudo_prompt_detector.dart';
 import 'package:nexus_ssh/src/ui/terminal_palettes.dart';
 import 'package:nexus_ssh/src/update/app_update_models.dart';
@@ -26,11 +27,12 @@ class TerminalSessionItem {
     required this.terminal,
     required this.controller,
     required ByteConversionSink utf8ByteSink,
+    DesktopImeBackspaceGuard? imeBackspaceGuard,
     this.isLocal = false,
     this.localShellProgram = '',
     this.localShellName = '',
     this.localCwd = '',
-  }) {
+  }) : imeBackspaceGuard = imeBackspaceGuard ?? DesktopImeBackspaceGuard() {
     _utf8ByteSink = utf8ByteSink;
   }
 
@@ -38,6 +40,7 @@ class TerminalSessionItem {
   final HostProfile profile;
   final Terminal terminal;
   final TerminalController controller;
+  final DesktopImeBackspaceGuard imeBackspaceGuard;
   final bool isLocal;
   final String localShellProgram;
   String localShellName;
@@ -1381,9 +1384,11 @@ class AppController extends ChangeNotifier {
         'sess_${DateTime.now().millisecondsSinceEpoch}_$_sessionSeq';
 
     late final TerminalSessionItem sessionItem;
+    final imeBackspaceGuard = DesktopImeBackspaceGuard();
     final terminal = Terminal(
       maxLines: 5000,
       platform: _hostTerminalPlatform(),
+      inputHandler: imeBackspaceGuard,
       onTitleChange: (title) {
         sessionItem.remoteTitle = title;
         notifyListeners();
@@ -1420,6 +1425,7 @@ class AppController extends ChangeNotifier {
       terminal: terminal,
       controller: TerminalController(),
       utf8ByteSink: _buildUtf8SinkForTerminal(terminal),
+      imeBackspaceGuard: imeBackspaceGuard,
     );
     sessionItem.lastCols = terminal.viewWidth;
     sessionItem.lastRows = terminal.viewHeight;
@@ -1487,9 +1493,11 @@ class AppController extends ChangeNotifier {
     final shellProgram = chosen?.program ?? '';
 
     late final TerminalSessionItem sessionItem;
+    final imeBackspaceGuard = DesktopImeBackspaceGuard();
     final terminal = Terminal(
       maxLines: 5000,
       platform: _hostTerminalPlatform(),
+      inputHandler: imeBackspaceGuard,
       onTitleChange: (title) {
         sessionItem.remoteTitle = title;
         notifyListeners();
@@ -1535,6 +1543,7 @@ class AppController extends ChangeNotifier {
       terminal: terminal,
       controller: TerminalController(),
       utf8ByteSink: _buildUtf8SinkForTerminal(terminal),
+      imeBackspaceGuard: imeBackspaceGuard,
       isLocal: true,
       localShellProgram: shellProgram,
       localShellName: shellName,
@@ -1784,7 +1793,13 @@ class AppController extends ChangeNotifier {
       }
       _clearAutocompleteForSession(item);
     }
-    item.terminal.keyInput(key, ctrl: ctrl, alt: alt);
+    if (key == TerminalKey.backspace) {
+      item.imeBackspaceGuard.allowDuring(() {
+        item.terminal.keyInput(key, ctrl: ctrl, alt: alt);
+      });
+    } else {
+      item.terminal.keyInput(key, ctrl: ctrl, alt: alt);
+    }
   }
 
   void sendRawSequence(String sessionId, List<int> bytes) {

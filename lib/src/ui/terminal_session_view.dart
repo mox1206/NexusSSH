@@ -465,6 +465,13 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
       return KeyEventResult.handled;
     }
 
+    // Permit legitimate hardware Backspace presses so DesktopImeBackspaceGuard
+    // can distinguish them from xterm3's Windows/Linux IME phantom Backspace.
+    if (key == LogicalKeyboardKey.backspace &&
+        (event is KeyDownEvent || event is KeyRepeatEvent)) {
+      session.imeBackspaceGuard.armForCurrentKeyEvent();
+    }
+
     // 1. Terminal clipboard shortcuts (Smart Ctrl+C, Ctrl+Shift+C/V, macOS Cmd+C/V)
     if (event is KeyDownEvent) {
       final isMac = !kIsWeb && Platform.isMacOS;
