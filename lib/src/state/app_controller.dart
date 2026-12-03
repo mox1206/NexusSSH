@@ -607,8 +607,25 @@ class AppController extends ChangeNotifier {
     _desktopAdapter.hideToTray();
   }
 
+  final List<VoidCallback> _shutdownHooks = [];
+
+  void addShutdownHook(VoidCallback hook) {
+    if (!_shutdownHooks.contains(hook)) {
+      _shutdownHooks.add(hook);
+    }
+  }
+
+  void removeShutdownHook(VoidCallback hook) {
+    _shutdownHooks.remove(hook);
+  }
+
   void exitApplication() {
     _closePromptPending = false;
+    for (final hook in List<VoidCallback>.from(_shutdownHooks)) {
+      try {
+        hook();
+      } catch (_) {}
+    }
     backend.prepareShutdown();
     _desktopAdapter.exitApp();
   }
@@ -1279,6 +1296,36 @@ class AppController extends ChangeNotifier {
       remotePath: remotePath,
     );
   }
+
+  Future<SftpTextFile> sftpReadText(
+    String sessionId,
+    String remotePath, {
+    int maxBytes = 262144,
+  }) => backend.sftpReadText(sessionId, remotePath, maxBytes: maxBytes);
+
+  Future<int> sftpWriteText(
+    String sessionId,
+    String remotePath,
+    String content, {
+    bool createParents = false,
+  }) => backend.sftpWriteText(
+    sessionId,
+    remotePath,
+    content,
+    createParents: createParents,
+  );
+
+  Future<SshExecResult> execCommand(
+    String sessionId,
+    String command, {
+    int timeoutSecs = 30,
+    int maxOutputBytes = 262144,
+  }) => backend.execCommand(
+    sessionId,
+    command,
+    timeoutSecs: timeoutSecs,
+    maxOutputBytes: maxOutputBytes,
+  );
 
   Future<ServerMetrics> fetchServerMetrics(String sessionId) =>
       backend.fetchServerMetrics(sessionId);

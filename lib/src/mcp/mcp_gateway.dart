@@ -1,0 +1,481 @@
+import 'dart:async';
+
+import 'package:nexus_ssh/src/models/ssh_models.dart';
+import 'package:nexus_ssh/src/state/app_controller.dart';
+import 'package:xterm3/xterm.dart';
+
+class McpSessionSummary {
+  const McpSessionSummary({
+    required this.id,
+    required this.title,
+    required this.isLocal,
+    required this.phase,
+    required this.statusMessage,
+    required this.addressLabel,
+    required this.isActive,
+    required this.cols,
+    required this.rows,
+    this.hostId,
+    this.currentSftpPath = '',
+    this.browserAuthUrl,
+    this.hasPendingHostKeyPrompt = false,
+  });
+
+  final String id;
+  final String title;
+  final bool isLocal;
+  final String phase;
+  final String statusMessage;
+  final String addressLabel;
+  final bool isActive;
+  final int cols;
+  final int rows;
+  final String? hostId;
+  final String currentSftpPath;
+  final String? browserAuthUrl;
+  final bool hasPendingHostKeyPrompt;
+
+  Map<String, dynamic> toJson({required bool trustedForAutoApprove}) {
+    return {
+      'session_id': id,
+      'title': title,
+      'type': isLocal ? 'local' : 'ssh',
+      'phase': phase,
+      'status_message': statusMessage,
+      'address': addressLabel,
+      'is_active': isActive,
+      'cols': cols,
+      'rows': rows,
+      if (hostId != null && hostId!.isNotEmpty) 'host_id': hostId,
+      if (currentSftpPath.isNotEmpty) 'current_sftp_path': currentSftpPath,
+      if (browserAuthUrl != null) 'browser_auth_url': browserAuthUrl,
+      if (hasPendingHostKeyPrompt) 'waiting_host_key_confirmation': true,
+      'trusted_for_auto_approve': trustedForAutoApprove,
+    };
+  }
+}
+
+class McpTerminalSnapshot {
+  const McpTerminalSnapshot({
+    required this.sessionId,
+    required this.mode,
+    required this.content,
+    required this.lineCount,
+    required this.totalBufferLines,
+    required this.cols,
+    required this.rows,
+    required this.cursorX,
+    required this.cursorY,
+    required this.isAltBuffer,
+  });
+
+  final String sessionId;
+  final String mode;
+  final String content;
+  final int lineCount;
+  final int totalBufferLines;
+  final int cols;
+  final int rows;
+  final int cursorX;
+  final int cursorY;
+  final bool isAltBuffer;
+
+  Map<String, dynamic> toJson() {
+    return {
+      'session_id': sessionId,
+      'mode': mode,
+      'content': content,
+      'line_count': lineCount,
+      'total_buffer_lines': totalBufferLines,
+      'cols': cols,
+      'rows': rows,
+      'cursor_x': cursorX,
+      'cursor_y': cursorY,
+      'is_alt_buffer': isAltBuffer,
+    };
+  }
+}
+
+/// Redacted host entry exposed to MCP clients (NEVER includes passwords,
+/// private keys, passphrases, or key file contents).
+class McpHostSummary {
+  const McpHostSummary({
+    required this.id,
+    required this.name,
+    required this.host,
+    required this.port,
+    required this.username,
+    required this.group,
+    required this.authMethod,
+    required this.usesProxyJump,
+  });
+
+  final String id;
+  final String name;
+  final String host;
+  final int port;
+  final String username;
+  final String group;
+  final String authMethod;
+  final bool usesProxyJump;
+
+  Map<String, dynamic> toJson() {
+    return {
+      'host_id': id,
+      'name': name,
+      'host': host,
+      'port': port,
+      'username': username,
+      'group': group,
+      'auth_method': authMethod,
+      'uses_proxy_jump': usesProxyJump,
+    };
+  }
+}
+
+/// Narrow, decoupled boundary between the MCP subsystem and the host app.
+/// `AppController` has zero knowledge of MCP; `AppControllerMcpGateway` adapts
+/// it from the outside.
+abstract class McpTerminalGateway {
+  bool get isAppLocked;
+  List<McpSessionSummary> listSessions();
+  McpSessionSummary? findSession(String sessionId);
+  McpTerminalSnapshot readTerminal(
+    String sessionId, {
+    String mode = 'tail',
+    int maxLines = 120,
+  });
+  void writeTerminal(String sessionId, String rawData);
+  Future<SshExecResult> execCommand(
+    String sessionId,
+    String command, {
+    int timeoutSecs = 30,
+    int maxOutputBytes = 262144,
+  });
+  List<McpHostSummary> listHosts();
+  Future<McpSessionSummary> connectHost(
+    String hostId, {
+    int waitTimeoutSecs = 15,
+  });
+  List<LocalShellOption> listLocalShells();
+  Future<McpSessionSummary> openLocalTerminal({
+    String? shellId,
+    String cwd = '',
+    int waitTimeoutSecs = 8,
+  });
+  Future<SftpDirListing> sftpListDir(String sessionId, {String path = ''});
+  Future<SftpTextFile> sftpReadFile(
+    String sessionId,
+    String remotePath, {
+    int maxBytes = 262144,
+  });
+  Future<int> sftpWriteFile(
+    String sessionId,
+    String remotePath,
+    String content, {
+    bool createParents = false,
+  });
+}
+
+/// Reads clean plain text from an `xterm3` [Terminal] buffer without mutating
+/// terminal state.
+McpTerminalSnapshot extractTerminalSnapshot(
+  String sessionId,
+  Terminal terminal, {
+  String mode = 'tail',
+  int maxLines = 120,
+}) {
+  final buf = terminal.buffer;
+  final total = buf.lines.length;
+  final clampedMax = maxLines.clamp(1, 1000);
+  final viewH = terminal.viewHeight > 0 ? terminal.viewHeight : 24;
+
+  final int startLine;
+  final int endLine;
+  final String effectiveMode;
+
+  if (mode == 'viewport' || buf.isAltBuffer) {
+    effectiveMode = buf.isAltBuffer ? 'viewport' : 'viewport';
+    endLine = total;
+    startLine = (total - viewH).clamp(0, total);
+  } else {
+    effectiveMode = 'tail';
+    // Trim trailing completely blank lines below the cursor so output is concise.
+    var lastNonEmpty = buf.absoluteCursorY.clamp(0, total > 0 ? total - 1 : 0);
+    for (var i = total - 1; i > lastNonEmpty; i--) {
+      if (buf.lines[i].getText().trimRight().isNotEmpty) {
+        lastNonEmpty = i;
+        break;
+      }
+    }
+    endLine = total == 0 ? 0 : (lastNonEmpty + 1).clamp(0, total);
+    startLine = (endLine - clampedMax).clamp(0, endLine);
+  }
+
+  final outLines = <String>[];
+  for (var i = startLine; i < endLine; i++) {
+    outLines.add(buf.lines[i].getText().trimRight());
+  }
+
+  return McpTerminalSnapshot(
+    sessionId: sessionId,
+    mode: effectiveMode,
+    content: outLines.join('\n'),
+    lineCount: outLines.length,
+    totalBufferLines: total,
+    cols: terminal.viewWidth,
+    rows: terminal.viewHeight,
+    cursorX: buf.cursorX,
+    cursorY: buf.cursorY,
+    isAltBuffer: buf.isAltBuffer,
+  );
+}
+
+class AppControllerMcpGateway implements McpTerminalGateway {
+  AppControllerMcpGateway(this._controller);
+
+  final AppController _controller;
+
+  @override
+  bool get isAppLocked => _controller.isAppLocked;
+
+  McpSessionSummary _toSummary(TerminalSessionItem s) {
+    final pendingTofu = _controller.nextHostKeyPrompt?.sessionId == s.id;
+    return McpSessionSummary(
+      id: s.id,
+      title: s.tabTitle,
+      isLocal: s.isLocal,
+      phase: s.phase.name,
+      statusMessage: s.statusMessage,
+      addressLabel: s.isLocal ? s.localShellName : s.profile.addressLabel,
+      isActive: _controller.activeSessionId == s.id,
+      cols: s.lastCols,
+      rows: s.lastRows,
+      hostId: s.isLocal ? null : s.profile.id,
+      currentSftpPath: s.currentSftpPath,
+      browserAuthUrl: s.browserAuthUrl,
+      hasPendingHostKeyPrompt: pendingTofu,
+    );
+  }
+
+  TerminalSessionItem _requireSession(String sessionId) {
+    for (final s in _controller.sessions) {
+      if (s.id == sessionId) return s;
+    }
+    throw StateError('未找到会话: $sessionId（请先调用 list_sessions 获取有效 session_id）');
+  }
+
+  @override
+  List<McpSessionSummary> listSessions() {
+    return _controller.sessions.map(_toSummary).toList(growable: false);
+  }
+
+  @override
+  McpSessionSummary? findSession(String sessionId) {
+    for (final s in _controller.sessions) {
+      if (s.id == sessionId) return _toSummary(s);
+    }
+    return null;
+  }
+
+  @override
+  McpTerminalSnapshot readTerminal(
+    String sessionId, {
+    String mode = 'tail',
+    int maxLines = 120,
+  }) {
+    final item = _requireSession(sessionId);
+    return extractTerminalSnapshot(
+      item.id,
+      item.terminal,
+      mode: mode,
+      maxLines: maxLines,
+    );
+  }
+
+  @override
+  void writeTerminal(String sessionId, String rawData) {
+    final item = _requireSession(sessionId);
+    if (item.phase == SessionPhase.disconnected ||
+        item.phase == SessionPhase.error) {
+      throw StateError('会话 ${item.id} 当前未连接 (${item.phase.name})，无法写入');
+    }
+    _controller.executeCommandInSession(sessionId, rawData, autoEnter: false);
+  }
+
+  @override
+  Future<SshExecResult> execCommand(
+    String sessionId,
+    String command, {
+    int timeoutSecs = 30,
+    int maxOutputBytes = 262144,
+  }) async {
+    final item = _requireSession(sessionId);
+    if (item.isLocal) {
+      throw StateError(
+        '会话 $sessionId 是本地终端（无 SSH exec 通道），请改用 write_terminal + read_terminal 控制',
+      );
+    }
+    if (item.phase != SessionPhase.connected &&
+        item.phase != SessionPhase.sftpProgress) {
+      throw StateError('SSH 会话 $sessionId 当前状态为 ${item.phase.name}，尚未就绪');
+    }
+    return _controller.execCommand(
+      sessionId,
+      command,
+      timeoutSecs: timeoutSecs,
+      maxOutputBytes: maxOutputBytes,
+    );
+  }
+
+  @override
+  List<McpHostSummary> listHosts() {
+    return _controller.allHosts
+        .map(
+          (h) => McpHostSummary(
+            id: h.id,
+            name: h.name,
+            host: h.host,
+            port: h.port,
+            username: h.username,
+            group: h.group,
+            authMethod: h.authMethod.wireValue,
+            usesProxyJump: h.usesProxyJump,
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  @override
+  Future<McpSessionSummary> connectHost(
+    String hostId, {
+    int waitTimeoutSecs = 15,
+  }) async {
+    final trimmed = hostId.trim();
+    HostProfile? target;
+    for (final h in _controller.allHosts) {
+      if (h.id == trimmed || h.name == trimmed) {
+        target = h;
+        break;
+      }
+    }
+    if (target == null) {
+      throw StateError('未找到主机: $hostId（请先调用 list_hosts 查看可用 host_id）');
+    }
+
+    final sessionId = await _controller.openSession(target);
+    return _waitForSessionSettled(
+      sessionId,
+      timeout: Duration(seconds: waitTimeoutSecs.clamp(2, 60)),
+    );
+  }
+
+  @override
+  List<LocalShellOption> listLocalShells() {
+    return List<LocalShellOption>.unmodifiable(_controller.localShells);
+  }
+
+  @override
+  Future<McpSessionSummary> openLocalTerminal({
+    String? shellId,
+    String cwd = '',
+    int waitTimeoutSecs = 8,
+  }) async {
+    if (!_controller.isLocalTerminalSupported) {
+      throw StateError('当前平台不支持本地终端');
+    }
+    LocalShellOption? chosen;
+    final wanted = shellId?.trim() ?? '';
+    if (wanted.isNotEmpty) {
+      for (final sh in _controller.localShells) {
+        if (sh.id == wanted ||
+            sh.name.toLowerCase() == wanted.toLowerCase() ||
+            sh.program.toLowerCase() == wanted.toLowerCase()) {
+          chosen = sh;
+          break;
+        }
+      }
+      if (chosen == null) {
+        throw StateError(
+          '未找到本地 Shell: $wanted（请先调用 list_local_shells 查看可用 shell_id）',
+        );
+      }
+    }
+
+    final sessionId = await _controller.openLocalSession(
+      shell: chosen,
+      cwd: cwd.trim(),
+    );
+    return _waitForSessionSettled(
+      sessionId,
+      timeout: Duration(seconds: waitTimeoutSecs.clamp(2, 20)),
+    );
+  }
+
+  Future<McpSessionSummary> _waitForSessionSettled(
+    String sessionId, {
+    required Duration timeout,
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      final summary = findSession(sessionId);
+      if (summary == null) {
+        throw StateError('会话 $sessionId 已被关闭');
+      }
+      if (summary.phase == SessionPhase.connected.name ||
+          summary.phase == SessionPhase.error.name ||
+          summary.phase == SessionPhase.disconnected.name ||
+          summary.hasPendingHostKeyPrompt ||
+          summary.browserAuthUrl != null) {
+        return summary;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+    }
+    final latest = findSession(sessionId);
+    if (latest == null) {
+      throw StateError('会话 $sessionId 已被关闭');
+    }
+    return latest;
+  }
+
+  @override
+  Future<SftpDirListing> sftpListDir(String sessionId, {String path = ''}) {
+    final item = _requireSession(sessionId);
+    if (item.isLocal) {
+      throw StateError('本地终端不支持 SFTP 操作');
+    }
+    return _controller.sftpListDir(sessionId, path: path);
+  }
+
+  @override
+  Future<SftpTextFile> sftpReadFile(
+    String sessionId,
+    String remotePath, {
+    int maxBytes = 262144,
+  }) {
+    final item = _requireSession(sessionId);
+    if (item.isLocal) {
+      throw StateError('本地终端不支持 SFTP 操作');
+    }
+    return _controller.sftpReadText(sessionId, remotePath, maxBytes: maxBytes);
+  }
+
+  @override
+  Future<int> sftpWriteFile(
+    String sessionId,
+    String remotePath,
+    String content, {
+    bool createParents = false,
+  }) {
+    final item = _requireSession(sessionId);
+    if (item.isLocal) {
+      throw StateError('本地终端不支持 SFTP 操作');
+    }
+    return _controller.sftpWriteText(
+      sessionId,
+      remotePath,
+      content,
+      createParents: createParents,
+    );
+  }
+}

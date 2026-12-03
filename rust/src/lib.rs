@@ -408,6 +408,63 @@ pub extern "C" fn nexus_sftp_upload(
 }
 
 #[no_mangle]
+pub extern "C" fn nexus_sftp_read_text(
+    session_id: *const c_char,
+    remote_path: *const c_char,
+    max_bytes: u32,
+) -> *mut c_char {
+    let result = (|| {
+        let sid = cstr_to_str(session_id)?;
+        let p = cstr_to_str(remote_path)?;
+        sftp::read_file_text_blocking(sid, p, max_bytes as usize)
+    })();
+    let resp = match result {
+        Ok(file) => ApiResponse::success(file),
+        Err(e) => ApiResponse::<models::SftpTextFile>::err(e),
+    };
+    into_c_string(resp)
+}
+
+#[no_mangle]
+pub extern "C" fn nexus_sftp_write_text(
+    session_id: *const c_char,
+    remote_path: *const c_char,
+    content: *const c_char,
+    create_parents: u8,
+) -> *mut c_char {
+    let result = (|| {
+        let sid = cstr_to_str(session_id)?;
+        let p = cstr_to_str(remote_path)?;
+        let body = cstr_to_str(content)?;
+        sftp::write_file_text_blocking(sid, p, body, create_parents != 0)
+    })();
+    let resp = match result {
+        Ok(bytes) => ApiResponse::success(bytes),
+        Err(e) => ApiResponse::<u64>::err(e),
+    };
+    into_c_string(resp)
+}
+
+#[no_mangle]
+pub extern "C" fn nexus_session_exec(
+    session_id: *const c_char,
+    command: *const c_char,
+    timeout_secs: u32,
+    max_output_bytes: u32,
+) -> *mut c_char {
+    let result = (|| {
+        let sid = cstr_to_str(session_id)?;
+        let cmd = cstr_to_str(command)?;
+        ssh::exec_command_blocking(sid, cmd, timeout_secs, max_output_bytes as usize)
+    })();
+    let resp = match result {
+        Ok(res) => ApiResponse::success(res),
+        Err(e) => ApiResponse::<models::SshExecResult>::err(e),
+    };
+    into_c_string(resp)
+}
+
+#[no_mangle]
 pub extern "C" fn nexus_fetch_server_metrics(session_id: *const c_char) -> *mut c_char {
     let result = cstr_to_str(session_id).and_then(monitor::fetch_metrics_blocking);
     let resp = match result {

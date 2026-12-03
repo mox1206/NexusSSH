@@ -8,7 +8,7 @@ use russh_sftp::protocol::{FileAttributes, FileType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::models::{SessionStatusEvent, SftpDirListing, SftpEntry};
+use crate::models::{SessionStatusEvent, SftpDirListing, SftpEntry, SftpTextFile};
 use crate::ssh;
 
 static SFTP_CACHE: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<SftpSession>>>>> =
@@ -502,4 +502,171 @@ pub fn upload_file_blocking(
 
         Ok(transferred)
     })
+}
+
+pub fn read_file_text_blocking(
+    session_id: &str,
+    remote_path: &str,
+    max_bytes: usize,
+) -> Result<SftpTextFile, String> {
+    let sid = session_id.trim().to_string();
+    let target = remote_path.trim().to_string();
+    if sid.is_empty() {
+        return Err("会话 ID 不能为空".to_string());
+    }
+    if target.is_empty() {
+        return Err("远端文件路径不能为空".to_string());
+    }
+    let limit = max_bytes.clamp(1024, 2 * 1024 * 1024);
+
+    ssh::runtime().block_on(async move {
+        let sftp_arc = get_or_open_sftp(&sid).await?;
+        match read_file_text_inner(&sftp_arc, &target, limit).await {
+            Ok(file) => Ok(file),
+            Err(_) => {
+                drop_cached_sftp(&sid);
+                let fresh = open_fresh_sftp(&sid).await?;
+                read_file_text_inner(&fresh, &target, limit).await
+            }
+        }
+    })
+}
+
+async fn read_file_text_inner(
+    sftp_arc: &Arc<AsyncMutex<SftpSession>>,
+    target: &str,
+    limit: usize,
+) -> Result<SftpTextFile, String> {
+    let sftp = sftp_arc.lock().await;
+    let resolved = sftp
+        .canonicalize(target)
+        .await
+        .unwrap_or_else(|_| target.to_string());
+    let meta = sftp
+        .metadata(&resolved)
+        .await
+        .map_err(|e| format!("无法获取文件信息 ({resolved}): {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("目标路径是目录而非文件: {resolved}"));
+    }
+    let total_size = meta.len();
+
+    let mut file = sftp
+        .open(&resolved)
+        .await
+        .map_err(|e| format!("打开远端文件失败 ({resolved}): {e}"))?;
+
+    let mut out = Vec::with_capacity(limit.min(total_size as usize).min(65536));
+    let mut chunk = vec![0u8; 32768];
+    let mut truncated = false;
+
+    loop {
+        let remaining = limit.saturating_sub(out.len());
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            if matches!(file.read(&mut probe).await, Ok(n) if n > 0) {
+                truncated = true;
+            }
+            break;
+        }
+        let to_read = remaining.min(chunk.len());
+        let n = file
+            .read(&mut chunk[..to_read])
+            .await
+            .map_err(|e| format!("读取远端文件失败 ({resolved}): {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+
+    let is_binary = out.iter().take(8192).any(|&b| b == 0);
+    let content = if is_binary {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&out).to_string()
+    };
+
+    Ok(SftpTextFile {
+        path: resolved,
+        content,
+        size: total_size,
+        truncated,
+        is_binary,
+    })
+}
+
+pub fn write_file_text_blocking(
+    session_id: &str,
+    remote_path: &str,
+    content: &str,
+    create_parents: bool,
+) -> Result<u64, String> {
+    let sid = session_id.trim().to_string();
+    let target = remote_path.trim().to_string();
+    if sid.is_empty() {
+        return Err("会话 ID 不能为空".to_string());
+    }
+    if target.is_empty() {
+        return Err("远端文件路径不能为空".to_string());
+    }
+    let bytes = content.as_bytes().to_vec();
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("写入内容超过单次 4MB 限制".to_string());
+    }
+
+    ssh::runtime().block_on(async move {
+        let sftp_arc = get_or_open_sftp(&sid).await?;
+        match write_file_text_inner(&sftp_arc, &target, &bytes, create_parents).await {
+            Ok(written) => Ok(written),
+            Err(_) => {
+                drop_cached_sftp(&sid);
+                let fresh = open_fresh_sftp(&sid).await?;
+                write_file_text_inner(&fresh, &target, &bytes, create_parents).await
+            }
+        }
+    })
+}
+
+async fn write_file_text_inner(
+    sftp_arc: &Arc<AsyncMutex<SftpSession>>,
+    target: &str,
+    bytes: &[u8],
+    create_parents: bool,
+) -> Result<u64, String> {
+    let sftp = sftp_arc.lock().await;
+    if create_parents {
+        if let Some((parent, _)) = target.rsplit_once('/') {
+            if !parent.is_empty() {
+                ensure_remote_dir_chain(&sftp, parent).await;
+            }
+        }
+    }
+
+    let mut file = sftp
+        .create(target)
+        .await
+        .map_err(|e| format!("创建或覆盖远端文件失败 ({target}): {e}"))?;
+    file.write_all(bytes)
+        .await
+        .map_err(|e| format!("写入远端文件失败 ({target}): {e}"))?;
+    let _ = file.flush().await;
+    let _ = file.shutdown().await;
+    Ok(bytes.len() as u64)
+}
+
+async fn ensure_remote_dir_chain(sftp: &SftpSession, dir_path: &str) {
+    let is_abs = dir_path.starts_with('/');
+    let mut current = if is_abs {
+        String::from("/")
+    } else {
+        String::new()
+    };
+    for part in dir_path.split('/').filter(|p| !p.is_empty()) {
+        if !current.is_empty() && !current.ends_with('/') {
+            current.push('/');
+        }
+        current.push_str(part);
+        let _ = sftp.create_dir(&current).await;
+    }
 }

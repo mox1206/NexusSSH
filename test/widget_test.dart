@@ -255,6 +255,38 @@ class _LoopbackMockBackend implements SshBackend {
   }) async => 2048;
 
   @override
+  Future<SftpTextFile> sftpReadText(
+    String sessionId,
+    String remotePath, {
+    int maxBytes = 262144,
+  }) async {
+    return SftpTextFile(
+      path: remotePath,
+      content: 'mock file content for $remotePath',
+      size: 32,
+    );
+  }
+
+  @override
+  Future<int> sftpWriteText(
+    String sessionId,
+    String remotePath,
+    String content, {
+    bool createParents = false,
+  }) async => utf8.encode(content).length;
+
+  @override
+  Future<SshExecResult> execCommand(
+    String sessionId,
+    String command, {
+    int timeoutSecs = 30,
+    int maxOutputBytes = 262144,
+  }) async {
+    sentCommands.add(command);
+    return SshExecResult(stdout: 'exec:$command\n', stderr: '', exitCode: 0);
+  }
+
+  @override
   Future<ServerMetrics> fetchServerMetrics(String sessionId) async {
     return const ServerMetrics(
       hostname: 'ubuntu-prod',

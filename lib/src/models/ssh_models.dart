@@ -424,6 +424,58 @@ class SftpDirListing {
   }
 }
 
+class SshExecResult {
+  const SshExecResult({
+    required this.stdout,
+    required this.stderr,
+    this.exitCode,
+    this.timedOut = false,
+    this.truncated = false,
+  });
+
+  final String stdout;
+  final String stderr;
+  final int? exitCode;
+  final bool timedOut;
+  final bool truncated;
+
+  factory SshExecResult.fromJson(Map<String, dynamic> json) {
+    return SshExecResult(
+      stdout: json['stdout'] as String? ?? '',
+      stderr: json['stderr'] as String? ?? '',
+      exitCode: (json['exit_code'] as num?)?.toInt(),
+      timedOut: json['timed_out'] as bool? ?? false,
+      truncated: json['truncated'] as bool? ?? false,
+    );
+  }
+}
+
+class SftpTextFile {
+  const SftpTextFile({
+    required this.path,
+    required this.content,
+    required this.size,
+    this.truncated = false,
+    this.isBinary = false,
+  });
+
+  final String path;
+  final String content;
+  final int size;
+  final bool truncated;
+  final bool isBinary;
+
+  factory SftpTextFile.fromJson(Map<String, dynamic> json) {
+    return SftpTextFile(
+      path: json['path'] as String? ?? '',
+      content: json['content'] as String? ?? '',
+      size: (json['size'] as num?)?.toInt() ?? 0,
+      truncated: json['truncated'] as bool? ?? false,
+      isBinary: json['is_binary'] as bool? ?? false,
+    );
+  }
+}
+
 class SftpTransferProgress {
   const SftpTransferProgress({
     required this.transferId,
@@ -854,6 +906,38 @@ class WebDavConfig {
   bool get hasStoredPassword => hasPassword || password.isNotEmpty;
   bool get hasStoredEncryptionPassword =>
       hasEncryptionPassword || encryptionPassword.isNotEmpty;
+
+  WebDavConfig copyWith({
+    String? url,
+    String? username,
+    String? password,
+    String? remotePath,
+    String? encryptionPassword,
+    bool? hasPassword,
+    bool? hasEncryptionPassword,
+    bool? clearEncryptionPassword,
+    bool? autoSync,
+    SyncMode? defaultSyncMode,
+    int? lastSyncMs,
+    String? lastSyncMessage,
+  }) {
+    return WebDavConfig(
+      url: url ?? this.url,
+      username: username ?? this.username,
+      password: password ?? this.password,
+      remotePath: remotePath ?? this.remotePath,
+      encryptionPassword: encryptionPassword ?? this.encryptionPassword,
+      hasPassword: hasPassword ?? this.hasPassword,
+      hasEncryptionPassword:
+          hasEncryptionPassword ?? this.hasEncryptionPassword,
+      clearEncryptionPassword:
+          clearEncryptionPassword ?? this.clearEncryptionPassword,
+      autoSync: autoSync ?? this.autoSync,
+      defaultSyncMode: defaultSyncMode ?? this.defaultSyncMode,
+      lastSyncMs: lastSyncMs ?? this.lastSyncMs,
+      lastSyncMessage: lastSyncMessage ?? this.lastSyncMessage,
+    );
+  }
 
   factory WebDavConfig.fromJson(Map<String, dynamic> json) {
     final password = json['password'] as String? ?? '';

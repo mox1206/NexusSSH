@@ -1,0 +1,700 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_ssh/src/mcp/mcp_gateway.dart';
+import 'package:nexus_ssh/src/mcp/mcp_models.dart';
+import 'package:nexus_ssh/src/mcp/mcp_overlay.dart';
+import 'package:nexus_ssh/src/mcp/mcp_protocol.dart';
+import 'package:nexus_ssh/src/mcp/mcp_service.dart';
+import 'package:nexus_ssh/src/mcp/mcp_settings_panel.dart';
+import 'package:nexus_ssh/src/models/ssh_models.dart';
+import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:xterm3/xterm.dart';
+
+class _FakeMcpGateway implements McpTerminalGateway {
+  _FakeMcpGateway() {
+    terminal.write('\x1b[32muser@demo:~\$\x1b[0m ls -la\r\n');
+    terminal.write('app.conf\r\n');
+    terminal.write('README.md\r\n');
+  }
+
+  final Terminal terminal = Terminal(maxLines: 500);
+  bool locked = false;
+  bool throwOnExec = false;
+  final List<String> writtenPayloads = [];
+  final List<String> executedCommands = [];
+  final Map<String, String> remoteFiles = {
+    '/app/config.yaml': 'port: 8080\nmode: prod\n',
+  };
+
+  final List<McpSessionSummary> sessions = [
+    const McpSessionSummary(
+      id: 'sess-ssh-1',
+      title: 'Demo Node',
+      isLocal: false,
+      phase: 'connected',
+      statusMessage: 'connected',
+      addressLabel: 'demo@10.0.0.10:22',
+      isActive: true,
+      cols: 80,
+      rows: 24,
+      hostId: 'host-1',
+    ),
+    const McpSessionSummary(
+      id: 'local-1',
+      title: 'PowerShell',
+      isLocal: true,
+      phase: 'connected',
+      statusMessage: 'connected',
+      addressLabel: 'PowerShell',
+      isActive: false,
+      cols: 80,
+      rows: 24,
+    ),
+  ];
+
+  final List<McpHostSummary> hosts = const [
+    McpHostSummary(
+      id: 'host-1',
+      name: 'Demo Node',
+      host: '10.0.0.10',
+      port: 22,
+      username: 'demo',
+      group: 'Lab',
+      authMethod: 'password',
+      usesProxyJump: false,
+    ),
+  ];
+
+  @override
+  bool get isAppLocked => locked;
+
+  @override
+  List<McpSessionSummary> listSessions() => List.unmodifiable(sessions);
+
+  @override
+  McpSessionSummary? findSession(String sessionId) {
+    for (final s in sessions) {
+      if (s.id == sessionId) return s;
+    }
+    return null;
+  }
+
+  @override
+  McpTerminalSnapshot readTerminal(
+    String sessionId, {
+    String mode = 'tail',
+    int maxLines = 120,
+  }) {
+    if (findSession(sessionId) == null) {
+      throw StateError('未找到会话: $sessionId');
+    }
+    return extractTerminalSnapshot(
+      sessionId,
+      terminal,
+      mode: mode,
+      maxLines: maxLines,
+    );
+  }
+
+  @override
+  void writeTerminal(String sessionId, String rawData) {
+    if (findSession(sessionId) == null) {
+      throw StateError('未找到会话: $sessionId');
+    }
+    writtenPayloads.add(rawData);
+    terminal.write(rawData.replaceAll('\r', '\r\n'));
+  }
+
+  @override
+  Future<SshExecResult> execCommand(
+    String sessionId,
+    String command, {
+    int timeoutSecs = 30,
+    int maxOutputBytes = 262144,
+  }) async {
+    if (throwOnExec) {
+      throw StateError('simulated rust transport crash');
+    }
+    executedCommands.add(command);
+    return SshExecResult(
+      stdout: 'ok:$command\n',
+      stderr: '',
+      exitCode: 0,
+    );
+  }
+
+  @override
+  List<McpHostSummary> listHosts() => hosts;
+
+  @override
+  Future<McpSessionSummary> connectHost(
+    String hostId, {
+    int waitTimeoutSecs = 15,
+  }) async {
+    final created = McpSessionSummary(
+      id: 'sess-new-${sessions.length + 1}',
+      title: 'Connected $hostId',
+      isLocal: false,
+      phase: 'connected',
+      statusMessage: 'connected',
+      addressLabel: 'demo@10.0.0.10:22',
+      isActive: true,
+      cols: 80,
+      rows: 24,
+      hostId: hostId,
+    );
+    sessions.add(created);
+    return created;
+  }
+
+  @override
+  List<LocalShellOption> listLocalShells() => const [
+    LocalShellOption(
+      id: 'pwsh',
+      name: 'PowerShell',
+      program: 'powershell.exe',
+      isDefault: true,
+    ),
+  ];
+
+  @override
+  Future<McpSessionSummary> openLocalTerminal({
+    String? shellId,
+    String cwd = '',
+    int waitTimeoutSecs = 8,
+  }) async {
+    final created = McpSessionSummary(
+      id: 'local-new-${sessions.length + 1}',
+      title: shellId ?? 'PowerShell',
+      isLocal: true,
+      phase: 'connected',
+      statusMessage: 'connected',
+      addressLabel: shellId ?? 'PowerShell',
+      isActive: true,
+      cols: 80,
+      rows: 24,
+    );
+    sessions.add(created);
+    return created;
+  }
+
+  @override
+  Future<SftpDirListing> sftpListDir(
+    String sessionId, {
+    String path = '',
+  }) async {
+    return SftpDirListing(
+      currentPath: path.isEmpty ? '/app' : path,
+      entries: const [
+        SftpEntry(
+          name: 'config.yaml',
+          path: '/app/config.yaml',
+          kind: 'file',
+          size: 22,
+          permissionsOctal: 420,
+          permissionsRwx: '-rw-r--r--',
+          modifiedSec: 1700000000,
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<SftpTextFile> sftpReadFile(
+    String sessionId,
+    String remotePath, {
+    int maxBytes = 262144,
+  }) async {
+    final content = remoteFiles[remotePath] ?? '';
+    return SftpTextFile(
+      path: remotePath,
+      content: content,
+      size: utf8.encode(content).length,
+    );
+  }
+
+  @override
+  Future<int> sftpWriteFile(
+    String sessionId,
+    String remotePath,
+    String content, {
+    bool createParents = false,
+  }) async {
+    remoteFiles[remotePath] = content;
+    return utf8.encode(content).length;
+  }
+}
+
+Future<({int status, Map<String, String> headers, String body})> _rawPost(
+  int port,
+  String path, {
+  String? token,
+  String? sessionId,
+  String? hostHeader,
+  String? originHeader,
+  Object? body,
+}) async {
+  final client = HttpClient();
+  try {
+    final req = await client.post('127.0.0.1', port, path);
+    if (hostHeader != null) {
+      req.headers.set(HttpHeaders.hostHeader, hostHeader);
+    }
+    if (originHeader != null) {
+      req.headers.set('origin', originHeader);
+    }
+    if (token != null) {
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+    }
+    if (sessionId != null) {
+      req.headers.set('mcp-session-id', sessionId);
+    }
+    req.headers.contentType = ContentType.json;
+    if (body != null) {
+      req.write(body is String ? body : jsonEncode(body));
+    }
+    final res = await req.close();
+    final text = await utf8.decoder.bind(res).join();
+    final headers = <String, String>{};
+    res.headers.forEach((name, values) {
+      headers[name.toLowerCase()] = values.join(', ');
+    });
+    return (status: res.statusCode, headers: headers, body: text);
+  } finally {
+    client.close(force: true);
+  }
+}
+
+Future<int> _pickFreeLoopbackPort() async {
+  final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final port = s.port;
+  await s.close();
+  return port;
+}
+
+void main() {
+  group('McpService & Streamable HTTP integration', () {
+    late Directory tempDir;
+    late _FakeMcpGateway gateway;
+    late McpService service;
+    late int port;
+    HttpOverrides? previousHttpOverrides;
+
+    setUp(() async {
+      previousHttpOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      tempDir = await Directory.systemTemp.createTemp('nexus_mcp_test_');
+      gateway = _FakeMcpGateway();
+      service = McpService(
+        gateway: gateway,
+        approvalTimeout: const Duration(seconds: 5),
+        serverVersion: '1.0.7',
+      );
+      port = await _pickFreeLoopbackPort();
+      await service.initialize(tempDir.path);
+      await service.updatePort(port);
+      await service.setEnabled(true);
+    });
+
+    tearDown(() async {
+      service.dispose();
+      HttpOverrides.global = previousHttpOverrides;
+      if (tempDir.existsSync()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('enforces auth, DNS rebinding guard, and Streamable HTTP lifecycle', () async {
+      expect(service.isRunning, isTrue);
+      final token = service.config.token;
+      expect(token.length, greaterThanOrEqualTo(32));
+
+      // Missing auth -> 401
+      final unauth = await _rawPost(
+        port,
+        '/mcp',
+        body: {'jsonrpc': '2.0', 'id': 1, 'method': 'ping'},
+      );
+      expect(unauth.status, HttpStatus.unauthorized);
+
+      // DNS rebinding Host -> 403
+      final badHost = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        hostHeader: 'evil.example.com:$port',
+        body: {'jsonrpc': '2.0', 'id': 1, 'method': 'ping'},
+      );
+      expect(badHost.status, HttpStatus.forbidden);
+
+      // Cross-origin Origin -> 403
+      final badOrigin = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        originHeader: 'https://evil.example.com',
+        body: {'jsonrpc': '2.0', 'id': 1, 'method': 'ping'},
+      );
+      expect(badOrigin.status, HttpStatus.forbidden);
+
+      // GET /mcp -> 405 Method Not Allowed per MCP 2025-03-26 spec
+      final client = HttpClient();
+      try {
+        final getReq = await client.get('127.0.0.1', port, '/mcp');
+        getReq.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+        final getRes = await getReq.close();
+        expect(getRes.statusCode, HttpStatus.methodNotAllowed);
+        await getRes.drain<void>();
+      } finally {
+        client.close(force: true);
+      }
+
+      // initialize -> 200 + Mcp-Session-Id
+      final initRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 1,
+          'method': 'initialize',
+          'params': {
+            'protocolVersion': '2025-03-26',
+            'clientInfo': {'name': 'test-client', 'version': '1.0'},
+          },
+        },
+      );
+      expect(initRes.status, HttpStatus.ok);
+      final mcpSid = initRes.headers['mcp-session-id'];
+      expect(mcpSid, isNotNull);
+      expect(mcpSid, isNotEmpty);
+      final initJson = jsonDecode(initRes.body) as Map<String, dynamic>;
+      expect(
+        (initJson['result'] as Map)['protocolVersion'],
+        McpProtocolHandler.latestProtocolVersion,
+      );
+
+      // notifications/initialized -> 202 Accepted
+      final notifRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        sessionId: mcpSid,
+        body: {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+      );
+      expect(notifRes.status, HttpStatus.accepted);
+
+      // Unknown session ID -> 404 (tells Claude Code / Antigravity to re-init)
+      final badSid = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        sessionId: 'expired-session-id',
+        body: {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
+      );
+      expect(badSid.status, HttpStatus.notFound);
+
+      // tools/list -> 11 tools
+      final toolsRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        sessionId: mcpSid,
+        body: {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'},
+      );
+      expect(toolsRes.status, HttpStatus.ok);
+      final toolsJson = jsonDecode(toolsRes.body) as Map<String, dynamic>;
+      final tools = (toolsJson['result'] as Map)['tools'] as List;
+      expect(tools.length, 11);
+    });
+
+    test('read-only tools work cleanly and redact host credentials', () async {
+      final token = service.config.token;
+      service.setPolicy(McpAccessPolicy.readOnly);
+
+      final readRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 10,
+          'method': 'tools/call',
+          'params': {
+            'name': 'read_terminal',
+            'arguments': {'session_id': 'sess-ssh-1', 'mode': 'tail'},
+          },
+        },
+      );
+      expect(readRes.status, HttpStatus.ok);
+      final readPayload = jsonDecode(readRes.body) as Map<String, dynamic>;
+      final contentText =
+          (((readPayload['result'] as Map)['content'] as List).first
+                  as Map)['text']
+              as String;
+      expect(contentText, contains('app.conf'));
+      expect(contentText, contains('README.md'));
+      expect(contentText, isNot(contains('\x1b[')));
+
+      // list_hosts never contains passwords or private keys
+      final hostsRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 11,
+          'method': 'tools/call',
+          'params': {'name': 'list_hosts', 'arguments': <String, dynamic>{}},
+        },
+      );
+      expect(hostsRes.body, contains('Demo Node'));
+      expect(hostsRes.body, isNot(contains('password_value')));
+      expect(hostsRes.body, isNot(contains('private_key')));
+
+      // Write tool blocked in readOnly mode
+      final execRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 12,
+          'method': 'tools/call',
+          'params': {
+            'name': 'exec_command',
+            'arguments': {'session_id': 'sess-ssh-1', 'command': 'uptime'},
+          },
+        },
+      );
+      final execJson = jsonDecode(execRes.body) as Map<String, dynamic>;
+      expect((execJson['result'] as Map)['isError'], isTrue);
+      expect(gateway.executedCommands, isEmpty);
+    });
+
+    test('approval queue, session trust, and high-risk interception work', () async {
+      final token = service.config.token;
+      service.setPolicy(McpAccessPolicy.confirmWrites);
+
+      // 1. Trigger exec_command -> waits for approval
+      final firstFuture = _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 20,
+          'method': 'tools/call',
+          'params': {
+            'name': 'exec_command',
+            'arguments': {'session_id': 'sess-ssh-1', 'command': 'uname -a'},
+          },
+        },
+      );
+
+      // Wait for approval request to appear
+      for (var i = 0; i < 30 && service.nextApproval == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      final req1 = service.nextApproval;
+      expect(req1, isNotNull);
+      expect(req1!.isHighRisk, isFalse);
+
+      // Approve for entire session
+      service.resolveApproval(req1.id, McpApprovalDecision.allowSession);
+      final firstRes = await firstFuture;
+      final firstJson = jsonDecode(firstRes.body) as Map<String, dynamic>;
+      expect((firstJson['result'] as Map)['isError'], isFalse);
+      expect(gateway.executedCommands, contains('uname -a'));
+      expect(service.trustedSessionIds, contains('sess-ssh-1'));
+
+      // 2. Subsequent safe command auto-approves without prompting!
+      final secondRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 21,
+          'method': 'tools/call',
+          'params': {
+            'name': 'exec_command',
+            'arguments': {'session_id': 'sess-ssh-1', 'command': 'df -h'},
+          },
+        },
+      );
+      final secondJson = jsonDecode(secondRes.body) as Map<String, dynamic>;
+      expect((secondJson['result'] as Map)['isError'], isFalse);
+      expect(gateway.executedCommands, contains('df -h'));
+
+      // 3. High-risk command STILL prompts even on a trusted session!
+      final riskyFuture = _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 22,
+          'method': 'tools/call',
+          'params': {
+            'name': 'exec_command',
+            'arguments': {
+              'session_id': 'sess-ssh-1',
+              'command': 'rm -rf /tmp/demo',
+            },
+          },
+        },
+      );
+      for (var i = 0; i < 30 && service.nextApproval == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      final riskyReq = service.nextApproval;
+      expect(riskyReq, isNotNull);
+      expect(riskyReq!.isHighRisk, isTrue);
+
+      // Reject high-risk command
+      service.resolveApproval(riskyReq.id, McpApprovalDecision.deny);
+      final riskyRes = await riskyFuture;
+      final riskyJson = jsonDecode(riskyRes.body) as Map<String, dynamic>;
+      expect((riskyJson['result'] as Map)['isError'], isTrue);
+      expect(gateway.executedCommands, isNot(contains('rm -rf /tmp/demo')));
+    });
+
+    test('rejects all tool calls when app is locked & isolates crashes', () async {
+      final token = service.config.token;
+      service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+
+      // App locked -> rejected
+      gateway.locked = true;
+      final lockedRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 30,
+          'method': 'tools/call',
+          'params': {'name': 'list_sessions', 'arguments': <String, dynamic>{}},
+        },
+      );
+      final lockedJson = jsonDecode(lockedRes.body) as Map<String, dynamic>;
+      expect((lockedJson['result'] as Map)['isError'], isTrue);
+      gateway.locked = false;
+
+      // Crashing gateway call is isolated; subsequent requests still succeed
+      gateway.throwOnExec = true;
+      final crashRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 31,
+          'method': 'tools/call',
+          'params': {
+            'name': 'exec_command',
+            'arguments': {'session_id': 'sess-ssh-1', 'command': 'boom'},
+          },
+        },
+      );
+      expect(crashRes.status, HttpStatus.ok);
+      final crashJson = jsonDecode(crashRes.body) as Map<String, dynamic>;
+      expect((crashJson['result'] as Map)['isError'], isTrue);
+      expect(service.isRunning, isTrue);
+
+      gateway.throwOnExec = false;
+      final healthRes = await _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {'jsonrpc': '2.0', 'id': 32, 'method': 'ping'},
+      );
+      expect(healthRes.status, HttpStatus.ok);
+
+      // Port bind conflict is cleanly contained without throwing
+      final conflictService = McpService(gateway: gateway);
+      final started = await conflictService.updatePort(port);
+      expect(started, isTrue); // still disabled, hasn't bound yet
+      await conflictService.setEnabled(true);
+      expect(conflictService.status, McpServerStatus.error);
+      expect(conflictService.lastError, isNotNull);
+      conflictService.dispose();
+    });
+
+    test('generates valid Antigravity and Claude Code client configs', () {
+      final agy =
+          jsonDecode(service.buildAntigravityConfigJson())
+              as Map<String, dynamic>;
+      final agyEntry =
+          (agy['mcpServers'] as Map)['nexus-ssh'] as Map<String, dynamic>;
+      expect(agyEntry['url'], 'http://127.0.0.1:$port/mcp');
+      expect(
+        (agyEntry['headers'] as Map)['Authorization'],
+        'Bearer ${service.config.token}',
+      );
+
+      final claudeCli = service.buildClaudeCodeCliCommand();
+      expect(claudeCli, contains('claude mcp add --transport http nexus-ssh'));
+      expect(claudeCli, contains('http://127.0.0.1:$port/mcp'));
+      expect(claudeCli, contains(service.config.token));
+
+      final claudeJson =
+          jsonDecode(service.buildClaudeCodeJsonConfig())
+              as Map<String, dynamic>;
+      final claudeEntry =
+          (claudeJson['mcpServers'] as Map)['nexus-ssh']
+              as Map<String, dynamic>;
+      expect(claudeEntry['type'], 'http');
+      expect(claudeEntry['url'], 'http://127.0.0.1:$port/mcp');
+    });
+  });
+
+  group('MCP UI widgets', () {
+    testWidgets('renders McpSettingsPanel and McpWorkspaceOverlay approval modal', (
+      tester,
+    ) async {
+      final gateway = _FakeMcpGateway();
+      final service = McpService(
+        gateway: gateway,
+        approvalTimeout: const Duration(seconds: 5),
+      );
+      addTearDown(service.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: NexusTheme.dark(),
+          home: Scaffold(
+            body: Stack(
+              children: [
+                SingleChildScrollView(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: McpSettingsPanel(service: service),
+                  ),
+                ),
+                Positioned.fill(
+                  child: McpWorkspaceOverlay(
+                    service: service,
+                    isAppLocked: false,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('本地 MCP 服务'), findsOneWidget);
+      expect(find.text('客户端接入配置'), findsOneWidget);
+      // Collapsed by default; tapping expands client config tabs.
+      await tester.ensureVisible(find.text('客户端接入配置'));
+      await tester.tap(find.text('客户端接入配置'));
+      await tester.pumpAndSettle();
+      expect(find.text('Antigravity'), findsOneWidget);
+      expect(find.text('Claude Code CLI'), findsOneWidget);
+    });
+  });
+}

@@ -1,12 +1,17 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/desktop/desktop_tray_service.dart';
+import 'package:nexus_ssh/src/mcp/mcp_gateway.dart';
+import 'package:nexus_ssh/src/mcp/mcp_scope.dart';
+import 'package:nexus_ssh/src/mcp/mcp_service.dart';
 import 'package:nexus_ssh/src/rust/ssh_bridge.dart';
 import 'package:nexus_ssh/src/security/biometric_auth_service.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
 import 'package:nexus_ssh/src/ui/workspace_screen.dart';
+import 'package:nexus_ssh/src/update/app_update_models.dart';
 import 'package:path_provider/path_provider.dart';
 
 Future<void> main() async {
@@ -25,10 +30,30 @@ Future<void> main() async {
   final supportDir = await _resolveAppDataDir();
   await controller.initialize(supportDir);
 
-  runApp(NexusSshApp(controller: controller));
+  McpService? mcpService;
+  if (isDesktopHostPlatform) {
+    try {
+      mcpService = McpService(
+        gateway: AppControllerMcpGateway(controller),
+        serverVersion: AppUpdateConfig.fallbackVersion,
+      );
+      controller.addShutdownHook(() {
+        try {
+          mcpService?.dispose();
+        } catch (_) {}
+      });
+    } catch (_) {
+      mcpService = null;
+    }
+  }
+
+  runApp(NexusSshApp(controller: controller, mcpService: mcpService));
   WidgetsBinding.instance.addPostFrameCallback((_) {
     controller.initDesktopTray();
     controller.scheduleStartupUpdateCheck();
+    if (mcpService != null) {
+      unawaited(mcpService.initialize(supportDir));
+    }
   });
 }
 
@@ -48,17 +73,25 @@ Future<String> _resolveAppDataDir() async {
 }
 
 class NexusSshApp extends StatelessWidget {
-  const NexusSshApp({super.key, required this.controller});
+  const NexusSshApp({
+    super.key,
+    required this.controller,
+    this.mcpService,
+  });
 
   final AppController controller;
+  final McpService? mcpService;
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Nexus SSH',
-      debugShowCheckedModeBanner: false,
-      theme: NexusTheme.dark(),
-      home: WorkspaceScreen(controller: controller),
+    return McpScope(
+      service: mcpService,
+      child: MaterialApp(
+        title: 'Nexus SSH',
+        debugShowCheckedModeBanner: false,
+        theme: NexusTheme.dark(),
+        home: WorkspaceScreen(controller: controller),
+      ),
     );
   }
 }

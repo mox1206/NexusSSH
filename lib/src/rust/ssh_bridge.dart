@@ -72,6 +72,23 @@ abstract class SshBackend {
     required String localPath,
     required String remotePath,
   });
+  Future<SftpTextFile> sftpReadText(
+    String sessionId,
+    String remotePath, {
+    int maxBytes = 262144,
+  });
+  Future<int> sftpWriteText(
+    String sessionId,
+    String remotePath,
+    String content, {
+    bool createParents = false,
+  });
+  Future<SshExecResult> execCommand(
+    String sessionId,
+    String command, {
+    int timeoutSecs = 30,
+    int maxOutputBytes = 262144,
+  });
   Future<ServerMetrics> fetchServerMetrics(String sessionId);
   Future<List<String>> fetchRemoteHistory(
     String sessionId, {
@@ -485,6 +502,63 @@ class RustSshBackend implements SshBackend {
           nexus_sftp_upload(cSid, cTid, cLoc, cRem),
         );
         return (map['data'] as num?)?.toInt() ?? 0;
+      });
+    });
+  }
+
+  @override
+  Future<SftpTextFile> sftpReadText(
+    String sessionId,
+    String remotePath, {
+    int maxBytes = 262144,
+  }) async {
+    return Isolate.run(() {
+      return using((arena) {
+        final cSid = sessionId.toNativeUtf8(allocator: arena);
+        final cRem = remotePath.toNativeUtf8(allocator: arena);
+        final map = _consumeJsonResponse(
+          nexus_sftp_read_text(cSid, cRem, maxBytes),
+        );
+        return SftpTextFile.fromJson(map['data'] as Map<String, dynamic>);
+      });
+    });
+  }
+
+  @override
+  Future<int> sftpWriteText(
+    String sessionId,
+    String remotePath,
+    String content, {
+    bool createParents = false,
+  }) async {
+    return Isolate.run(() {
+      return using((arena) {
+        final cSid = sessionId.toNativeUtf8(allocator: arena);
+        final cRem = remotePath.toNativeUtf8(allocator: arena);
+        final cBody = content.toNativeUtf8(allocator: arena);
+        final map = _consumeJsonResponse(
+          nexus_sftp_write_text(cSid, cRem, cBody, createParents ? 1 : 0),
+        );
+        return (map['data'] as num?)?.toInt() ?? 0;
+      });
+    });
+  }
+
+  @override
+  Future<SshExecResult> execCommand(
+    String sessionId,
+    String command, {
+    int timeoutSecs = 30,
+    int maxOutputBytes = 262144,
+  }) async {
+    return Isolate.run(() {
+      return using((arena) {
+        final cSid = sessionId.toNativeUtf8(allocator: arena);
+        final cCmd = command.toNativeUtf8(allocator: arena);
+        final map = _consumeJsonResponse(
+          nexus_session_exec(cSid, cCmd, timeoutSecs, maxOutputBytes),
+        );
+        return SshExecResult.fromJson(map['data'] as Map<String, dynamic>);
       });
     });
   }

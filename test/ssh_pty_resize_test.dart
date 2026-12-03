@@ -125,6 +125,29 @@ class _RecordingSshBackend implements SshBackend {
   }) async => 0;
 
   @override
+  Future<SftpTextFile> sftpReadText(
+    String sessionId,
+    String remotePath, {
+    int maxBytes = 262144,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<int> sftpWriteText(
+    String sessionId,
+    String remotePath,
+    String content, {
+    bool createParents = false,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<SshExecResult> execCommand(
+    String sessionId,
+    String command, {
+    int timeoutSecs = 30,
+    int maxOutputBytes = 262144,
+  }) => throw UnimplementedError();
+
+  @override
   Future<ServerMetrics> fetchServerMetrics(String sessionId) =>
       throw UnimplementedError();
 

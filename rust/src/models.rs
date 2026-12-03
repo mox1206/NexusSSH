@@ -170,6 +170,24 @@ pub struct LocalShellOption {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshExecResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<u32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SftpTextFile {
+    pub path: String,
+    pub content: String,
+    pub size: u64,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyInspectionResult {
     pub valid: bool,
     pub encrypted: bool,

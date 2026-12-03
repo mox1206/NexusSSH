@@ -4,6 +4,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:nexus_ssh/src/desktop/desktop_shortcuts.dart';
+import 'package:nexus_ssh/src/mcp/mcp_overlay.dart';
+import 'package:nexus_ssh/src/mcp/mcp_scope.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_lock_overlay.dart';
@@ -73,7 +75,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (!controller.initialized ||
         controller.isAppLocked ||
         controller.closePromptPending ||
-        controller.shortcutRecordingActive) {
+        controller.shortcutRecordingActive ||
+        McpScope.peekOf(context)?.nextApproval != null) {
       return false;
     }
     // Pause workspace shortcuts while any modal dialog / bottom sheet is open
@@ -304,6 +307,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         final isDesktop = width >= 780;
         final activeSession = controller.activeSession;
         final pendingPrompt = controller.nextHostKeyPrompt;
+        final mcpService = McpScope.maybeOf(context);
 
         final Widget mainLayout;
         if (!isDesktop) {
@@ -402,6 +406,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     key: ValueKey('tofu_${pendingPrompt.requestId}'),
                     controller: controller,
                     prompt: pendingPrompt,
+                  ),
+                ),
+              if (mcpService != null)
+                Positioned.fill(
+                  child: McpWorkspaceOverlay(
+                    service: mcpService,
+                    isAppLocked: controller.isAppLocked,
                   ),
                 ),
               if (controller.closePromptPending)

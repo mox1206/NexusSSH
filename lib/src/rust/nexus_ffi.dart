@@ -162,6 +162,35 @@ external Pointer<Utf8> nexus_sftp_upload(
   Pointer<Utf8> remotePath,
 );
 
+@Native<Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Uint32)>(
+  isLeaf: false,
+)
+external Pointer<Utf8> nexus_sftp_read_text(
+  Pointer<Utf8> sessionId,
+  Pointer<Utf8> remotePath,
+  int maxBytes,
+);
+
+@Native<
+  Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Uint8)
+>(isLeaf: false)
+external Pointer<Utf8> nexus_sftp_write_text(
+  Pointer<Utf8> sessionId,
+  Pointer<Utf8> remotePath,
+  Pointer<Utf8> content,
+  int createParents,
+);
+
+@Native<Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Uint32, Uint32)>(
+  isLeaf: false,
+)
+external Pointer<Utf8> nexus_session_exec(
+  Pointer<Utf8> sessionId,
+  Pointer<Utf8> command,
+  int timeoutSecs,
+  int maxOutputBytes,
+);
+
 @Native<Pointer<Utf8> Function(Pointer<Utf8>)>(isLeaf: false)
 external Pointer<Utf8> nexus_fetch_server_metrics(Pointer<Utf8> sessionId);
 

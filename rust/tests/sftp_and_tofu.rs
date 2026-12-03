@@ -409,10 +409,19 @@ impl server::Handler for FullLoopbackSshServer {
     async fn exec_request(
         &mut self,
         channel_id: ChannelId,
-        _data: &[u8],
+        data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel_id)?;
+        let cmd = String::from_utf8_lossy(data);
+        if cmd.trim() == "echo nexus_exec_ok && echo err_line >&2 && exit 7" {
+            session.data(channel_id, CryptoVec::from_slice(b"nexus_exec_ok\n"))?;
+            session.extended_data(channel_id, 1, CryptoVec::from_slice(b"err_line\n"))?;
+            session.exit_status_request(channel_id, 7)?;
+            session.eof(channel_id)?;
+            session.close(channel_id)?;
+            return Ok(());
+        }
         let mock_probe = "\
 ===STAT0===\ncpu  1000 0 500 8500 0 0 0 0 0 0\n\
 ===NET0===\n  eth0: 100000 100 0 0 0 0 0 0 50000 80 0 0 0 0 0 0\n\
@@ -593,7 +602,39 @@ fn interactive_tofu_sftp_operations_and_server_telemetry() {
     let after_del = sftp::list_dir_blocking("sftp_sess", "/").expect("list / after delete");
     assert_eq!(after_del.entries.len(), 1);
 
-    // 3. Server Telemetry Monitor over multiplexed exec channel
+    // 2b. SFTP text read/write helpers
+    let readme = sftp::read_file_text_blocking("sftp_sess", "/readme.txt", 4096)
+        .expect("read /readme.txt");
+    assert_eq!(readme.content, "hello nexus sftp");
+    assert!(!readme.truncated);
+    assert!(!readme.is_binary);
+
+    let written = sftp::write_file_text_blocking(
+        "sftp_sess",
+        "/configs/mcp.conf",
+        "enabled=true\nport=47321\n",
+        true,
+    )
+    .expect("write /configs/mcp.conf");
+    assert_eq!(written, 24);
+    let read_back = sftp::read_file_text_blocking("sftp_sess", "/configs/mcp.conf", 4096)
+        .expect("read back /configs/mcp.conf");
+    assert_eq!(read_back.content, "enabled=true\nport=47321\n");
+
+    // 3. Server Telemetry Monitor & standalone exec over multiplexed exec channel
+    let exec_res = ssh::exec_command_blocking(
+        "sftp_sess",
+        "echo nexus_exec_ok && echo err_line >&2 && exit 7",
+        10,
+        65536,
+    )
+    .expect("exec command");
+    assert_eq!(exec_res.stdout, "nexus_exec_ok\n");
+    assert_eq!(exec_res.stderr, "err_line\n");
+    assert_eq!(exec_res.exit_code, Some(7));
+    assert!(!exec_res.timed_out);
+    assert!(!exec_res.truncated);
+
     let metrics = monitor::fetch_metrics_blocking("sftp_sess").expect("fetch telemetry");
     assert_eq!(metrics.hostname, "prod-node-01");
     assert_eq!(metrics.cpu_cores, 4);
