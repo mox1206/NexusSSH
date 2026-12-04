@@ -827,7 +827,13 @@ class _TermiusHostTile extends StatelessWidget {
                   itemBuilder: (_) => const [
                     PopupMenuItem(value: 'edit', child: Text('编辑主机')),
                     PopupMenuItem(value: 'dup', child: Text('克隆副本')),
-                    PopupMenuDivider(),
+                    PopupMenuDivider(
+                      height: 9,
+                      thickness: 0.6,
+                      indent: 10,
+                      endIndent: 10,
+                      color: NexusColors.dividerHairline,
+                    ),
                     PopupMenuItem(
                       value: 'del',
                       child: Text(

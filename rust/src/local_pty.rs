@@ -625,11 +625,21 @@ mod desktop_pty {
             last_size: Mutex::new((pty_size.cols, pty_size.rows)),
         });
 
-        {
+        let old_entry = {
             let mut guard = local_sessions()
                 .lock()
                 .map_err(|_| "本地会话注册表锁异常".to_string())?;
-            guard.insert(session_id.clone(), entry);
+            guard.insert(session_id.clone(), Arc::clone(&entry))
+        };
+        if let Some(old_entry) = old_entry {
+            let _ = std::thread::Builder::new()
+                .name("nexus-pty-close".to_string())
+                .spawn(move || {
+                    if let Ok(mut killer) = old_entry.killer.lock() {
+                        let _ = killer.kill();
+                    }
+                    drop(old_entry);
+                });
         }
 
         ssh::emit_status(SessionStatusEvent::Connected {
@@ -640,6 +650,7 @@ mod desktop_pty {
         });
 
         let sid_for_reader = session_id.clone();
+        let entry_for_reader = Arc::clone(&entry);
         std::thread::Builder::new()
             .name(format!("nexus-pty-read-{session_id}"))
             .spawn(move || {
@@ -647,7 +658,21 @@ mod desktop_pty {
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
-                        Ok(n) => ssh::emit_output(&sid_for_reader, &buf[..n]),
+                        Ok(n) => {
+                            let still_current = local_sessions()
+                                .lock()
+                                .ok()
+                                .and_then(|g| {
+                                    g.get(&sid_for_reader)
+                                        .map(|cur| Arc::ptr_eq(cur, &entry_for_reader))
+                                })
+                                .unwrap_or(false);
+                            if still_current {
+                                ssh::emit_output(&sid_for_reader, &buf[..n]);
+                            } else {
+                                break;
+                            }
+                        }
                         Err(_) => break,
                     }
                 }
@@ -655,8 +680,18 @@ mod desktop_pty {
                 let removed = local_sessions()
                     .lock()
                     .ok()
-                    .and_then(|mut g| g.remove(&sid_for_reader))
-                    .is_some();
+                    .map(|mut g| {
+                        let is_same = g
+                            .get(&sid_for_reader)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &entry_for_reader));
+                        if is_same {
+                            g.remove(&sid_for_reader);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
                 if removed {
                     ssh::emit_status(SessionStatusEvent::Disconnected {
                         session_id: sid_for_reader,

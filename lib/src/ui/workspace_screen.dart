@@ -269,14 +269,32 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                           fontSize: 12,
                         ),
                       ),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.close_rounded, size: 18),
-                        onPressed: () {
-                          controller.closeSessionTab(s.id);
-                          if (controller.sessions.isEmpty) {
-                            Navigator.of(ctx).pop();
-                          }
-                        },
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: s.isLocal ? '新建同类终端' : '复制新连接',
+                            icon: const Icon(
+                              Icons.control_point_duplicate_rounded,
+                              size: 18,
+                              color: NexusColors.emerald,
+                            ),
+                            onPressed: () {
+                              Navigator.of(ctx).pop();
+                              unawaited(controller.duplicateSession(s.id));
+                            },
+                          ),
+                          IconButton(
+                            tooltip: '关闭会话',
+                            icon: const Icon(Icons.close_rounded, size: 18),
+                            onPressed: () {
+                              controller.closeSessionTab(s.id);
+                              if (controller.sessions.isEmpty) {
+                                Navigator.of(ctx).pop();
+                              }
+                            },
+                          ),
+                        ],
                       ),
                       onTap: () {
                         Navigator.of(ctx).pop();
@@ -802,20 +820,48 @@ class _ExpandedSidebarContent extends StatelessWidget {
                       selected: controller.activeSessionId == s.id,
                       showTrailingOnHover: true,
                       onTap: () => controller.selectSession(s.id),
-                      trailing: Tooltip(
-                        message: '关闭会话',
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(5),
-                          onTap: () => controller.closeSessionTab(s.id),
-                          child: const Padding(
-                            padding: EdgeInsets.all(2),
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 14,
-                              color: NexusColors.textMuted,
+                      onSecondaryTapUp: (details) => _showSessionContextMenu(
+                        context,
+                        controller: controller,
+                        session: s,
+                        globalPosition: details.globalPosition,
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Tooltip(
+                            message: s.isLocal ? '新建同类终端' : '复制新连接',
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(5),
+                              onTap: () =>
+                                  unawaited(controller.duplicateSession(s.id)),
+                              child: const Padding(
+                                padding: EdgeInsets.all(2),
+                                child: Icon(
+                                  Icons.control_point_duplicate_rounded,
+                                  size: 14,
+                                  color: NexusColors.emerald,
+                                ),
+                              ),
                             ),
                           ),
-                        ),
+                          const SizedBox(width: 2),
+                          Tooltip(
+                            message: '关闭会话',
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(5),
+                              onTap: () => controller.closeSessionTab(s.id),
+                              child: const Padding(
+                                padding: EdgeInsets.all(2),
+                                child: Icon(
+                                  Icons.close_rounded,
+                                  size: 14,
+                                  color: NexusColors.textMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
               ],
@@ -996,60 +1042,69 @@ class _CollapsedSidebarContent extends StatelessWidget {
                   child: Tooltip(
                     message:
                         '${s.tabTitle} · ${s.isLocal ? '本地终端' : s.profile.addressLabel}',
-                    child: Material(
-                      color: active
-                          ? NexusColors.bgSurface
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(10),
-                      child: InkWell(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onSecondaryTapUp: (details) => _showSessionContextMenu(
+                        context,
+                        controller: controller,
+                        session: s,
+                        globalPosition: details.globalPosition,
+                      ),
+                      child: Material(
+                        color: active
+                            ? NexusColors.bgSurface
+                            : Colors.transparent,
                         borderRadius: BorderRadius.circular(10),
-                        onTap: () => controller.selectSession(s.id),
-                        child: SizedBox(
-                          width: 38,
-                          height: 34,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              if (active)
-                                Positioned(
-                                  left: 2,
-                                  child: Container(
-                                    width: 2.5,
-                                    height: 14,
-                                    decoration: BoxDecoration(
-                                      color: NexusColors.emerald,
-                                      borderRadius: BorderRadius.circular(99),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(10),
+                          onTap: () => controller.selectSession(s.id),
+                          child: SizedBox(
+                            width: 38,
+                            height: 34,
+                            child: Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                if (active)
+                                  Positioned(
+                                    left: 2,
+                                    child: Container(
+                                      width: 2.5,
+                                      height: 14,
+                                      decoration: BoxDecoration(
+                                        color: NexusColors.emerald,
+                                        borderRadius: BorderRadius.circular(99),
+                                      ),
                                     ),
                                   ),
-                                ),
-                              if (s.isLocal)
-                                Icon(
-                                  Icons.terminal_rounded,
-                                  size: 15,
-                                  color: active
-                                      ? NexusColors.cyan
-                                      : NexusColors.textSecondary,
-                                )
-                              else
-                                Container(
-                                  width: 9,
-                                  height: 9,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: dotColor,
-                                    boxShadow: active
-                                        ? [
-                                            BoxShadow(
-                                              color: dotColor.withValues(
-                                                alpha: 0.45,
+                                if (s.isLocal)
+                                  Icon(
+                                    Icons.terminal_rounded,
+                                    size: 15,
+                                    color: active
+                                        ? NexusColors.cyan
+                                        : NexusColors.textSecondary,
+                                  )
+                                else
+                                  Container(
+                                    width: 9,
+                                    height: 9,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: dotColor,
+                                      boxShadow: active
+                                          ? [
+                                              BoxShadow(
+                                                color: dotColor.withValues(
+                                                  alpha: 0.45,
+                                                ),
+                                                blurRadius: 6,
                                               ),
-                                              blurRadius: 6,
-                                            ),
-                                          ]
-                                        : null,
+                                            ]
+                                          : null,
+                                    ),
                                   ),
-                                ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -1568,12 +1623,143 @@ class _RailIconButton extends StatelessWidget {
   }
 }
 
+Future<void> _showSessionContextMenu(
+  BuildContext context, {
+  required AppController controller,
+  required TerminalSessionItem session,
+  required Offset globalPosition,
+}) async {
+  final overlay =
+      Overlay.of(context).context.findRenderObject() as RenderBox?;
+  if (overlay == null) return;
+  final position = RelativeRect.fromRect(
+    Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 1, 1),
+    Offset.zero & overlay.size,
+  );
+  final canDisconnect =
+      !session.isLocal &&
+      (session.phase == SessionPhase.connected ||
+          session.phase == SessionPhase.connecting);
+  final hasOtherTabs = controller.sessions.length > 1;
+
+  final action = await showMenu<String>(
+    context: context,
+    position: position,
+    items: [
+      PopupMenuItem<String>(
+        value: 'duplicate',
+        height: 36,
+        child: Row(
+          children: [
+            const Icon(
+              Icons.control_point_duplicate_rounded,
+              size: 16,
+              color: NexusColors.emerald,
+            ),
+            const SizedBox(width: 10),
+            Text(
+              session.isLocal ? '新建同类终端' : '复制新连接',
+              style: const TextStyle(fontSize: 13),
+            ),
+          ],
+        ),
+      ),
+      PopupMenuItem<String>(
+        value: 'reconnect',
+        height: 36,
+        child: Row(
+          children: [
+            const Icon(
+              Icons.refresh_rounded,
+              size: 16,
+              color: NexusColors.textSecondary,
+            ),
+            const SizedBox(width: 10),
+            Text(
+              session.isLocal ? '重启终端' : '重新连接',
+              style: const TextStyle(fontSize: 13),
+            ),
+          ],
+        ),
+      ),
+      if (canDisconnect)
+        const PopupMenuItem<String>(
+          value: 'disconnect',
+          height: 36,
+          child: Row(
+            children: [
+              Icon(
+                Icons.power_settings_new_rounded,
+                size: 16,
+                color: NexusColors.amber,
+              ),
+              SizedBox(width: 10),
+              Text('断开连接', style: TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
+      const PopupMenuDivider(
+        height: 9,
+        thickness: 0.6,
+        indent: 10,
+        endIndent: 10,
+        color: NexusColors.dividerHairline,
+      ),
+      const PopupMenuItem<String>(
+        value: 'close',
+        height: 36,
+        child: Row(
+          children: [
+            Icon(Icons.close_rounded, size: 16, color: NexusColors.rose),
+            SizedBox(width: 10),
+            Text(
+              '关闭标签页',
+              style: TextStyle(fontSize: 13, color: NexusColors.rose),
+            ),
+          ],
+        ),
+      ),
+      if (hasOtherTabs)
+        const PopupMenuItem<String>(
+          value: 'close_others',
+          height: 36,
+          child: Row(
+            children: [
+              Icon(
+                Icons.tab_unselected_rounded,
+                size: 16,
+                color: NexusColors.textSecondary,
+              ),
+              SizedBox(width: 10),
+              Text('关闭其他标签页', style: TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
+    ],
+  );
+
+  if (action == null) return;
+  switch (action) {
+    case 'duplicate':
+      unawaited(controller.duplicateSession(session.id));
+    case 'reconnect':
+      unawaited(controller.reconnectSession(session.id));
+    case 'disconnect':
+      controller.disconnectSession(session.id);
+    case 'close':
+      controller.closeSessionTab(session.id);
+    case 'close_others':
+      controller.closeOtherSessionTabs(session.id);
+  }
+}
+
 class _SidebarItem extends StatefulWidget {
   const _SidebarItem({
     required this.icon,
     required this.label,
     required this.selected,
     required this.onTap,
+    this.onSecondaryTapUp,
     this.iconSize = 16.5,
     this.iconColor,
     this.badgeText,
@@ -1585,6 +1771,7 @@ class _SidebarItem extends StatefulWidget {
   final String label;
   final bool selected;
   final VoidCallback onTap;
+  final GestureTapUpCallback? onSecondaryTapUp;
   final double iconSize;
   final Color? iconColor;
   final String? badgeText;
@@ -1605,85 +1792,89 @@ class _SidebarItemState extends State<_SidebarItem> {
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1.5),
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: Material(
-          color: widget.selected
-              ? NexusColors.bgSurface
-              : (_hovered
-                    ? NexusColors.bgSurface.withValues(alpha: 0.42)
-                    : Colors.transparent),
-          borderRadius: BorderRadius.circular(9),
-          child: InkWell(
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onSecondaryTapUp: widget.onSecondaryTapUp,
+        child: MouseRegion(
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: Material(
+            color: widget.selected
+                ? NexusColors.bgSurface
+                : (_hovered
+                      ? NexusColors.bgSurface.withValues(alpha: 0.42)
+                      : Colors.transparent),
             borderRadius: BorderRadius.circular(9),
-            onTap: widget.onTap,
-            child: Stack(
-              alignment: Alignment.centerLeft,
-              children: [
-                if (widget.selected)
-                  Positioned(
-                    left: 2.5,
-                    child: Container(
-                      width: 2.5,
-                      height: 14,
-                      decoration: BoxDecoration(
-                        color: NexusColors.emerald,
-                        borderRadius: BorderRadius.circular(99),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(9),
+              onTap: widget.onTap,
+              child: Stack(
+                alignment: Alignment.centerLeft,
+                children: [
+                  if (widget.selected)
+                    Positioned(
+                      left: 2.5,
+                      child: Container(
+                        width: 2.5,
+                        height: 14,
+                        decoration: BoxDecoration(
+                          color: NexusColors.emerald,
+                          borderRadius: BorderRadius.circular(99),
+                        ),
                       ),
                     ),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 11,
-                    vertical: 7.5,
-                  ),
-                  child: Row(
-                    children: [
-                      SizedBox(
-                        width: 18,
-                        child: Center(
-                          child: Icon(
-                            widget.icon,
-                            size: widget.iconSize,
-                            color:
-                                widget.iconColor ??
-                                (widget.selected
-                                    ? NexusColors.emerald
-                                    : NexusColors.textSecondary),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 7.5,
+                    ),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 18,
+                          child: Center(
+                            child: Icon(
+                              widget.icon,
+                              size: widget.iconSize,
+                              color:
+                                  widget.iconColor ??
+                                  (widget.selected
+                                      ? NexusColors.emerald
+                                      : NexusColors.textSecondary),
+                            ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 9),
-                      Expanded(
-                        child: Text(
-                          widget.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: widget.selected
-                                ? FontWeight.w600
-                                : FontWeight.w400,
-                            color: widget.selected
-                                ? NexusColors.textPrimary
-                                : NexusColors.textSecondary,
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Text(
+                            widget.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: widget.selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                              color: widget.selected
+                                  ? NexusColors.textPrimary
+                                  : NexusColors.textSecondary,
+                            ),
                           ),
                         ),
-                      ),
-                      if (widget.badgeText != null)
-                        Text(
-                          widget.badgeText!,
-                          style: const TextStyle(
-                            fontSize: 11.2,
-                            color: NexusColors.textMuted,
+                        if (widget.badgeText != null)
+                          Text(
+                            widget.badgeText!,
+                            style: const TextStyle(
+                              fontSize: 11.2,
+                              color: NexusColors.textMuted,
+                            ),
                           ),
-                        ),
-                      if (showTrailing) widget.trailing!,
-                    ],
+                        if (showTrailing) widget.trailing!,
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -1736,6 +1927,12 @@ class _DesktopSessionTabBar extends StatelessWidget {
                     active: controller.activeSessionId == session.id,
                     onTap: () => controller.selectSession(session.id),
                     onClose: () => controller.closeSessionTab(session.id),
+                    onSecondaryTapUp: (details) => _showSessionContextMenu(
+                      context,
+                      controller: controller,
+                      session: session,
+                      globalPosition: details.globalPosition,
+                    ),
                   ),
                 );
               },
@@ -1755,6 +1952,7 @@ class _TabPill extends StatelessWidget {
     required this.active,
     required this.onTap,
     this.onClose,
+    this.onSecondaryTapUp,
   });
 
   final IconData? icon;
@@ -1763,72 +1961,77 @@ class _TabPill extends StatelessWidget {
   final bool active;
   final VoidCallback onTap;
   final VoidCallback? onClose;
+  final GestureTapUpCallback? onSecondaryTapUp;
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: active ? NexusColors.bgSurface : Colors.transparent,
-      borderRadius: BorderRadius.circular(9),
-      child: InkWell(
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onSecondaryTapUp: onSecondaryTapUp,
+      child: Material(
+        color: active ? NexusColors.bgSurface : Colors.transparent,
         borderRadius: BorderRadius.circular(9),
-        onTap: onTap,
-        child: Container(
-          height: 30,
-          constraints: const BoxConstraints(maxWidth: 190),
-          padding: const EdgeInsets.symmetric(horizontal: 11),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (icon != null) ...[
-                Icon(
-                  icon,
-                  size: 14,
-                  color: active
-                      ? NexusColors.emerald
-                      : NexusColors.textSecondary,
-                ),
-                const SizedBox(width: 6),
-              ] else if (statusColor != null) ...[
-                Container(
-                  width: 7,
-                  height: 7,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: statusColor,
-                  ),
-                ),
-                const SizedBox(width: 7),
-              ],
-              Flexible(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.2,
-                    fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(9),
+          onTap: onTap,
+          child: Container(
+            height: 30,
+            constraints: const BoxConstraints(maxWidth: 190),
+            padding: const EdgeInsets.symmetric(horizontal: 11),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (icon != null) ...[
+                  Icon(
+                    icon,
+                    size: 14,
                     color: active
-                        ? NexusColors.textPrimary
+                        ? NexusColors.emerald
                         : NexusColors.textSecondary,
                   ),
-                ),
-              ),
-              if (onClose != null) ...[
-                const SizedBox(width: 6),
-                InkWell(
-                  borderRadius: BorderRadius.circular(4),
-                  onTap: onClose,
-                  child: const Padding(
-                    padding: EdgeInsets.all(2),
-                    child: Icon(
-                      Icons.close_rounded,
-                      size: 13,
-                      color: NexusColors.textMuted,
+                  const SizedBox(width: 6),
+                ] else if (statusColor != null) ...[
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: statusColor,
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                ],
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.2,
+                      fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                      color: active
+                          ? NexusColors.textPrimary
+                          : NexusColors.textSecondary,
                     ),
                   ),
                 ),
+                if (onClose != null) ...[
+                  const SizedBox(width: 6),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(4),
+                    onTap: onClose,
+                    child: const Padding(
+                      padding: EdgeInsets.all(2),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 13,
+                        color: NexusColors.textMuted,
+                      ),
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),

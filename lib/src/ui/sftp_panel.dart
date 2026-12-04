@@ -789,7 +789,13 @@ class _SftpEntryTile extends StatelessWidget {
                     const PopupMenuItem(value: 'dl', child: Text('下载文件')),
                   const PopupMenuItem(value: 'chmod', child: Text('修改权限 (Chmod)')),
                   const PopupMenuItem(value: 'rename', child: Text('重命名')),
-                  const PopupMenuDivider(),
+                  const PopupMenuDivider(
+                    height: 9,
+                    thickness: 0.6,
+                    indent: 10,
+                    endIndent: 10,
+                    color: NexusColors.dividerHairline,
+                  ),
                   const PopupMenuItem(
                     value: 'del',
                     child: Text(

@@ -36,6 +36,7 @@ class TerminalSessionView extends StatefulWidget {
 
 class _TerminalSessionViewState extends State<TerminalSessionView> {
   final FocusNode _terminalFocus = FocusNode();
+  final ScrollController _terminalScrollController = ScrollController();
   final GlobalKey<TerminalViewState> _terminalViewKey =
       GlobalKey<TerminalViewState>();
   Timer? _delayedFocusTimer;
@@ -44,6 +45,44 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
   bool _hadAppLock = false;
   DateTime? _lastMobileTapAt;
   Offset? _lastMobileTapPos;
+  Offset? _lastOverlayCursorOffset;
+  bool _overlaySyncScheduled = false;
+
+  bool get _hasFloatingOverlay {
+    final s = widget.session;
+    if (s.phase != SessionPhase.connected) return false;
+    if (s.sudoPromptLabel != null && s.profile.hasStoredPassword) return true;
+    return widget.controller.autocompleteEnabled &&
+        s.autocompleteSuggestions.isNotEmpty;
+  }
+
+  void _handleScrollOrTerminalChange() {
+    if (!mounted || !_hasFloatingOverlay) return;
+    _scheduleOverlayPositionSync();
+  }
+
+  void _scheduleOverlayPositionSync() {
+    if (_overlaySyncScheduled || !mounted) return;
+    _overlaySyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _overlaySyncScheduled = false;
+      if (!mounted || !_hasFloatingOverlay) return;
+      final state = _terminalViewKey.currentState;
+      if (state == null) return;
+      Offset? currentCursor;
+      try {
+        currentCursor = state.renderTerminal.cursorOffset;
+      } catch (_) {
+        return;
+      }
+      final prev = _lastOverlayCursorOffset;
+      final cursorMoved =
+          prev == null || (currentCursor - prev).distanceSquared > 0.25;
+      if (cursorMoved) {
+        setState(() {});
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -52,6 +91,8 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
     _hadHostKeyPrompt = widget.controller.nextHostKeyPrompt != null;
     _hadAppLock =
         widget.controller.isAppLocked || widget.controller.privacyShieldActive;
+    _terminalScrollController.addListener(_handleScrollOrTerminalChange);
+    widget.session.terminal.addListener(_handleScrollOrTerminalChange);
     _scheduleTerminalFocus();
   }
 
@@ -59,8 +100,11 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
   void didUpdateWidget(covariant TerminalSessionView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.session.id != widget.session.id) {
+      oldWidget.session.terminal.removeListener(_handleScrollOrTerminalChange);
+      widget.session.terminal.addListener(_handleScrollOrTerminalChange);
       _lastMobileTapAt = null;
       _lastMobileTapPos = null;
+      _lastOverlayCursorOffset = null;
       _scheduleTerminalFocus();
     }
   }
@@ -130,6 +174,9 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
   @override
   void dispose() {
     _delayedFocusTimer?.cancel();
+    widget.session.terminal.removeListener(_handleScrollOrTerminalChange);
+    _terminalScrollController.removeListener(_handleScrollOrTerminalChange);
+    _terminalScrollController.dispose();
     _terminalFocus.dispose();
     super.dispose();
   }
@@ -418,6 +465,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
       try {
         final rt = state.renderTerminal;
         final cursorTopLeft = rt.cursorOffset;
+        _lastOverlayCursorOffset = cursorTopLeft;
         final cellSize = rt.cellSize;
         final lineH = cellSize.height > 0 ? cellSize.height : rt.lineHeight;
 
@@ -448,7 +496,10 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
         return (left: left, top: top);
       } catch (_) {
         // Fallback when RenderTerminal hasn't completed its first layout pass yet
+        _lastOverlayCursorOffset = null;
       }
+    } else {
+      _lastOverlayCursorOffset = null;
     }
 
     final fallbackTop = math.max(margin, canvasHeight - popupHeight - 12);
@@ -617,6 +668,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
     // 1. Termius-style Floating sudo Password Autofill Pill (never shifts terminal height)
     if (session.sudoPromptLabel != null &&
         session.profile.hasStoredPassword) {
+      _scheduleOverlayPositionSync();
       final popupWidth = math.min(320.0, math.max(220.0, canvasWidth - 20));
       const popupHeight = 46.0;
       final pos = _computeCursorPopupPosition(
@@ -651,6 +703,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
     // 2. Termius-style Cursor-Following Command Autocomplete Floating Card
     final suggestions = session.autocompleteSuggestions;
     if (widget.controller.autocompleteEnabled && suggestions.isNotEmpty) {
+      _scheduleOverlayPositionSync();
       const rowHeight = 34.0;
       const verticalPad = 10.0;
       final footerHeight = widget.isMobile ? 0.0 : 22.0;
@@ -904,7 +957,16 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                 ),
               ],
 
-              // Minimal Action Icons (Paste, Aa Appearance, Keybar toggle, Reconnect/Close)
+              // Minimal Action Icons (Duplicate, Paste, Aa Appearance, Keybar toggle, Reconnect/Close)
+              if (!widget.isMobile)
+                _topBarActionIcon(
+                  tooltip: session.isLocal ? '新建同类本地终端' : '复制新连接（同一主机）',
+                  icon: Icons.control_point_duplicate_rounded,
+                  size: 16.5,
+                  onPressed: () {
+                    unawaited(widget.controller.duplicateSession(session.id));
+                  },
+                ),
               if (!widget.isMobile)
                 _topBarActionIcon(
                   tooltip: '复制选中文本',
@@ -992,6 +1054,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                             session.terminal,
                             key: _terminalViewKey,
                             controller: session.controller,
+                            scrollController: _terminalScrollController,
                             focusNode: _terminalFocus,
                             autofocus: true,
                             onKeyEvent: _handleTerminalKeyEvent,

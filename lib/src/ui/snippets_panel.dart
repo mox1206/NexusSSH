@@ -400,7 +400,13 @@ class _SnippetsPanelState extends State<SnippetsPanel> {
                                         value: 'edit',
                                         child: Text('编辑片段'),
                                       ),
-                                      PopupMenuDivider(),
+                                      PopupMenuDivider(
+                                        height: 9,
+                                        thickness: 0.6,
+                                        indent: 10,
+                                        endIndent: 10,
+                                        color: NexusColors.dividerHairline,
+                                      ),
                                       PopupMenuItem(
                                         value: 'del',
                                         child: Text(

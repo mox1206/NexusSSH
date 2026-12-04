@@ -15,6 +15,7 @@ class NexusColors {
   // Subtle hairlines
   static const Color borderSubtle = Color(0xFF262D3D);
   static const Color borderActive = Color(0xFF364057);
+  static const Color dividerHairline = Color(0x14FFFFFF);
 
   // Brand & Semantic Accents (Termius Mint Green + Clean Secondary Tones)
   static const Color emerald = Color(0xFF2AD882);
@@ -58,8 +59,14 @@ class NexusTheme {
         onPrimary: Color(0xFF062819),
         onSecondary: Color(0xFF062538),
         onSurface: NexusColors.textPrimary,
+        outlineVariant: NexusColors.dividerHairline,
       ),
-      dividerColor: NexusColors.borderSubtle,
+      dividerColor: NexusColors.dividerHairline,
+      dividerTheme: const DividerThemeData(
+        color: NexusColors.dividerHairline,
+        thickness: 0.6,
+        space: 1,
+      ),
       splashFactory: InkSparkle.splashFactory,
       cardTheme: CardThemeData(
         color: NexusColors.bgSurface,
@@ -135,7 +142,10 @@ class NexusTheme {
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
-          side: const BorderSide(color: NexusColors.borderActive),
+          side: BorderSide(
+            color: NexusColors.borderActive.withValues(alpha: 0.7),
+            width: 0.8,
+          ),
         ),
       ),
       snackBarTheme: SnackBarThemeData(

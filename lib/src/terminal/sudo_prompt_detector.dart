@@ -17,7 +17,7 @@ class SudoPromptDetector {
   static final List<(RegExp, String)> _patterns = [
     (
       RegExp(
-        r'^\[sudo\]\s+(?:password\s+for\s+.+|.+\s*的密码)\s*[:：]\s*$',
+        r'^\[sudo(?::\s*[^\]]+)?\]\s+(?:password(?:\s+for\s+.+)?|.+\s*的密码)\s*[:：]\s*$',
         caseSensitive: false,
       ),
       '检测到 sudo 密码提示',

@@ -986,3 +986,189 @@ fn handshake_and_pty_inflight_resizes_are_not_dropped() {
         "expected remote PTY to receive handshake resize (146x38) and post-pty window_change (162x44), got pty_sizes={pty_seen:?}, window_changes={wc_seen:?}"
     );
 }
+
+struct ReconnectEchoHandler;
+
+#[async_trait]
+impl server::Handler for ReconnectEchoHandler {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if user == "tester" && password == "s3cr3t!" {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+            })
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, CryptoVec::from_slice(b"RECONNECT_READY$ "))?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let mut reply = b"ECHO:".to_vec();
+        reply.extend_from_slice(data);
+        session.data(channel, CryptoVec::from_slice(&reply))?;
+        Ok(())
+    }
+}
+
+#[test]
+fn reconnect_same_session_id_does_not_evict_new_session_or_emit_stale_disconnect() {
+    let listener = ssh::runtime()
+        .block_on(TcpListener::bind("127.0.0.1:0"))
+        .expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+
+    let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("generate ed25519");
+    let mut server_cfg = server::Config::default();
+    server_cfg.auth_rejection_time = Duration::from_millis(20);
+    server_cfg.keys.push(host_key);
+    let server_cfg = Arc::new(server_cfg);
+
+    ssh::runtime().spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cfg = Arc::clone(&server_cfg);
+            tokio::spawn(async move {
+                if let Ok(session) = server::run_stream(cfg, stream, ReconnectEchoHandler).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+
+    ssh::register_sinks(on_test_output, on_test_status, false);
+
+    let sid = "reconnect_same_sid".to_string();
+    let profile = HostProfile {
+        name: "ReconnectTest".to_string(),
+        host: "127.0.0.1".to_string(),
+        port,
+        username: "tester".to_string(),
+        auth_method: AuthMethod::Password,
+        password: "s3cr3t!".to_string(),
+        ..Default::default()
+    };
+
+    let count_connected = |target: &str| -> usize {
+        CAPTURED_EVENTS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    SessionStatusEvent::Connected { session_id, .. } if session_id == target
+                )
+            })
+            .count()
+    };
+    let count_disconnected = |target: &str| -> usize {
+        CAPTURED_EVENTS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    SessionStatusEvent::Disconnected { session_id, .. } if session_id == target
+                )
+            })
+            .count()
+    };
+
+    // 1. Connect initial session
+    ssh::start_session(sid.clone(), profile.clone(), 80, 24).expect("start initial session");
+    for _ in 0..80 {
+        if count_connected(&sid) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(count_connected(&sid), 1, "initial session should connect");
+
+    // 2. Reconnect directly with the same session_id while still connected
+    ssh::start_session(sid.clone(), profile, 100, 30).expect("reconnect same session_id");
+    for _ in 0..80 {
+        if count_connected(&sid) >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(count_connected(&sid), 2, "reconnected session should connect");
+
+    // Allow the superseded session's async teardown to finish completely
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(
+        count_disconnected(&sid),
+        0,
+        "superseded session must not emit a stale Disconnected event for the reconnected session_id"
+    );
+
+    // 3. New session must still be registered and responsive
+    ssh::write_to_session(&sid, b"RECONNECT_OK\n").expect("write to reconnected session");
+    let mut saw_echo = false;
+    for _ in 0..60 {
+        let out = String::from_utf8_lossy(
+            &CAPTURED_OUTPUT
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap(),
+        )
+        .to_string();
+        if out.contains("ECHO:RECONNECT_OK") {
+            saw_echo = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_echo, "reconnected session should stay live and echo writes");
+
+    // 4. Explicit disconnect on the active generation still emits Disconnected cleanly
+    ssh::disconnect_session(&sid).expect("explicit disconnect");
+    for _ in 0..60 {
+        if count_disconnected(&sid) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(count_disconnected(&sid), 1, "explicit disconnect should emit Disconnected");
+}

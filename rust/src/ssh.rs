@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ pub struct ClientHandler {
 }
 
 struct ActiveSessionEntry {
+    generation: u64,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     handle: Option<Arc<client::Handle<ClientHandler>>>,
     sudo_password: Option<Zeroizing<String>>,
@@ -51,6 +52,7 @@ static SESSIONS: OnceLock<Mutex<HashMap<String, ActiveSessionEntry>>> = OnceLock
 static PENDING_TOFU: OnceLock<Mutex<HashMap<String, PendingHostKeyDecision>>> = OnceLock::new();
 static SINKS: OnceLock<Mutex<Option<(OutputSinkFn, StatusSinkFn)>>> = OnceLock::new();
 static INTERACTIVE_TOFU_ENABLED: AtomicBool = AtomicBool::new(false);
+static SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
@@ -1101,33 +1103,40 @@ pub fn start_session(
         None
     };
 
+    let generation = SESSION_GENERATION.fetch_add(1, Ordering::Relaxed);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
-    {
+    let replaced_old = {
         let mut map = sessions()
             .lock()
             .map_err(|_| "会话管理器锁异常".to_string())?;
-        if let Some(old_entry) = map.insert(
+        map.insert(
             session_id.clone(),
             ActiveSessionEntry {
+                generation,
                 cmd_tx,
                 handle: None,
                 sudo_password,
             },
-        ) {
-            let _ = old_entry.cmd_tx.send(SessionCommand::Disconnect);
-        }
+        )
+    };
+    if let Some(old_entry) = replaced_old {
+        crate::sftp::drop_cached_sftp(&session_id);
+        crate::monitor::drop_cached_metrics(&session_id);
+        let _ = old_entry.cmd_tx.send(SessionCommand::Disconnect);
     }
 
     let mut latest_pty_size = PtyWindowSize::normalized(cols.max(20), rows.max(8), 0, 0);
 
     runtime().spawn(async move {
-        emit_status(SessionStatusEvent::Connecting {
-            session_id: session_id.clone(),
-            message: format!(
-                "正在连接 {}@{}:{} ...",
-                profile.username, profile.host, profile.port
-            ),
-        });
+        if is_current_generation(&session_id, generation) {
+            emit_status(SessionStatusEvent::Connecting {
+                session_id: session_id.clone(),
+                message: format!(
+                    "正在连接 {}@{}:{} ...",
+                    profile.username, profile.host, profile.port
+                ),
+            });
+        }
 
         let established = tokio::select! {
             res = establish_authenticated_chain(
@@ -1152,21 +1161,23 @@ pub fn start_session(
             mut disconnect_rx,
         } = match established {
             None => {
-                cleanup_session(&session_id);
-                emit_status(SessionStatusEvent::Disconnected {
-                    session_id,
-                    exit_code: None,
-                    reason: "已取消连接".to_string(),
-                });
+                if cleanup_session_for_gen(&session_id, generation) {
+                    emit_status(SessionStatusEvent::Disconnected {
+                        session_id,
+                        exit_code: None,
+                        reason: "已取消连接".to_string(),
+                    });
+                }
                 return;
             }
             Some(Ok(chain)) => chain,
             Some(Err(err)) => {
-                cleanup_session(&session_id);
-                emit_status(SessionStatusEvent::Error {
-                    session_id,
-                    message: err,
-                });
+                if cleanup_session_for_gen(&session_id, generation) {
+                    emit_status(SessionStatusEvent::Error {
+                        session_id,
+                        message: err,
+                    });
+                }
                 return;
             }
         };
@@ -1174,7 +1185,9 @@ pub fn start_session(
         let handle = Arc::new(raw_handle);
         if let Ok(mut map) = sessions().lock() {
             if let Some(entry) = map.get_mut(&session_id) {
-                entry.handle = Some(Arc::clone(&handle));
+                if entry.generation == generation {
+                    entry.handle = Some(Arc::clone(&handle));
+                }
             }
         }
 
@@ -1184,13 +1197,15 @@ pub fn start_session(
         };
         let mut channel = match open_channel_res {
             None => {
-                cleanup_session(&session_id);
+                let should_emit = cleanup_session_for_gen(&session_id, generation);
                 drop(handle);
-                emit_status(SessionStatusEvent::Disconnected {
-                    session_id,
-                    exit_code: None,
-                    reason: "已主动断开连接".to_string(),
-                });
+                if should_emit {
+                    emit_status(SessionStatusEvent::Disconnected {
+                        session_id,
+                        exit_code: None,
+                        reason: "已主动断开连接".to_string(),
+                    });
+                }
                 if !jump_handles.is_empty() {
                     runtime().spawn(disconnect_jump_handles(jump_handles));
                 }
@@ -1198,22 +1213,24 @@ pub fn start_session(
             }
             Some(Ok(Ok(ch))) => ch,
             Some(Ok(Err(e))) => {
-                cleanup_session(&session_id);
-                emit_status(SessionStatusEvent::Error {
-                    session_id,
-                    message: format!("打开 SSH 会话通道失败: {e}"),
-                });
+                if cleanup_session_for_gen(&session_id, generation) {
+                    emit_status(SessionStatusEvent::Error {
+                        session_id,
+                        message: format!("打开 SSH 会话通道失败: {e}"),
+                    });
+                }
                 if !jump_handles.is_empty() {
                     runtime().spawn(disconnect_jump_handles(jump_handles));
                 }
                 return;
             }
             Some(Err(_)) => {
-                cleanup_session(&session_id);
-                emit_status(SessionStatusEvent::Error {
-                    session_id,
-                    message: "打开 SSH 会话通道超时".to_string(),
-                });
+                if cleanup_session_for_gen(&session_id, generation) {
+                    emit_status(SessionStatusEvent::Error {
+                        session_id,
+                        message: "打开 SSH 会话通道超时".to_string(),
+                    });
+                }
                 if !jump_handles.is_empty() {
                     runtime().spawn(disconnect_jump_handles(jump_handles));
                 }
@@ -1222,13 +1239,15 @@ pub fn start_session(
         };
 
         if drain_pending_handshake_cmds(&mut cmd_rx, &mut latest_pty_size) {
-            cleanup_session(&session_id);
+            let should_emit = cleanup_session_for_gen(&session_id, generation);
             drop(handle);
-            emit_status(SessionStatusEvent::Disconnected {
-                session_id,
-                exit_code: None,
-                reason: "已主动断开连接".to_string(),
-            });
+            if should_emit {
+                emit_status(SessionStatusEvent::Disconnected {
+                    session_id,
+                    exit_code: None,
+                    reason: "已主动断开连接".to_string(),
+                });
+            }
             if !jump_handles.is_empty() {
                 runtime().spawn(disconnect_jump_handles(jump_handles));
             }
@@ -1253,13 +1272,15 @@ pub fn start_session(
         };
         match pty_res {
             None => {
-                cleanup_session(&session_id);
+                let should_emit = cleanup_session_for_gen(&session_id, generation);
                 drop(handle);
-                emit_status(SessionStatusEvent::Disconnected {
-                    session_id,
-                    exit_code: None,
-                    reason: "已主动断开连接".to_string(),
-                });
+                if should_emit {
+                    emit_status(SessionStatusEvent::Disconnected {
+                        session_id,
+                        exit_code: None,
+                        reason: "已主动断开连接".to_string(),
+                    });
+                }
                 if !jump_handles.is_empty() {
                     runtime().spawn(disconnect_jump_handles(jump_handles));
                 }
@@ -1267,22 +1288,24 @@ pub fn start_session(
             }
             Some(Ok(Ok(()))) => {}
             Some(Ok(Err(e))) => {
-                cleanup_session(&session_id);
-                emit_status(SessionStatusEvent::Error {
-                    session_id,
-                    message: format!("请求 PTY 终端失败: {e}"),
-                });
+                if cleanup_session_for_gen(&session_id, generation) {
+                    emit_status(SessionStatusEvent::Error {
+                        session_id,
+                        message: format!("请求 PTY 终端失败: {e}"),
+                    });
+                }
                 if !jump_handles.is_empty() {
                     runtime().spawn(disconnect_jump_handles(jump_handles));
                 }
                 return;
             }
             Some(Err(_)) => {
-                cleanup_session(&session_id);
-                emit_status(SessionStatusEvent::Error {
-                    session_id,
-                    message: "请求 PTY 终端超时".to_string(),
-                });
+                if cleanup_session_for_gen(&session_id, generation) {
+                    emit_status(SessionStatusEvent::Error {
+                        session_id,
+                        message: "请求 PTY 终端超时".to_string(),
+                    });
+                }
                 if !jump_handles.is_empty() {
                     runtime().spawn(disconnect_jump_handles(jump_handles));
                 }
@@ -1296,13 +1319,15 @@ pub fn start_session(
         };
         match shell_res {
             None => {
-                cleanup_session(&session_id);
+                let should_emit = cleanup_session_for_gen(&session_id, generation);
                 drop(handle);
-                emit_status(SessionStatusEvent::Disconnected {
-                    session_id,
-                    exit_code: None,
-                    reason: "已主动断开连接".to_string(),
-                });
+                if should_emit {
+                    emit_status(SessionStatusEvent::Disconnected {
+                        session_id,
+                        exit_code: None,
+                        reason: "已主动断开连接".to_string(),
+                    });
+                }
                 if !jump_handles.is_empty() {
                     runtime().spawn(disconnect_jump_handles(jump_handles));
                 }
@@ -1310,22 +1335,24 @@ pub fn start_session(
             }
             Some(Ok(Ok(()))) => {}
             Some(Ok(Err(e))) => {
-                cleanup_session(&session_id);
-                emit_status(SessionStatusEvent::Error {
-                    session_id,
-                    message: format!("启动远程 Shell 失败: {e}"),
-                });
+                if cleanup_session_for_gen(&session_id, generation) {
+                    emit_status(SessionStatusEvent::Error {
+                        session_id,
+                        message: format!("启动远程 Shell 失败: {e}"),
+                    });
+                }
                 if !jump_handles.is_empty() {
                     runtime().spawn(disconnect_jump_handles(jump_handles));
                 }
                 return;
             }
             Some(Err(_)) => {
-                cleanup_session(&session_id);
-                emit_status(SessionStatusEvent::Error {
-                    session_id,
-                    message: "启动远程 Shell 超时".to_string(),
-                });
+                if cleanup_session_for_gen(&session_id, generation) {
+                    emit_status(SessionStatusEvent::Error {
+                        session_id,
+                        message: "启动远程 Shell 超时".to_string(),
+                    });
+                }
                 if !jump_handles.is_empty() {
                     runtime().spawn(disconnect_jump_handles(jump_handles));
                 }
@@ -1347,6 +1374,14 @@ pub fn start_session(
                 ),
             )
             .await;
+        }
+
+        if !is_current_generation(&session_id, generation) {
+            drop(handle);
+            if !jump_handles.is_empty() {
+                runtime().spawn(disconnect_jump_handles(jump_handles));
+            }
+            return;
         }
 
         store::mark_host_connected(&profile.id);
@@ -1380,10 +1415,14 @@ pub fn start_session(
                 maybe_msg = channel.wait() => {
                     match maybe_msg {
                         Some(ChannelMsg::Data { ref data }) => {
-                            emit_output(&session_id, data);
+                            if is_current_generation(&session_id, generation) {
+                                emit_output(&session_id, data);
+                            }
                         }
                         Some(ChannelMsg::ExtendedData { ref data, .. }) => {
-                            emit_output(&session_id, data);
+                            if is_current_generation(&session_id, generation) {
+                                emit_output(&session_id, data);
+                            }
                         }
                         Some(ChannelMsg::ExitStatus { exit_status }) => {
                             exit_code = Some(exit_status);
@@ -1417,7 +1456,9 @@ pub fn start_session(
                     while let Ok(Some(msg)) = tokio::time::timeout_at(drain_deadline, channel.wait()).await {
                         match msg {
                             ChannelMsg::Data { ref data } | ChannelMsg::ExtendedData { ref data, .. } => {
-                                emit_output(&session_id, data);
+                                if is_current_generation(&session_id, generation) {
+                                    emit_output(&session_id, data);
+                                }
                             }
                             ChannelMsg::ExitStatus { exit_status } => {
                                 exit_code = Some(exit_status);
@@ -1511,13 +1552,15 @@ pub fn start_session(
             .or_else(|| disconnect_rx.borrow().clone())
             .unwrap_or_else(|| "远程会话已关闭".to_string());
 
-        cleanup_session(&session_id);
+        let should_emit = cleanup_session_for_gen(&session_id, generation);
         drop(handle);
-        emit_status(SessionStatusEvent::Disconnected {
-            session_id,
-            exit_code,
-            reason: disconnect_reason,
-        });
+        if should_emit {
+            emit_status(SessionStatusEvent::Disconnected {
+                session_id,
+                exit_code,
+                reason: disconnect_reason,
+            });
+        }
         if !jump_handles.is_empty() {
             runtime().spawn(disconnect_jump_handles(jump_handles));
         }
@@ -1614,12 +1657,38 @@ pub fn disconnect_all_sessions() {
     }
 }
 
-fn cleanup_session(session_id: &str) {
-    if let Ok(mut guard) = sessions().lock() {
-        guard.remove(session_id);
+fn is_current_generation(session_id: &str, generation: u64) -> bool {
+    sessions()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(session_id).map(|e| e.generation == generation))
+        .unwrap_or(false)
+}
+
+/// Cleans up a session task only if it has NOT been superseded by a newer
+/// reconnect generation sharing the same `session_id`.
+///
+/// Returns `true` when this task should emit its final `Disconnected`/`Error`
+/// status event, and `false` when a newer generation now owns `session_id`.
+fn cleanup_session_for_gen(session_id: &str, generation: u64) -> bool {
+    let superseded = if let Ok(mut guard) = sessions().lock() {
+        match guard.get(session_id) {
+            Some(entry) if entry.generation != generation => true,
+            Some(_) => {
+                guard.remove(session_id);
+                false
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+    if superseded {
+        return false;
     }
     crate::sftp::drop_cached_sftp(session_id);
     crate::monitor::drop_cached_metrics(session_id);
+    true
 }
 
 pub fn inspect_private_key(

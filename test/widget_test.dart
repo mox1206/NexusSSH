@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -835,6 +836,10 @@ void main() {
     );
     expect(
       SudoPromptDetector.matchLine('[sudo] demo 的密码：'),
+      isNotNull,
+    );
+    expect(
+      SudoPromptDetector.matchLine('[sudo: authenticate] Password: '),
       isNotNull,
     );
     expect(SudoPromptDetector.matchLine('Password: '), isNotNull);
@@ -1700,6 +1705,185 @@ void main() {
       expect(find.text('剪贴板 30 秒自动清空'), findsOneWidget);
       await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'Sudo prompt pill still appears after scrollback hits maxLines, across retries, at viewport bottom, and after tab switches',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final backend = _LoopbackMockBackend();
+      final controller = AppController(backend: backend);
+      await controller.initialize('');
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(NexusSshApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      final host = controller.allHosts.first;
+      final open1 = controller.openSession(host);
+      await tester.pump(const Duration(milliseconds: 50));
+      final sid1 = await open1;
+      await tester.pumpAndSettle();
+      final open2 = controller.openSession(host);
+      await tester.pump(const Duration(milliseconds: 50));
+      final sid2 = await open2;
+      await tester.pumpAndSettle();
+
+      controller.selectSession(sid1);
+      await tester.pumpAndSettle();
+
+      final session1 = controller.sessions.firstWhere((s) => s.id == sid1);
+      // Saturate the 5000-line circular scrollback buffer so absoluteCursorY stays at 4999
+      // and the cursor sits on the very bottom row of the viewport.
+      final bulk = List.generate(5100, (i) => 'log line $i').join('\r\n');
+      backend.emitOutput(sid1, '$bulk\r\ndemo@server:~\$ sudo ls');
+      await tester.pump();
+      await tester.pump();
+
+      expect(session1.terminal.buffer.lines.length, equals(5000));
+      expect(session1.terminal.buffer.absoluteCursorY, equals(4999));
+
+      // Simulate pressing Enter on the shell prompt (no sudo prompt yet)
+      controller.sendVirtualKey(sid1, TerminalKey.enter);
+      await tester.pump();
+
+      // Remote server responds with sudo password prompt on a scrolled line (still absoluteCursorY == 4999)
+      backend.emitOutput(sid1, '\r\n[sudo] password for demo: ');
+      await tester.pump();
+      await tester.pump();
+
+      expect(session1.sudoPromptLabel, isNotNull);
+      expect(find.text('填入主机密码'), findsOneWidget);
+
+      // Fill password, then simulate wrong-password retry at line 4999: pill must appear again
+      await tester.tap(find.text('填入主机密码'));
+      await tester.pump();
+      expect(backend.sentCommands.last, equals('mock-sudo-password\r'));
+      expect(find.text('填入主机密码'), findsNothing);
+
+      backend.emitOutput(
+        sid1,
+        '\r\nSorry, try again.\r\n[sudo] password for demo: ',
+      );
+      await tester.pump();
+      await tester.pump();
+
+      expect(session1.sudoPromptLabel, isNotNull);
+      expect(find.text('填入主机密码'), findsOneWidget);
+
+      // Switch to another tab pointing to the same server and switch back: pill must still render
+      controller.selectSession(sid2);
+      await tester.pumpAndSettle();
+      expect(find.text('填入主机密码'), findsNothing);
+
+      controller.selectSession(sid1);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('填入主机密码'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Existing sessions can be duplicated via tab right-click menu, top-bar quick button, and sidebar context menu',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final backend = _LoopbackMockBackend();
+      final controller = AppController(backend: backend);
+      await controller.initialize('');
+      addTearDown(controller.dispose);
+
+      await controller.saveHost(
+        const HostProfile(
+          id: 'host-2',
+          name: 'Staging DB',
+          host: '10.0.0.2',
+          username: 'ops',
+          password: 'db-password',
+          hasPassword: true,
+        ),
+      );
+
+      await tester.pumpWidget(NexusSshApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      final host1 = controller.allHosts.firstWhere((h) => h.id == 'default-1');
+      final host2 = controller.allHosts.firstWhere((h) => h.id == 'host-2');
+
+      final open1 = controller.openSession(host1);
+      await tester.pump(const Duration(milliseconds: 50));
+      final sid1 = await open1;
+      await tester.pumpAndSettle();
+      final open2 = controller.openSession(host2);
+      await tester.pump(const Duration(milliseconds: 50));
+      final sid2 = await open2;
+      await tester.pumpAndSettle();
+      expect(controller.sessions.map((s) => s.id).toList(), [sid1, sid2]);
+
+      // 1. Right-click the first session tab in the top tab bar -> Duplicate connection
+      final host1Tab = find.text('10.0.0.10').first;
+      await tester.tap(host1Tab, buttons: kSecondaryMouseButton);
+      await tester.pumpAndSettle();
+
+      expect(find.text('复制新连接'), findsOneWidget);
+      expect(find.text('重新连接'), findsOneWidget);
+      expect(find.text('断开连接'), findsOneWidget);
+      expect(find.text('关闭标签页'), findsOneWidget);
+      expect(find.text('关闭其他标签页'), findsOneWidget);
+
+      await tester.tap(find.text('复制新连接'));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pumpAndSettle();
+
+      // Duplicated session opens immediately adjacent to source tab (index 1) and becomes active
+      expect(controller.sessions.length, equals(3));
+      expect(controller.sessions[0].id, equals(sid1));
+      expect(controller.sessions[1].profile.id, equals('default-1'));
+      expect(controller.sessions[1].id, isNot(equals(sid1)));
+      expect(controller.sessions[2].id, equals(sid2));
+      expect(controller.activeSessionId, equals(controller.sessions[1].id));
+
+      // 2. One-click duplicate button in the active terminal top bar
+      await tester.tap(find.byTooltip('复制新连接（同一主机）'));
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pumpAndSettle();
+      expect(controller.sessions.length, equals(4));
+      expect(controller.sessions[2].profile.id, equals('default-1'));
+
+      // 3. Duplicate local terminal preserves shell program & name
+      final openLocal = controller.openLocalSession(
+        shell: controller.localShells.last,
+      );
+      await tester.pump(const Duration(milliseconds: 150));
+      final localId = await openLocal;
+      await tester.pumpAndSettle();
+      final dupLocalFuture = controller.duplicateSession(localId);
+      await tester.pump(const Duration(milliseconds: 150));
+      final dupLocalId = await dupLocalFuture;
+      await tester.pumpAndSettle();
+      expect(dupLocalId, isNotNull);
+      final dupLocal = controller.sessions.firstWhere((s) => s.id == dupLocalId);
+      expect(dupLocal.isLocal, isTrue);
+      expect(dupLocal.localShellProgram, equals('cmd.exe'));
+
+      // 4. Right-click context menu -> Close other tabs
+      await tester.tap(
+        find.text('Staging DB').first,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('关闭其他标签页'));
+      await tester.pumpAndSettle();
+
+      expect(controller.sessions.length, equals(1));
+      expect(controller.sessions.single.id, equals(sid2));
+      expect(controller.activeSessionId, equals(sid2));
     },
   );
 }

@@ -66,7 +66,8 @@ class TerminalSessionItem {
 
   // Termius-style sudo password autofill prompt state (never auto-sends without tap)
   String? sudoPromptLabel;
-  int? sudoPromptIgnoredLineY;
+  BufferLine? sudoPromptIgnoredLine;
+  int? sudoPromptIgnoredMonotonicY;
 
   // Tailscale SSH / ZeroTrust interactive browser authentication URL banner
   String? browserAuthUrl;
@@ -1425,7 +1426,7 @@ class AppController extends ChangeNotifier {
     return TerminalTargetPlatform.unknown;
   }
 
-  Future<String> openSession(HostProfile profile) async {
+  Future<String> openSession(HostProfile profile, {int? insertIndex}) async {
     _sessionSeq += 1;
     final sessionId =
         'sess_${DateTime.now().millisecondsSinceEpoch}_$_sessionSeq';
@@ -1477,7 +1478,12 @@ class AppController extends ChangeNotifier {
     sessionItem.lastCols = terminal.viewWidth;
     sessionItem.lastRows = terminal.viewHeight;
 
-    _sessions.add(sessionItem);
+    if (insertIndex != null) {
+      final idx = insertIndex.clamp(0, _sessions.length);
+      _sessions.insert(idx, sessionItem);
+    } else {
+      _sessions.add(sessionItem);
+    }
     _activeSessionId = sessionId;
     notifyListeners();
 
@@ -1521,6 +1527,7 @@ class AppController extends ChangeNotifier {
   Future<String> openLocalSession({
     LocalShellOption? shell,
     String cwd = '',
+    int? insertIndex,
   }) async {
     _sessionSeq += 1;
     final sessionId =
@@ -1600,7 +1607,12 @@ class AppController extends ChangeNotifier {
     sessionItem.lastCols = terminal.viewWidth;
     sessionItem.lastRows = terminal.viewHeight;
 
-    _sessions.add(sessionItem);
+    if (insertIndex != null) {
+      final idx = insertIndex.clamp(0, _sessions.length);
+      _sessions.insert(idx, sessionItem);
+    } else {
+      _sessions.add(sessionItem);
+    }
     _activeSessionId = sessionId;
     notifyListeners();
 
@@ -1689,12 +1701,14 @@ class AppController extends ChangeNotifier {
     final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
     if (item == null) return;
 
-    backend.disconnectSession(sessionId);
     item.resetDecoder(_buildUtf8SinkForTerminal(item.terminal));
     if (item.terminal.viewWidth > 0 && item.terminal.viewHeight > 0) {
       item.lastCols = item.terminal.viewWidth;
       item.lastRows = item.terminal.viewHeight;
     }
+    item.sudoPromptLabel = null;
+    item.sudoPromptIgnoredLine = null;
+    item.sudoPromptIgnoredMonotonicY = null;
     item.phase = SessionPhase.connecting;
     item.statusMessage = item.isLocal ? '正在重新启动本地终端...' : '正在重新连接...';
     notifyListeners();
@@ -1710,6 +1724,7 @@ class AppController extends ChangeNotifier {
           rows: item.lastRows,
         );
       } catch (e) {
+        backend.disconnectSession(sessionId);
         item.phase = SessionPhase.error;
         item.statusMessage = e.toString();
         _writeBannerLine(item.terminal, '\x1b[1;31m✖ 重启本地终端失败: $e\x1b[0m');
@@ -1732,6 +1747,7 @@ class AppController extends ChangeNotifier {
         rows: item.lastRows,
       );
     } catch (e) {
+      backend.disconnectSession(sessionId);
       item.phase = SessionPhase.error;
       item.statusMessage = e.toString();
       _writeBannerLine(item.terminal, '\x1b[1;31m✖ 重连失败: $e\x1b[0m');
@@ -1748,6 +1764,69 @@ class AppController extends ChangeNotifier {
       notifyListeners();
     }
     backend.disconnectSession(sessionId);
+  }
+
+  Future<String?> duplicateSession(String sessionId) async {
+    final idx = _sessions.indexWhere((s) => s.id == sessionId);
+    if (idx < 0) return null;
+    final source = _sessions[idx];
+    final targetIndex = idx + 1;
+
+    if (source.isLocal) {
+      LocalShellOption? shell;
+      if (source.localShellProgram.trim().isNotEmpty) {
+        shell = _localShells
+            .where((sh) => sh.program == source.localShellProgram)
+            .firstOrNull;
+        shell ??= LocalShellOption(
+          id: source.localShellProgram,
+          name: source.localShellName.isNotEmpty
+              ? source.localShellName
+              : source.localShellProgram,
+          program: source.localShellProgram,
+        );
+      } else if (source.localShellName.trim().isNotEmpty) {
+        shell = _localShells
+            .where((sh) => sh.name == source.localShellName)
+            .firstOrNull;
+      }
+      return openLocalSession(
+        shell: shell,
+        cwd: source.localCwd,
+        insertIndex: targetIndex,
+      );
+    }
+
+    final savedProfile = source.profile.id.isNotEmpty
+        ? _hosts.where((h) => h.id == source.profile.id).firstOrNull
+        : null;
+    return openSession(
+      savedProfile ?? source.profile,
+      insertIndex: targetIndex,
+    );
+  }
+
+  void closeOtherSessionTabs(String keepSessionId) {
+    final hasTarget = _sessions.any((s) => s.id == keepSessionId);
+    if (!hasTarget) return;
+    final toClose = _sessions
+        .where((s) => s.id != keepSessionId)
+        .map((s) => s.id)
+        .toList();
+    if (toClose.isEmpty) return;
+
+    for (final sid in toClose) {
+      backend.disconnectSession(sid);
+      _pendingHostKeyPrompts.removeWhere((p) => p.sessionId == sid);
+      _sftpTransfers.removeWhere((_, t) => t.sessionId == sid);
+    }
+    _sessions.removeWhere((s) {
+      if (s.id == keepSessionId) return false;
+      s.dispose();
+      return true;
+    });
+    _activeSessionId = keepSessionId;
+    notifyListeners();
   }
 
   void closeSessionTab(String sessionId) {
@@ -1836,7 +1915,10 @@ class AppController extends ChangeNotifier {
         _recordCurrentCommandIfAny(item);
       }
       if (key != TerminalKey.escape) {
-        _clearSudoPromptForSession(item, ignoreCurrentLine: true);
+        _clearSudoPromptForSession(
+          item,
+          ignoreCurrentLine: item.sudoPromptLabel != null,
+        );
       }
       _clearAutocompleteForSession(item);
     }
@@ -1864,7 +1946,10 @@ class AppController extends ChangeNotifier {
         if (bytes.contains(0x0d) || bytes.contains(0x0a)) {
           _recordCurrentCommandIfAny(item);
         }
-        _clearSudoPromptForSession(item, ignoreCurrentLine: true);
+        _clearSudoPromptForSession(
+          item,
+          ignoreCurrentLine: item.sudoPromptLabel != null,
+        );
         _clearAutocompleteForSession(item);
       }
     }
@@ -1881,7 +1966,9 @@ class AppController extends ChangeNotifier {
       item.autocompleteSuggestions = const [];
       item.autocompleteSelectedIndex = 0;
       item.autocompleteNavigated = false;
-      item.autocompleteSuppressedLineY = item.terminal.buffer.absoluteCursorY;
+      item.autocompleteSuppressedLineY = _monotonicCursorY(
+        item.terminal.buffer,
+      );
       item.autocompleteSuppressedPrefix = suggestion.fullText.trim();
       notifyListeners();
     }
@@ -1982,6 +2069,7 @@ class AppController extends ChangeNotifier {
         !item.terminal.buffer.isAltBuffer) {
       final buf = item.terminal.buffer;
       final y = buf.absoluteCursorY;
+      final monotonicY = _monotonicCursorY(buf);
       if (y >= 0 && y < buf.lines.length) {
         final line = buf.lines[y];
         final prefix = CommandAutocompleteEngine.extractCommandPrefix(
@@ -1990,12 +2078,12 @@ class AppController extends ChangeNotifier {
           shellKind: item.shellKind,
         );
         if (item.autocompleteSuppressedLineY != null &&
-            item.autocompleteSuppressedLineY != y) {
+            item.autocompleteSuppressedLineY != monotonicY) {
           item.autocompleteSuppressedLineY = null;
           item.autocompleteSuppressedPrefix = null;
         }
         final suppressed =
-            item.autocompleteSuppressedLineY == y &&
+            item.autocompleteSuppressedLineY == monotonicY &&
             prefix != null &&
             prefix.trim() == item.autocompleteSuppressedPrefix;
         if (!suppressed && item.autocompleteSuppressedPrefix != null) {
@@ -2073,12 +2161,20 @@ class AppController extends ChangeNotifier {
     _clearSudoPromptForSession(item, ignoreCurrentLine: true);
   }
 
+  int _monotonicCursorY(Buffer buf) =>
+      buf.lines.absoluteStartIndex + buf.absoluteCursorY;
+
   void _clearSudoPromptForSession(
     TerminalSessionItem item, {
     bool ignoreCurrentLine = false,
   }) {
     if (ignoreCurrentLine) {
-      item.sudoPromptIgnoredLineY = item.terminal.buffer.absoluteCursorY;
+      final buf = item.terminal.buffer;
+      final y = buf.absoluteCursorY;
+      if (y >= 0 && y < buf.lines.length) {
+        item.sudoPromptIgnoredLine = buf.lines[y];
+        item.sudoPromptIgnoredMonotonicY = _monotonicCursorY(buf);
+      }
     }
     if (item.sudoPromptLabel != null) {
       item.sudoPromptLabel = null;
@@ -2102,16 +2198,24 @@ class AppController extends ChangeNotifier {
     final y = buf.absoluteCursorY;
     if (y < 0 || y >= buf.lines.length) return;
 
-    if (item.sudoPromptIgnoredLineY != null &&
-        item.sudoPromptIgnoredLineY != y) {
-      item.sudoPromptIgnoredLineY = null;
+    final currentLine = buf.lines[y];
+    final monotonicY = _monotonicCursorY(buf);
+    final lineText = currentLine.getText(0, buf.cursorX);
+    final match = SudoPromptDetector.matchLine(lineText);
+
+    if (item.sudoPromptIgnoredLine != null &&
+        (match == null ||
+            item.sudoPromptIgnoredMonotonicY != monotonicY ||
+            !identical(item.sudoPromptIgnoredLine, currentLine))) {
+      item.sudoPromptIgnoredLine = null;
+      item.sudoPromptIgnoredMonotonicY = null;
     }
 
-    final lineText = buf.lines[y].getText(0, buf.cursorX);
-    final match = SudoPromptDetector.matchLine(lineText);
-    final nextLabel = (match != null && item.sudoPromptIgnoredLineY != y)
-        ? match.label
-        : null;
+    final isIgnored =
+        item.sudoPromptIgnoredLine != null &&
+        item.sudoPromptIgnoredMonotonicY == monotonicY &&
+        identical(item.sudoPromptIgnoredLine, currentLine);
+    final nextLabel = (match != null && !isIgnored) ? match.label : null;
 
     if (item.sudoPromptLabel != nextLabel) {
       item.sudoPromptLabel = nextLabel;
@@ -2139,7 +2243,10 @@ class AppController extends ChangeNotifier {
           _recordCurrentCommandIfAny(item);
         }
         if (data != '\x1b') {
-          _clearSudoPromptForSession(item, ignoreCurrentLine: true);
+          _clearSudoPromptForSession(
+            item,
+            ignoreCurrentLine: item.sudoPromptLabel != null,
+          );
         }
         _clearAutocompleteForSession(item);
       }
@@ -2166,7 +2273,10 @@ class AppController extends ChangeNotifier {
         if (ctrlByte == 0x03 || ctrlByte == 0x04) {
           final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
           if (item != null) {
-            _clearSudoPromptForSession(item, ignoreCurrentLine: true);
+            _clearSudoPromptForSession(
+              item,
+              ignoreCurrentLine: item.sudoPromptLabel != null,
+            );
           }
         }
         out.add(ctrlByte);
@@ -2346,6 +2456,8 @@ class AppController extends ChangeNotifier {
         }
       case SessionPhase.disconnected:
         item.sudoPromptLabel = null;
+        item.sudoPromptIgnoredLine = null;
+        item.sudoPromptIgnoredMonotonicY = null;
         item.browserAuthUrl = null;
         item.autocompleteSuggestions = const [];
         item.remoteHistoryLoaded = false;
@@ -2358,6 +2470,8 @@ class AppController extends ChangeNotifier {
         );
       case SessionPhase.error:
         item.sudoPromptLabel = null;
+        item.sudoPromptIgnoredLine = null;
+        item.sudoPromptIgnoredMonotonicY = null;
         item.browserAuthUrl = null;
         item.autocompleteSuggestions = const [];
         item.remoteHistoryLoaded = false;
