@@ -433,15 +433,15 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     isAppLocked: controller.isAppLocked,
                   ),
                 ),
-              if (controller.closePromptPending)
-                Positioned.fill(
-                  child: DesktopCloseActionOverlay(controller: controller),
-                ),
               if (controller.privacyShieldActive && !controller.isAppLocked)
                 const Positioned.fill(child: PrivacyShieldOverlay()),
               if (controller.isAppLocked)
                 Positioned.fill(
                   child: AppLockOverlay(controller: controller),
+                ),
+              if (controller.closePromptPending)
+                Positioned.fill(
+                  child: DesktopCloseActionOverlay(controller: controller),
                 ),
             ],
           ),

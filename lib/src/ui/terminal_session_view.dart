@@ -767,8 +767,9 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
     final statusColor = _phaseColor(session.phase);
     final isConnected = session.phase == SessionPhase.connected;
     final canReconnect =
-        session.phase == SessionPhase.disconnected ||
-        session.phase == SessionPhase.error;
+        !session.pendingLazyConnect &&
+        (session.phase == SessionPhase.disconnected ||
+            session.phase == SessionPhase.error);
 
     return Column(
       children: [

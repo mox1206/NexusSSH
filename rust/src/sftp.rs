@@ -92,10 +92,21 @@ async fn list_dir_inner(
     requested: &str,
 ) -> Result<SftpDirListing, String> {
     let sftp = sftp_arc.lock().await;
-    let resolved_path = if requested.is_empty() || requested == "." {
+    let resolved_path = if requested.is_empty() || requested == "." || requested == "~" {
         sftp.canonicalize(".")
             .await
             .unwrap_or_else(|_| "/".to_string())
+    } else if let Some(suffix) = requested.strip_prefix("~/") {
+        let home = sftp
+            .canonicalize(".")
+            .await
+            .unwrap_or_else(|_| "/".to_string());
+        let joined = if suffix.is_empty() {
+            home
+        } else {
+            format!("{}/{}", home.trim_end_matches('/'), suffix)
+        };
+        sftp.canonicalize(&joined).await.unwrap_or(joined)
     } else {
         sftp.canonicalize(requested)
             .await

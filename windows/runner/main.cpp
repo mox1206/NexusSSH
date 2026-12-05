@@ -7,7 +7,20 @@
 
 namespace {
 
-void ActivateExistingNexusWindow() {
+std::string ExtractOpenLocalCwdArg(const std::vector<std::string>& args) {
+  constexpr const char kPrefix[] = "--open-local=";
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (args[i] == "--open-local" && i + 1 < args.size()) {
+      return args[i + 1];
+    }
+    if (args[i].rfind(kPrefix, 0) == 0) {
+      return args[i].substr(sizeof(kPrefix) - 1);
+    }
+  }
+  return "";
+}
+
+void ActivateExistingNexusWindow(const std::string& open_local_cwd) {
   const UINT activate_msg = GetNexusActivateWindowMessage();
   if (activate_msg == 0) {
     return;
@@ -30,6 +43,16 @@ void ActivateExistingNexusWindow() {
   if (existing_pid != 0) {
     ::AllowSetForegroundWindow(existing_pid);
   }
+  if (!open_local_cwd.empty()) {
+    COPYDATASTRUCT cds{};
+    cds.dwData = kNexusCopyDataOpenLocalCwd;
+    cds.cbData = static_cast<DWORD>(open_local_cwd.size());
+    cds.lpData = const_cast<char*>(open_local_cwd.data());
+    DWORD_PTR result = 0;
+    ::SendMessageTimeoutW(existing, WM_COPYDATA, 0,
+                          reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG,
+                          3000, &result);
+  }
   ::PostMessageW(existing, activate_msg, 0, 0);
 }
 
@@ -44,7 +67,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       ::CreateMutexW(nullptr, FALSE, kNexusSingleInstanceMutexName);
   if (instance_mutex != nullptr &&
       ::GetLastError() == ERROR_ALREADY_EXISTS) {
-    ActivateExistingNexusWindow();
+    const std::vector<std::string> launch_args = GetCommandLineArguments();
+    ActivateExistingNexusWindow(ExtractOpenLocalCwdArg(launch_args));
     ::CloseHandle(instance_mutex);
     return EXIT_SUCCESS;
   }

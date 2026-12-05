@@ -81,7 +81,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     final isDesktop = widget.controller.isDesktopTraySupported;
     final hasMcp = McpScope.peekOf(context) != null;
     return [
-      if (isDesktop) SettingsSection.general,
+      SettingsSection.general,
       if (isDesktop) SettingsSection.shortcuts,
       if (isDesktop && hasMcp) SettingsSection.mcp,
       SettingsSection.sync,
@@ -638,37 +638,131 @@ class _SettingsDialogState extends State<SettingsDialog> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _sectionHeading(
-          '关闭窗口行为',
-          '设置点击桌面端主窗口关闭按钮时的默认动作',
+          '会话与工作目录恢复',
+          '退出或更新重启后保留上次打开的标签页与工作目录（懒加载按需重连）',
         ),
-        const SizedBox(height: 12),
-        _closeOptionTile(
-          selected: current == DesktopCloseBehavior.ask,
-          icon: Icons.help_outline_rounded,
-          title: '每次询问',
-          subtitle: '点击关闭按钮时弹窗选择退出或退到系统托盘',
-          onTap: () =>
-              widget.controller.setCloseBehavior(DesktopCloseBehavior.ask),
-        ),
-        const SizedBox(height: 8),
-        _closeOptionTile(
-          selected: current == DesktopCloseBehavior.minimizeToTray,
-          icon: Icons.south_east_rounded,
-          title: '退到系统托盘',
-          subtitle: '隐藏主窗口并保持 SSH 与本地终端会话后台在线',
-          onTap: () => widget.controller.setCloseBehavior(
-            DesktopCloseBehavior.minimizeToTray,
+        const SizedBox(height: 10),
+        Material(
+          color: NexusColors.bgSurface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: const BorderSide(color: NexusColors.borderSubtle),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: SwitchListTile(
+            dense: true,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 13,
+              vertical: 4,
+            ),
+            title: const Text(
+              '启动时恢复上次会话与工作目录',
+              style: TextStyle(
+                fontSize: 13.2,
+                fontWeight: FontWeight.w600,
+                color: NexusColors.textPrimary,
+              ),
+            ),
+            subtitle: const Text(
+              '重新打开时默认自动连接第一个页签（有锁屏则解锁后连接），其余页签点击切换时再自动连接',
+              style: TextStyle(fontSize: 11.4, color: NexusColors.textMuted),
+            ),
+            value: widget.controller.restoreSessionsOnStartup,
+            onChanged: widget.controller.setRestoreSessionsOnStartup,
           ),
         ),
-        const SizedBox(height: 8),
-        _closeOptionTile(
-          selected: current == DesktopCloseBehavior.exit,
-          icon: Icons.power_settings_new_rounded,
-          title: '直接退出',
-          subtitle: '断开所有会话并彻底关闭应用程序',
-          onTap: () =>
-              widget.controller.setCloseBehavior(DesktopCloseBehavior.exit),
-        ),
+        if (widget.controller.isExplorerContextMenuSupported) ...[
+          const SizedBox(height: 20),
+          _sectionHeading(
+            '系统右键菜单集成',
+            '在系统文件管理器中右键任意文件夹即可直接打开该目录的本地终端',
+          ),
+          const SizedBox(height: 10),
+          Material(
+            color: NexusColors.bgSurface,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: const BorderSide(color: NexusColors.borderSubtle),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: SwitchListTile(
+              dense: true,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 13,
+                vertical: 4,
+              ),
+              title: const Text(
+                '在资源管理器右键菜单中打开终端',
+                style: TextStyle(
+                  fontSize: 13.2,
+                  fontWeight: FontWeight.w600,
+                  color: NexusColors.textPrimary,
+                ),
+              ),
+              subtitle: Text(
+                widget.controller.explorerContextMenuHint,
+                style: const TextStyle(
+                  fontSize: 11.4,
+                  color: NexusColors.textMuted,
+                ),
+              ),
+              value: widget.controller.explorerContextMenuEnabled,
+              onChanged: widget.controller.updatingExplorerContextMenu
+                  ? null
+                  : (enabled) async {
+                      final err = await widget.controller
+                          .setExplorerContextMenuEnabled(enabled);
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            err != null
+                                ? '设置系统右键菜单失败: $err'
+                                : (enabled
+                                      ? '已添加到资源管理器右键菜单（在 Nexus SSH 中打开终端）'
+                                      : '已从资源管理器右键菜单移除'),
+                          ),
+                        ),
+                      );
+                    },
+            ),
+          ),
+        ],
+        if (widget.controller.isDesktopTraySupported) ...[
+          const SizedBox(height: 20),
+          _sectionHeading(
+            '关闭窗口行为',
+            '设置点击桌面端主窗口关闭按钮时的默认动作',
+          ),
+          const SizedBox(height: 12),
+          _closeOptionTile(
+            selected: current == DesktopCloseBehavior.ask,
+            icon: Icons.help_outline_rounded,
+            title: '每次询问',
+            subtitle: '点击关闭按钮时弹窗选择退出或退到系统托盘',
+            onTap: () =>
+                widget.controller.setCloseBehavior(DesktopCloseBehavior.ask),
+          ),
+          const SizedBox(height: 8),
+          _closeOptionTile(
+            selected: current == DesktopCloseBehavior.minimizeToTray,
+            icon: Icons.south_east_rounded,
+            title: '退到系统托盘',
+            subtitle: '隐藏主窗口并保持 SSH 与本地终端会话后台在线',
+            onTap: () => widget.controller.setCloseBehavior(
+              DesktopCloseBehavior.minimizeToTray,
+            ),
+          ),
+          const SizedBox(height: 8),
+          _closeOptionTile(
+            selected: current == DesktopCloseBehavior.exit,
+            icon: Icons.power_settings_new_rounded,
+            title: '直接退出',
+            subtitle: '断开所有会话并彻底关闭应用程序',
+            onTap: () =>
+                widget.controller.setCloseBehavior(DesktopCloseBehavior.exit),
+          ),
+        ],
       ],
     );
   }

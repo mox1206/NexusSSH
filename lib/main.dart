@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:nexus_ssh/src/desktop/desktop_context_menu_service.dart';
 import 'package:nexus_ssh/src/desktop/desktop_tray_service.dart';
 import 'package:nexus_ssh/src/mcp/mcp_gateway.dart';
 import 'package:nexus_ssh/src/mcp/mcp_scope.dart';
@@ -14,21 +15,28 @@ import 'package:nexus_ssh/src/ui/workspace_screen.dart';
 import 'package:nexus_ssh/src/update/app_update_models.dart';
 import 'package:path_provider/path_provider.dart';
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
 
   final backend = RustSshBackend();
   final desktopAdapter = isDesktopHostPlatform
       ? NativeDesktopWindowAdapter()
       : const NoopDesktopWindowAdapter();
+  final contextMenuService = isDesktopHostPlatform
+      ? NativeDesktopContextMenuService()
+      : const NoopDesktopContextMenuService();
   final controller = AppController(
     backend: backend,
     desktopAdapter: desktopAdapter,
+    contextMenuService: contextMenuService,
     biometricService: LocalBiometricAuthService(),
   );
 
   final supportDir = await _resolveAppDataDir();
-  await controller.initialize(supportDir);
+  final initialLocalCwd = DesktopContextMenuService.parseOpenLocalCwdFromArgs(
+    args,
+  );
+  await controller.initialize(supportDir, initialLocalCwd: initialLocalCwd);
 
   McpService? mcpService;
   if (isDesktopHostPlatform) {

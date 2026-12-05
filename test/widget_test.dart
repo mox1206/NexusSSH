@@ -15,6 +15,7 @@ import 'package:nexus_ssh/src/security/biometric_auth_service.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/terminal/command_autocomplete.dart';
 import 'package:nexus_ssh/src/terminal/sudo_prompt_detector.dart';
+import 'package:nexus_ssh/src/ui/desktop_close_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_editor_dialog.dart';
 import 'package:nexus_ssh/src/ui/known_hosts_dialog.dart';
 import 'package:nexus_ssh/src/ui/webdav_sync_dialog.dart';
@@ -61,6 +62,10 @@ class _LoopbackMockBackend implements SshBackend {
 
   @override
   Stream<SessionStatusEvent> get statusStream => _statusCtrl.stream;
+
+  void emitStatus(SessionStatusEvent event) {
+    _statusCtrl.add(event);
+  }
 
   @override
   Future<List<HostProfile>> init(String dataDir) async => List.of(_hosts);
@@ -1326,8 +1331,8 @@ void main() {
       // Persisted across restart
       final controller2 = AppController(backend: backend);
       await controller2.initialize(tempDir.path);
-      addTearDown(controller2.dispose);
       expect(controller2.preferredLocalShell?.id, equals('cmd'));
+      controller2.dispose();
     },
   );
 
@@ -1884,6 +1889,70 @@ void main() {
       expect(controller.sessions.length, equals(1));
       expect(controller.sessions.single.id, equals(sid2));
       expect(controller.activeSessionId, equals(sid2));
+    },
+  );
+
+  testWidgets(
+    'Desktop close prompt renders above App Lock overlay and local terminal tab closes on shell exit',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final backend = _LoopbackMockBackend();
+      final desktopAdapter = _MockDesktopWindowAdapter();
+      final controller = AppController(
+        backend: backend,
+        desktopAdapter: desktopAdapter,
+      );
+      await controller.initialize('');
+      controller.initDesktopTray();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(NexusSshApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 1. Local terminal automatically closes its tab when the shell exits
+      final openLocal = controller.openLocalSession(
+        shell: controller.localShells.first,
+      );
+      await tester.pump(const Duration(milliseconds: 150));
+      final localId = await openLocal;
+      await tester.pumpAndSettle();
+      expect(controller.sessions.length, equals(1));
+
+      backend.emitStatus(
+        SessionStatusEvent(
+          sessionId: localId,
+          phase: SessionPhase.disconnected,
+          message: '本地终端会话已结束',
+          exitCode: 0,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.sessions, isEmpty);
+
+      // 2. While App Lock is active, clicking the close button shows the close dialog ABOVE the lock screen
+      await controller.enableOrChangeAppLock(
+        passcode: '1234',
+        biometricsEnabled: false,
+        lockOnStartup: true,
+        autoLockMinutes: 5,
+      );
+      controller.lockNow();
+      await tester.pumpAndSettle();
+      expect(controller.isAppLocked, isTrue);
+
+      desktopAdapter.triggerCloseRequest();
+      await tester.pumpAndSettle();
+      expect(controller.closePromptPending, isTrue);
+      expect(find.byType(DesktopCloseActionOverlay), findsOneWidget);
+      expect(find.text('直接退出'), findsOneWidget);
+
+      // Tapping "直接退出" must hit DesktopCloseActionOverlay (NOT be blocked by AppLockOverlay)
+      await tester.tap(find.text('直接退出'));
+      await tester.pumpAndSettle();
+      expect(desktopAdapter.exitCount, equals(1));
     },
   );
 }

@@ -6,7 +6,8 @@ mod desktop_pty {
     use std::collections::{HashMap, HashSet};
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::time::Duration;
 
     use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
@@ -588,8 +589,19 @@ mod desktop_pty {
         for a in &launch_args {
             cmd.arg(a);
         }
-        if !cwd.trim().is_empty() && Path::new(cwd.trim()).is_dir() {
-            cmd.cwd(cwd.trim());
+        let trimmed_cwd = cwd.trim();
+        let is_wsl_program = Path::new(&program)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl"));
+        if is_wsl_program && (trimmed_cwd.starts_with('/') || trimmed_cwd == "~" || trimmed_cwd.starts_with("~/")) {
+            cmd.arg("--cd");
+            cmd.arg(trimmed_cwd);
+            if let Some(home) = default_home_dir() {
+                cmd.cwd(home);
+            }
+        } else if !trimmed_cwd.is_empty() && Path::new(trimmed_cwd).is_dir() {
+            cmd.cwd(trimmed_cwd);
         } else if let Some(home) = default_home_dir() {
             cmd.cwd(home);
         }
@@ -625,11 +637,13 @@ mod desktop_pty {
             last_size: Mutex::new((pty_size.cols, pty_size.rows)),
         });
 
+        let weak_for_reader = Arc::downgrade(&entry);
+        let weak_for_waiter = Arc::downgrade(&entry);
         let old_entry = {
             let mut guard = local_sessions()
                 .lock()
                 .map_err(|_| "本地会话注册表锁异常".to_string())?;
-            guard.insert(session_id.clone(), Arc::clone(&entry))
+            guard.insert(session_id.clone(), entry)
         };
         if let Some(old_entry) = old_entry {
             let _ = std::thread::Builder::new()
@@ -650,7 +664,6 @@ mod desktop_pty {
         });
 
         let sid_for_reader = session_id.clone();
-        let entry_for_reader = Arc::clone(&entry);
         std::thread::Builder::new()
             .name(format!("nexus-pty-read-{session_id}"))
             .spawn(move || {
@@ -663,8 +676,9 @@ mod desktop_pty {
                                 .lock()
                                 .ok()
                                 .and_then(|g| {
-                                    g.get(&sid_for_reader)
-                                        .map(|cur| Arc::ptr_eq(cur, &entry_for_reader))
+                                    g.get(&sid_for_reader).map(|cur| {
+                                        Weak::ptr_eq(&Arc::downgrade(cur), &weak_for_reader)
+                                    })
                                 })
                                 .unwrap_or(false);
                             if still_current {
@@ -676,31 +690,41 @@ mod desktop_pty {
                         Err(_) => break,
                     }
                 }
+            })
+            .map_err(|e| format!("创建 PTY 读取线程失败: {e}"))?;
+
+        // Dedicated child-exit watcher: on Windows ConPTY, `reader.read()` does NOT
+        // receive EOF when the shell exits until `MasterPty` (HPCON) is dropped.
+        // Waiting on `child.wait()` in a separate thread drops `MasterPty` immediately
+        // after the shell exits (`exit` / Ctrl+D), unblocking the reader cleanly.
+        let sid_for_waiter = session_id.clone();
+        std::thread::Builder::new()
+            .name(format!("nexus-pty-wait-{session_id}"))
+            .spawn(move || {
                 let exit_code = child.wait().ok().map(|s| s.exit_code());
-                let removed = local_sessions()
-                    .lock()
-                    .ok()
-                    .map(|mut g| {
-                        let is_same = g
-                            .get(&sid_for_reader)
-                            .is_some_and(|cur| Arc::ptr_eq(cur, &entry_for_reader));
-                        if is_same {
-                            g.remove(&sid_for_reader);
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if removed {
+                // Brief grace window so the reader thread flushes final shell output.
+                std::thread::sleep(Duration::from_millis(60));
+                let removed = local_sessions().lock().ok().and_then(|mut g| {
+                    let is_same = g
+                        .get(&sid_for_waiter)
+                        .is_some_and(|cur| Weak::ptr_eq(&Arc::downgrade(cur), &weak_for_waiter));
+                    if is_same {
+                        g.remove(&sid_for_waiter)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(removed_entry) = removed {
+                    // Dropping `removed_entry` closes ConPTY master, unblocking reader.read().
+                    drop(removed_entry);
                     ssh::emit_status(SessionStatusEvent::Disconnected {
-                        session_id: sid_for_reader,
+                        session_id: sid_for_waiter,
                         reason: "本地终端会话已结束".to_string(),
                         exit_code,
                     });
                 }
             })
-            .map_err(|e| format!("创建 PTY 读取线程失败: {e}"))?;
+            .map_err(|e| format!("创建 PTY 退出监听线程失败: {e}"))?;
 
         Ok(display_name)
     }
@@ -826,6 +850,7 @@ mod desktop_pty {
         use std::time::{Duration, Instant};
 
         static CAPTURED_OUT: OnceLock<StdMutex<String>> = OnceLock::new();
+        static DISCONNECTED_SIDS: OnceLock<StdMutex<Vec<String>>> = OnceLock::new();
 
         fn test_out_sink(_sid: &str, bytes: &[u8]) {
             let buf = CAPTURED_OUT.get_or_init(|| StdMutex::new(String::new()));
@@ -834,7 +859,14 @@ mod desktop_pty {
             }
         }
 
-        fn test_status_sink(_ev: SessionStatusEvent) {}
+        fn test_status_sink(ev: SessionStatusEvent) {
+            if let SessionStatusEvent::Disconnected { session_id, .. } = ev {
+                let list = DISCONNECTED_SIDS.get_or_init(|| StdMutex::new(Vec::new()));
+                if let Ok(mut g) = list.lock() {
+                    g.push(session_id);
+                }
+            }
+        }
 
         #[test]
         fn discovers_shells_and_runs_interactive_local_pty() {
@@ -844,6 +876,12 @@ mod desktop_pty {
 
             ssh::register_sinks(test_out_sink, test_status_sink, false);
             if let Ok(mut g) = CAPTURED_OUT.get_or_init(|| StdMutex::new(String::new())).lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = DISCONNECTED_SIDS
+                .get_or_init(|| StdMutex::new(Vec::new()))
+                .lock()
+            {
                 g.clear();
             }
 
@@ -878,9 +916,30 @@ mod desktop_pty {
                 }
                 std::thread::sleep(Duration::from_millis(60));
             }
-
-            assert!(disconnect_session(&sid).unwrap());
             assert!(found, "Did not observe echoed marker from local PTY");
+
+            // Typing `exit` must terminate the ConPTY/PTY cleanly and emit Disconnected
+            assert!(write_to_session(&sid, b"exit\r\n").unwrap());
+            let exit_deadline = Instant::now() + Duration::from_secs(6);
+            let mut saw_disconnect = false;
+            while Instant::now() < exit_deadline {
+                if let Ok(g) = DISCONNECTED_SIDS
+                    .get_or_init(|| StdMutex::new(Vec::new()))
+                    .lock()
+                {
+                    if g.iter().any(|id| id == &sid) {
+                        saw_disconnect = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                saw_disconnect,
+                "Expected local PTY to emit Disconnected promptly after `exit`"
+            );
+            // Already cleaned up after exit
+            assert!(!disconnect_session(&sid).unwrap());
         }
 
         #[cfg(windows)]

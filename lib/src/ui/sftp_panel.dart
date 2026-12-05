@@ -32,18 +32,31 @@ class _SftpPanelState extends State<SftpPanel> {
   @override
   void initState() {
     super.initState();
-    _loadDirectory(widget.session.currentSftpPath);
+    _loadInitialTerminalDirectory();
   }
 
   @override
   void didUpdateWidget(covariant SftpPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.session.id != widget.session.id) {
-      _loadDirectory(widget.session.currentSftpPath);
+      _loadInitialTerminalDirectory();
     }
   }
 
-  Future<void> _loadDirectory(String path) async {
+  void _loadInitialTerminalDirectory() {
+    final targetPath = widget.controller.resolveInitialSftpPathForSession(
+      widget.session.id,
+    );
+    _loadDirectory(
+      targetPath,
+      fallbackToHomeOnError: targetPath.isNotEmpty,
+    );
+  }
+
+  Future<void> _loadDirectory(
+    String path, {
+    bool fallbackToHomeOnError = false,
+  }) async {
     setState(() {
       _loading = true;
       _error = null;
@@ -60,6 +73,21 @@ class _SftpPanelState extends State<SftpPanel> {
         _loading = false;
       });
     } catch (e) {
+      if (fallbackToHomeOnError && path.isNotEmpty) {
+        try {
+          final fallback = await widget.controller.sftpListDir(
+            widget.session.id,
+            path: '',
+          );
+          if (!mounted) return;
+          setState(() {
+            _currentPath = fallback.currentPath;
+            _entries = fallback.entries;
+            _loading = false;
+          });
+          return;
+        } catch (_) {}
+      }
       if (!mounted) return;
       setState(() {
         _error = e.toString();

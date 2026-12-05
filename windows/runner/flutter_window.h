@@ -2,7 +2,9 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
 
 #include <memory>
 
@@ -14,6 +16,9 @@ inline constexpr const wchar_t kNexusSingleInstanceMutexName[] =
 inline constexpr const wchar_t kNexusWindowTitle[] = L"Nexus SSH";
 inline constexpr const wchar_t kNexusWindowClassName[] =
     L"FLUTTER_RUNNER_WIN32_WINDOW";
+inline constexpr ULONG_PTR kNexusCopyDataOpenLocalCwd = 0x4E585348;
+inline constexpr const char kNexusDesktopLaunchChannelName[] =
+    "dev.nexusssh/desktop_launch";
 
 inline UINT GetNexusActivateWindowMessage() {
   static const UINT message =
@@ -36,11 +41,18 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  void SetupDesktopLaunchChannel();
+  void RestoreAndFocusWindow(HWND hwnd) noexcept;
+
   // The project to run.
   flutter::DartProject project_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Platform channel bridging Explorer context menu & single-instance launches.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      desktop_launch_channel_;
 
   // Registered Win32 message posted by a secondary launch to wake this window.
   UINT activate_window_message_ = 0;
