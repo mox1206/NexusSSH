@@ -13,11 +13,11 @@ class AppUpdateConfig {
   /// defaulting to the version declared in `pubspec.yaml`.
   static const String fallbackVersion = String.fromEnvironment(
     'APP_VERSION',
-    defaultValue: '1.1.2',
+    defaultValue: '1.1.3',
   );
   static const int fallbackBuildNumber = int.fromEnvironment(
     'APP_BUILD_NUMBER',
-    defaultValue: 11,
+    defaultValue: 12,
   );
 }
 
