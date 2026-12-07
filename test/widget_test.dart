@@ -2011,6 +2011,9 @@ class _MockDesktopWindowAdapter implements DesktopWindowAdapter {
   void hideToTray() => hideCount++;
 
   @override
+  void setTrayTooltip(String tooltip) {}
+
+  @override
   void exitApp() => exitCount++;
 
   @override

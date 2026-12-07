@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/desktop/desktop_context_menu_service.dart';
 import 'package:nexus_ssh/src/desktop/desktop_tray_service.dart';
+import 'package:nexus_ssh/src/mcp/mcp_approval_notifier.dart';
 import 'package:nexus_ssh/src/mcp/mcp_gateway.dart';
 import 'package:nexus_ssh/src/mcp/mcp_scope.dart';
 import 'package:nexus_ssh/src/mcp/mcp_service.dart';
@@ -43,6 +44,9 @@ Future<void> main(List<String> args) async {
     try {
       mcpService = McpService(
         gateway: AppControllerMcpGateway(controller),
+        approvalNotifier: DesktopMcpApprovalNotifier(
+          desktopAdapter: desktopAdapter,
+        ),
         serverVersion: AppUpdateConfig.fallbackVersion,
       );
       controller.addShutdownHook(() {

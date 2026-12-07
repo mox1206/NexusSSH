@@ -40,6 +40,7 @@ abstract class DesktopWindowAdapter {
 
   void showAndFocusWindow();
   void hideToTray();
+  void setTrayTooltip(String tooltip);
   void exitApp();
   void dispose();
 }
@@ -63,6 +64,9 @@ class NoopDesktopWindowAdapter implements DesktopWindowAdapter {
 
   @override
   void hideToTray() {}
+
+  @override
+  void setTrayTooltip(String tooltip) {}
 
   @override
   void exitApp() {}
@@ -211,6 +215,15 @@ class NativeDesktopWindowAdapter implements DesktopWindowAdapter {
     if (win == null) return;
     try {
       win.hide();
+    } catch (_) {}
+  }
+
+  @override
+  void setTrayTooltip(String tooltip) {
+    final tray = _trayIcon;
+    if (tray == null) return;
+    try {
+      tray.setTooltip(tooltip);
     } catch (_) {}
   }
 

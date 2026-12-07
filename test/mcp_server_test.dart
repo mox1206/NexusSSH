@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nexus_ssh/src/mcp/mcp_approval_notifier.dart';
 import 'package:nexus_ssh/src/mcp/mcp_gateway.dart';
 import 'package:nexus_ssh/src/mcp/mcp_models.dart';
 import 'package:nexus_ssh/src/mcp/mcp_overlay.dart';
@@ -12,6 +13,45 @@ import 'package:nexus_ssh/src/mcp/mcp_settings_panel.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
 import 'package:xterm3/xterm.dart';
+
+class _FakeMcpApprovalNotifier implements McpApprovalNotifier {
+  final List<
+    ({
+      McpApprovalRequest request,
+      int pendingCount,
+      McpNotificationConfig config,
+      bool forceShowWhenFocused,
+    })
+  >
+  notifications = [];
+  final List<int> syncedPendingCounts = [];
+  int disposeCount = 0;
+
+  @override
+  Future<void> notifyApprovalPending({
+    required McpApprovalRequest request,
+    required int pendingCount,
+    required McpNotificationConfig config,
+    bool forceShowWhenFocused = false,
+  }) async {
+    notifications.add((
+      request: request,
+      pendingCount: pendingCount,
+      config: config,
+      forceShowWhenFocused: forceShowWhenFocused,
+    ));
+  }
+
+  @override
+  Future<void> syncPendingCount(int pendingCount) async {
+    syncedPendingCounts.add(pendingCount);
+  }
+
+  @override
+  void dispose() {
+    disposeCount += 1;
+  }
+}
 
 class _FakeMcpGateway implements McpTerminalGateway {
   _FakeMcpGateway() {
@@ -279,6 +319,7 @@ void main() {
   group('McpService & Streamable HTTP integration', () {
     late Directory tempDir;
     late _FakeMcpGateway gateway;
+    late _FakeMcpApprovalNotifier notifier;
     late McpService service;
     late int port;
     HttpOverrides? previousHttpOverrides;
@@ -288,8 +329,10 @@ void main() {
       HttpOverrides.global = null;
       tempDir = await Directory.systemTemp.createTemp('nexus_mcp_test_');
       gateway = _FakeMcpGateway();
+      notifier = _FakeMcpApprovalNotifier();
       service = McpService(
         gateway: gateway,
+        approvalNotifier: notifier,
         approvalTimeout: const Duration(seconds: 5),
         serverVersion: '1.0.7',
       );
@@ -650,51 +693,215 @@ void main() {
       expect(claudeEntry['type'], 'http');
       expect(claudeEntry['url'], 'http://127.0.0.1:$port/mcp');
     });
+
+    test('triggers gentle approval notifications by default, syncs cleanup, persists config, and stores full audit detail', () async {
+      final token = service.config.token;
+      expect(service.config.notification.desktopNotification, isTrue);
+      expect(service.config.notification.taskbarFlash, isTrue);
+      expect(service.config.notification.sound, isTrue);
+      expect(service.config.notification.autoFocusWindow, isFalse);
+      expect(service.config.approvalTimeoutSec, 90);
+
+      service.setPolicy(McpAccessPolicy.confirmWrites);
+      const longCmd =
+          'journalctl -u nginx.service --since "2026-01-01 00:00:00" --no-pager '
+          '| grep -E "error|warn|upstream timed out" | tail -n 120 --verbose-end-marker';
+
+      final execFuture = _rawPost(
+        port,
+        '/mcp',
+        token: token,
+        body: {
+          'jsonrpc': '2.0',
+          'id': 40,
+          'method': 'tools/call',
+          'params': {
+            'name': 'exec_command',
+            'arguments': {'session_id': 'sess-ssh-1', 'command': longCmd},
+          },
+        },
+      );
+
+      for (var i = 0; i < 30 && service.nextApproval == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      final req = service.nextApproval;
+      expect(req, isNotNull);
+      expect(notifier.notifications.length, 1);
+      expect(notifier.notifications.single.pendingCount, 1);
+      expect(notifier.notifications.single.config.autoFocusWindow, isFalse);
+      expect(notifier.notifications.single.forceShowWhenFocused, isFalse);
+
+      service.resolveApproval(req!.id, McpApprovalDecision.allowOnce);
+      final execRes = await execFuture;
+      expect(execRes.status, HttpStatus.ok);
+      expect(notifier.syncedPendingCounts, contains(0));
+
+      // Full command is preserved untruncated in audit log detail
+      expect(service.auditLog, isNotEmpty);
+      final latestAudit = service.auditLog.first;
+      expect(latestAudit.toolName, 'exec_command');
+      expect(latestAudit.sessionTitle, 'Demo Node');
+      expect(latestAudit.detail, longCmd);
+      expect(latestAudit.summary, isNot(contains('--verbose-end-marker')));
+
+      // Test notification uses forceShowWhenFocused
+      await service.testApprovalNotification();
+      expect(notifier.notifications.last.forceShowWhenFocused, isTrue);
+
+      // Notification & timeout settings persist across restarts
+      service.updateNotificationConfig(
+        const McpNotificationConfig(
+          desktopNotification: true,
+          taskbarFlash: false,
+          sound: false,
+          autoFocusWindow: true,
+        ),
+      );
+      service.updateApprovalTimeoutSec(180);
+
+      final reloaded = McpService(gateway: gateway);
+      addTearDown(reloaded.dispose);
+      // Do not start HTTP server on same port during reload check; just read config
+      final savedFile = File(
+        '${tempDir.path}${Platform.pathSeparator}mcp_config_v1.json',
+      );
+      final savedJson =
+          jsonDecode(savedFile.readAsStringSync()) as Map<String, dynamic>;
+      final parsed = McpConfig.fromJson(savedJson);
+      expect(parsed.approvalTimeoutSec, 180);
+      expect(parsed.notification.desktopNotification, isTrue);
+      expect(parsed.notification.taskbarFlash, isFalse);
+      expect(parsed.notification.sound, isFalse);
+      expect(parsed.notification.autoFocusWindow, isTrue);
+    });
   });
 
   group('MCP UI widgets', () {
-    testWidgets('renders McpSettingsPanel and McpWorkspaceOverlay approval modal', (
-      tester,
-    ) async {
-      final gateway = _FakeMcpGateway();
-      final service = McpService(
-        gateway: gateway,
-        approvalTimeout: const Duration(seconds: 5),
-      );
-      addTearDown(service.dispose);
+    testWidgets(
+      'renders McpSettingsPanel notification controls, expandable audit log, and approval countdown',
+      (tester) async {
+        final gateway = _FakeMcpGateway();
+        final notifier = _FakeMcpApprovalNotifier();
+        final service = McpService(
+          gateway: gateway,
+          approvalNotifier: notifier,
+          approvalTimeout: const Duration(seconds: 60),
+        );
+        addTearDown(service.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: NexusTheme.dark(),
-          home: Scaffold(
-            body: Stack(
-              children: [
-                SingleChildScrollView(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: McpSettingsPanel(service: service),
+        // Execute a long command in sessionAutoApprove mode inside runAsync
+        // because real loopback sockets cannot complete under FakeAsync.
+        service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+        const longCommand =
+            'find /var/log/nginx -type f -name "*.log" -mtime -7 '
+            '-exec grep -H "502 Bad Gateway" {} + | sort -u --unique-tail-sentinel';
+        await tester.runAsync(() async {
+          final tempDir = await Directory.systemTemp.createTemp(
+            'nexus_mcp_ui_test_',
+          );
+          final prevOverrides = HttpOverrides.current;
+          HttpOverrides.global = null;
+          try {
+            final port = await _pickFreeLoopbackPort();
+            await service.initialize(tempDir.path);
+            await service.updatePort(port);
+            await service.setEnabled(true);
+
+            final res = await _rawPost(
+              port,
+              '/mcp',
+              token: service.config.token,
+              body: {
+                'jsonrpc': '2.0',
+                'id': 90,
+                'method': 'tools/call',
+                'params': {
+                  'name': 'exec_command',
+                  'arguments': {
+                    'session_id': 'sess-ssh-1',
+                    'command': longCommand,
+                  },
+                },
+              },
+            );
+            expect(res.status, HttpStatus.ok);
+            await service.stop();
+          } finally {
+            HttpOverrides.global = prevOverrides;
+            if (tempDir.existsSync()) {
+              await tempDir.delete(recursive: true);
+            }
+          }
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: NexusTheme.dark(),
+            home: Scaffold(
+              body: Stack(
+                children: [
+                  SingleChildScrollView(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: McpSettingsPanel(service: service),
+                    ),
                   ),
-                ),
-                Positioned.fill(
-                  child: McpWorkspaceOverlay(
-                    service: service,
-                    isAppLocked: false,
+                  Positioned.fill(
+                    child: McpWorkspaceOverlay(
+                      service: service,
+                      isAppLocked: false,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
-        ),
-      );
+        );
 
-      expect(find.text('本地 MCP 服务'), findsOneWidget);
-      expect(find.text('客户端接入配置'), findsOneWidget);
-      // Collapsed by default; tapping expands client config tabs.
-      await tester.ensureVisible(find.text('客户端接入配置'));
-      await tester.tap(find.text('客户端接入配置'));
-      await tester.pumpAndSettle();
-      expect(find.text('Antigravity'), findsOneWidget);
-      expect(find.text('Claude Code CLI'), findsOneWidget);
-    });
+        expect(find.text('本地 MCP 服务'), findsOneWidget);
+        expect(find.text('审批提醒设置'), findsOneWidget);
+        expect(find.text('客户端接入配置'), findsOneWidget);
+
+        // Expand notification settings and toggle auto-focus window
+        await tester.ensureVisible(find.text('审批提醒设置'));
+        await tester.tap(find.text('审批提醒设置'));
+        await tester.pumpAndSettle();
+        expect(find.text('温和提醒（默认）'), findsOneWidget);
+        expect(find.text('强提醒（自动弹窗）'), findsOneWidget);
+        expect(service.config.notification.autoFocusWindow, isFalse);
+
+        await tester.ensureVisible(find.text('强提醒（自动弹窗）'));
+        await tester.tap(find.text('强提醒（自动弹窗）'));
+        await tester.pumpAndSettle();
+        expect(service.config.notification.autoFocusWindow, isTrue);
+
+        // Expand client config section
+        await tester.ensureVisible(find.text('客户端接入配置'));
+        await tester.tap(find.text('客户端接入配置'));
+        await tester.pumpAndSettle();
+        expect(find.text('Antigravity'), findsOneWidget);
+        expect(find.text('Claude Code CLI'), findsOneWidget);
+
+        // Expand audit log section and tap entry to view full untruncated command
+        await tester.ensureVisible(find.text('调用审计日志'));
+        await tester.tap(find.text('调用审计日志'));
+        await tester.pumpAndSettle();
+        expect(find.text('exec_command'), findsOneWidget);
+        // Full command is not visible until expanded
+        expect(find.text(longCommand), findsNothing);
+
+        await tester.ensureVisible(find.text('exec_command'));
+        await tester.tap(find.text('exec_command'));
+        await tester.pumpAndSettle();
+        expect(find.text(longCommand), findsOneWidget);
+        expect(find.text('复制'), findsOneWidget);
+
+        // Tap again to collapse
+        await tester.tap(find.text('exec_command'));
+        await tester.pumpAndSettle();
+        expect(find.text(longCommand), findsNothing);
+      },
+    );
   });
 }

@@ -35,6 +35,90 @@ enum McpAccessPolicy {
 
 enum McpServerStatus { stopped, starting, running, error }
 
+/// Controls how Nexus SSH alerts the user when an MCP approval prompt arrives
+/// while the window is unfocused, minimized, or hidden in the system tray.
+///
+/// Defaults to gentle mode: desktop notification banner + taskbar flash +
+/// system alert sound, without forcibly stealing keyboard focus.
+class McpNotificationConfig {
+  const McpNotificationConfig({
+    this.desktopNotification = true,
+    this.taskbarFlash = true,
+    this.sound = true,
+    this.autoFocusWindow = false,
+  });
+
+  final bool desktopNotification;
+  final bool taskbarFlash;
+  final bool sound;
+  final bool autoFocusWindow;
+
+  bool get hasAnyAlertEnabled =>
+      desktopNotification || taskbarFlash || sound || autoFocusWindow;
+
+  String get modeSummary {
+    if (!hasAnyAlertEnabled) return '已静音（仅应用内弹窗）';
+    final parts = <String>[
+      if (autoFocusWindow) '自动置前',
+      if (desktopNotification) '桌面通知',
+      if (taskbarFlash) '任务栏闪烁',
+      if (sound) '提示音',
+    ];
+    final prefix = autoFocusWindow ? '强提醒' : '温和提醒';
+    return '$prefix · ${parts.join(' + ')}';
+  }
+
+  McpNotificationConfig copyWith({
+    bool? desktopNotification,
+    bool? taskbarFlash,
+    bool? sound,
+    bool? autoFocusWindow,
+  }) {
+    return McpNotificationConfig(
+      desktopNotification: desktopNotification ?? this.desktopNotification,
+      taskbarFlash: taskbarFlash ?? this.taskbarFlash,
+      sound: sound ?? this.sound,
+      autoFocusWindow: autoFocusWindow ?? this.autoFocusWindow,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'desktop_notification': desktopNotification,
+      'taskbar_flash': taskbarFlash,
+      'sound': sound,
+      'auto_focus_window': autoFocusWindow,
+    };
+  }
+
+  factory McpNotificationConfig.fromJson(Object? raw) {
+    if (raw is! Map) return const McpNotificationConfig();
+    return McpNotificationConfig(
+      desktopNotification: raw['desktop_notification'] is bool
+          ? raw['desktop_notification'] as bool
+          : true,
+      taskbarFlash: raw['taskbar_flash'] is bool
+          ? raw['taskbar_flash'] as bool
+          : true,
+      sound: raw['sound'] is bool ? raw['sound'] as bool : true,
+      autoFocusWindow: raw['auto_focus_window'] == true,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is McpNotificationConfig &&
+        other.desktopNotification == desktopNotification &&
+        other.taskbarFlash == taskbarFlash &&
+        other.sound == sound &&
+        other.autoFocusWindow == autoFocusWindow;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(desktopNotification, taskbarFlash, sound, autoFocusWindow);
+}
+
 class McpConfig {
   const McpConfig({
     this.enabled = false,
@@ -43,6 +127,8 @@ class McpConfig {
     this.policy = McpAccessPolicy.confirmWrites,
     this.defaultExecTimeoutSec = 30,
     this.maxOutputBytes = 262144,
+    this.approvalTimeoutSec = 90,
+    this.notification = const McpNotificationConfig(),
   });
 
   final bool enabled;
@@ -51,6 +137,8 @@ class McpConfig {
   final McpAccessPolicy policy;
   final int defaultExecTimeoutSec;
   final int maxOutputBytes;
+  final int approvalTimeoutSec;
+  final McpNotificationConfig notification;
 
   String get endpointUrl => 'http://127.0.0.1:$port/mcp';
 
@@ -61,6 +149,8 @@ class McpConfig {
     McpAccessPolicy? policy,
     int? defaultExecTimeoutSec,
     int? maxOutputBytes,
+    int? approvalTimeoutSec,
+    McpNotificationConfig? notification,
   }) {
     return McpConfig(
       enabled: enabled ?? this.enabled,
@@ -70,6 +160,8 @@ class McpConfig {
       defaultExecTimeoutSec:
           defaultExecTimeoutSec ?? this.defaultExecTimeoutSec,
       maxOutputBytes: maxOutputBytes ?? this.maxOutputBytes,
+      approvalTimeoutSec: approvalTimeoutSec ?? this.approvalTimeoutSec,
+      notification: notification ?? this.notification,
     );
   }
 
@@ -81,6 +173,8 @@ class McpConfig {
       'policy': policy.storageValue,
       'default_exec_timeout_sec': defaultExecTimeoutSec,
       'max_output_bytes': maxOutputBytes,
+      'approval_timeout_sec': approvalTimeoutSec,
+      'notification': notification.toJson(),
     };
   }
 
@@ -88,6 +182,8 @@ class McpConfig {
     final rawPort = (json['port'] as num?)?.toInt() ?? 47321;
     final rawTimeout = (json['default_exec_timeout_sec'] as num?)?.toInt() ?? 30;
     final rawMaxBytes = (json['max_output_bytes'] as num?)?.toInt() ?? 262144;
+    final rawApprovalTimeout =
+        (json['approval_timeout_sec'] as num?)?.toInt() ?? 90;
     return McpConfig(
       enabled: json['enabled'] == true,
       port: rawPort.clamp(1024, 65535),
@@ -95,6 +191,8 @@ class McpConfig {
       policy: McpAccessPolicy.fromStorage(json['policy'] as String?),
       defaultExecTimeoutSec: rawTimeout.clamp(3, 300),
       maxOutputBytes: rawMaxBytes.clamp(8192, 1024 * 1024),
+      approvalTimeoutSec: rawApprovalTimeout.clamp(15, 600),
+      notification: McpNotificationConfig.fromJson(json['notification']),
     );
   }
 }
@@ -113,7 +211,11 @@ class McpApprovalRequest {
     this.isHighRisk = false,
     this.riskReason,
     DateTime? createdAt,
+    DateTime? expiresAt,
   }) : createdAt = createdAt ?? DateTime.now(),
+       expiresAt =
+           expiresAt ??
+           (createdAt ?? DateTime.now()).add(const Duration(seconds: 90)),
        completer = Completer<McpApprovalDecision>();
 
   final String id;
@@ -126,27 +228,39 @@ class McpApprovalRequest {
   final bool isHighRisk;
   final String? riskReason;
   final DateTime createdAt;
+  final DateTime expiresAt;
   final Completer<McpApprovalDecision> completer;
 }
 
 class McpAuditEntry {
   const McpAuditEntry({
+    this.id = '',
     required this.timestamp,
     required this.toolName,
     required this.summary,
     required this.ok,
     required this.durationMs,
     this.sessionId,
+    this.sessionTitle,
+    this.detail = '',
     this.errorMessage,
   });
 
+  final String id;
   final DateTime timestamp;
   final String toolName;
   final String summary;
   final bool ok;
   final int durationMs;
   final String? sessionId;
+  final String? sessionTitle;
+  final String detail;
   final String? errorMessage;
+
+  bool get hasExpandableDetail =>
+      detail.trim().isNotEmpty ||
+      (errorMessage != null && errorMessage!.trim().isNotEmpty) ||
+      (sessionId != null && sessionId!.trim().isNotEmpty);
 }
 
 class McpRiskAssessment {

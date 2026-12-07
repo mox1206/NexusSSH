@@ -95,6 +95,9 @@ class _FakeDesktopAdapter implements DesktopWindowAdapter {
   void hideToTray() {}
 
   @override
+  void setTrayTooltip(String tooltip) {}
+
+  @override
   void exitApp() {}
 
   @override

@@ -21,8 +21,10 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
   late final TextEditingController _portCtrl;
   bool _revealToken = false;
   bool _applyingPort = false;
+  bool _showNotificationSettings = false;
   bool _showClientConfig = false;
   bool _showAuditLog = false;
+  final Set<String> _expandedAuditIds = <String>{};
   _ClientConfigTab _clientTab = _ClientConfigTab.antigravity;
 
   McpService get service => widget.service;
@@ -508,6 +510,19 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
             ],
 
             const SizedBox(height: 10),
+            // Collapsible Approval Notification Settings Card
+            _CollapsibleSectionCard(
+              icon: Icons.notifications_active_outlined,
+              title: '审批提醒设置',
+              subtitle: cfg.notification.modeSummary,
+              expanded: _showNotificationSettings,
+              onToggle: () => setState(
+                () => _showNotificationSettings = !_showNotificationSettings,
+              ),
+              child: _buildNotificationSettingsBody(cfg),
+            ),
+
+            const SizedBox(height: 10),
             // Collapsible Client Integration Config Card
             _CollapsibleSectionCard(
               icon: Icons.integration_instructions_outlined,
@@ -524,12 +539,15 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
             _CollapsibleSectionCard(
               icon: Icons.receipt_long_outlined,
               title: '调用审计日志',
-              subtitle: '${service.auditLog.length} 条记录',
+              subtitle: '${service.auditLog.length} 条记录 · 点击条目可展开详情',
               expanded: _showAuditLog,
               onToggle: () => setState(() => _showAuditLog = !_showAuditLog),
               trailing: service.auditLog.isNotEmpty
                   ? TextButton(
-                      onPressed: service.clearAuditLog,
+                      onPressed: () {
+                        _expandedAuditIds.clear();
+                        service.clearAuditLog();
+                      },
                       style: TextButton.styleFrom(
                         visualDensity: VisualDensity.compact,
                         padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -545,6 +563,160 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
           ],
         );
       },
+    );
+  }
+
+  Widget _buildNotificationSettingsBody(McpConfig cfg) {
+    final notif = cfg.notification;
+    final isGentlePreset =
+        notif.desktopNotification &&
+        notif.taskbarFlash &&
+        notif.sound &&
+        !notif.autoFocusWindow;
+    final isStrongPreset =
+        notif.desktopNotification &&
+        notif.taskbarFlash &&
+        notif.sound &&
+        notif.autoFocusWindow;
+    final isSilentPreset = !notif.hasAnyAlertEnabled;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          '当窗口在后台、最小化或藏于托盘且触发 MCP 审批确认时，使用以下方式提醒，避免错过确认导致超时。',
+          style: TextStyle(
+            fontSize: 11.3,
+            height: 1.4,
+            color: NexusColors.textSecondary,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            _TabChip(
+              label: '温和提醒（默认）',
+              selected: isGentlePreset,
+              onTap: () => service.updateNotificationConfig(
+                const McpNotificationConfig(),
+              ),
+            ),
+            _TabChip(
+              label: '强提醒（自动弹窗）',
+              selected: isStrongPreset,
+              onTap: () => service.updateNotificationConfig(
+                const McpNotificationConfig(autoFocusWindow: true),
+              ),
+            ),
+            _TabChip(
+              label: '仅应用内弹窗',
+              selected: isSilentPreset,
+              onTap: () => service.updateNotificationConfig(
+                const McpNotificationConfig(
+                  desktopNotification: false,
+                  taskbarFlash: false,
+                  sound: false,
+                  autoFocusWindow: false,
+                ),
+              ),
+            ),
+            OutlinedButton.icon(
+              onPressed: () async {
+                await service.testApprovalNotification();
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      notif.hasAnyAlertEnabled
+                          ? '已发送测试提醒（当前：${notif.modeSummary}）'
+                          : '当前已关闭所有后台提醒，请先开启至少一项提醒方式',
+                    ),
+                    backgroundColor: NexusColors.bgElevated,
+                    duration: const Duration(seconds: 2),
+                  ),
+                );
+              },
+              style: OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
+                side: const BorderSide(color: NexusColors.borderActive),
+              ),
+              icon: const Icon(Icons.notifications_outlined, size: 13.5),
+              label: const Text('测试提醒', style: TextStyle(fontSize: 11.4)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        _NotificationToggleRow(
+          title: '系统桌面通知',
+          subtitle: '右下角弹出系统通知横幅，点击通知可直接唤起主窗口',
+          value: notif.desktopNotification,
+          onChanged: (v) => service.updateNotificationConfig(
+            notif.copyWith(desktopNotification: v),
+          ),
+        ),
+        _NotificationToggleRow(
+          title: '任务栏高亮闪烁',
+          subtitle: '窗口未聚焦时在任务栏持续闪烁提醒，切回窗口后自动停止',
+          value: notif.taskbarFlash,
+          onChanged: (v) =>
+              service.updateNotificationConfig(notif.copyWith(taskbarFlash: v)),
+        ),
+        _NotificationToggleRow(
+          title: '系统提示音',
+          subtitle: '触发审批时播放系统提示音（高危操作将播放警告音）',
+          value: notif.sound,
+          onChanged: (v) =>
+              service.updateNotificationConfig(notif.copyWith(sound: v)),
+        ),
+        _NotificationToggleRow(
+          title: '后台自动将窗口置前弹出',
+          subtitle: '自动还原并置前 Nexus SSH 窗口；默认关闭以避免打断当前打字',
+          value: notif.autoFocusWindow,
+          onChanged: (v) => service.updateNotificationConfig(
+            notif.copyWith(autoFocusWindow: v),
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Divider(
+          height: 1,
+          thickness: 0.7,
+          color: NexusColors.borderSubtle,
+        ),
+        const SizedBox(height: 9),
+        Row(
+          children: [
+            const Text(
+              '审批超时时间',
+              style: TextStyle(
+                fontSize: 11.8,
+                color: NexusColors.textSecondary,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final sec in const [60, 90, 180, 300])
+                    _TabChip(
+                      label: '${sec}s',
+                      selected: cfg.approvalTimeoutSec == sec,
+                      onTap: () => service.updateApprovalTimeoutSec(sec),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 
@@ -652,66 +824,256 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
     }
 
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxHeight: 170),
+      constraints: const BoxConstraints(maxHeight: 340),
       child: ListView.separated(
         shrinkWrap: true,
         itemCount: entries.length,
-        separatorBuilder: (_, _) =>
-            const Divider(height: 10, color: NexusColors.borderSubtle),
+        separatorBuilder: (_, _) => const SizedBox(height: 6),
         itemBuilder: (_, index) {
           final e = entries[index];
+          final entryKey = e.id.isNotEmpty
+              ? e.id
+              : '${e.timestamp.microsecondsSinceEpoch}_$index';
+          final expanded = _expandedAuditIds.contains(entryKey);
           final ts =
               '${e.timestamp.hour.toString().padLeft(2, '0')}:'
               '${e.timestamp.minute.toString().padLeft(2, '0')}:'
               '${e.timestamp.second.toString().padLeft(2, '0')}';
-          return Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Icon(
-                e.ok ? Icons.check_circle_outline : Icons.error_outline,
-                size: 14,
-                color: e.ok ? NexusColors.emerald : NexusColors.rose,
+          final fullDetail = e.detail.trim().isNotEmpty
+              ? e.detail.trim()
+              : e.summary;
+          final copyPayload = [
+            if (e.detail.trim().isNotEmpty) e.detail.trim() else e.summary,
+            if (e.errorMessage != null && e.errorMessage!.trim().isNotEmpty)
+              '\n--- 错误 / 拒绝原因 ---\n${e.errorMessage!.trim()}',
+          ].join();
+
+          return Material(
+            color: expanded
+                ? NexusColors.bgCanvas
+                : NexusColors.bgCanvas.withValues(alpha: 0.45),
+            borderRadius: BorderRadius.circular(10),
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: expanded
+                      ? NexusColors.borderActive
+                      : NexusColors.borderSubtle.withValues(alpha: 0.8),
+                ),
               ),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          e.toolName,
-                          style: TextStyle(
-                            fontFamily: NexusTheme.monospaceFontFamily,
-                            fontSize: 11.2,
-                            fontWeight: FontWeight.w600,
-                            color: NexusColors.textPrimary,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  InkWell(
+                    borderRadius: expanded
+                        ? const BorderRadius.vertical(top: Radius.circular(10))
+                        : BorderRadius.circular(10),
+                    onTap: () {
+                      setState(() {
+                        if (expanded) {
+                          _expandedAuditIds.remove(entryKey);
+                        } else {
+                          _expandedAuditIds.add(entryKey);
+                        }
+                      });
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(top: 1),
+                            child: Icon(
+                              e.ok
+                                  ? Icons.check_circle_outline
+                                  : Icons.error_outline,
+                              size: 14,
+                              color: e.ok
+                                  ? NexusColors.emerald
+                                  : NexusColors.rose,
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          '$ts · ${e.durationMs}ms',
-                          style: const TextStyle(
-                            fontSize: 10.5,
-                            color: NexusColors.textMuted,
+                          const SizedBox(width: 7),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Text(
+                                      e.toolName,
+                                      style: TextStyle(
+                                        fontFamily:
+                                            NexusTheme.monospaceFontFamily,
+                                        fontSize: 11.2,
+                                        fontWeight: FontWeight.w600,
+                                        color: NexusColors.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 7),
+                                    Expanded(
+                                      child: Text(
+                                        [
+                                          '$ts · ${e.durationMs}ms',
+                                          if (e.sessionTitle != null &&
+                                              e.sessionTitle!.isNotEmpty)
+                                            e.sessionTitle!,
+                                        ].join(' · '),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 10.5,
+                                          color: NexusColors.textMuted,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  e.summary,
+                                  maxLines: expanded ? 1 : 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 11.2,
+                                    color: NexusColors.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 4),
+                          AnimatedRotation(
+                            turns: expanded ? 0.5 : 0.0,
+                            duration: const Duration(milliseconds: 160),
+                            curve: Curves.easeOutCubic,
+                            child: const Icon(
+                              Icons.expand_more_rounded,
+                              size: 16,
+                              color: NexusColors.textMuted,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      e.summary,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 11.2,
-                        color: NexusColors.textSecondary,
+                  ),
+                  if (expanded) ...[
+                    const Divider(
+                      height: 1,
+                      thickness: 0.7,
+                      color: NexusColors.borderSubtle,
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  e.sessionId != null && e.sessionId!.isNotEmpty
+                                      ? '会话: ${e.sessionTitle ?? e.sessionId} (${e.sessionId})'
+                                      : '完整调用详情',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 10.6,
+                                    color: NexusColors.textMuted,
+                                  ),
+                                ),
+                              ),
+                              InkWell(
+                                borderRadius: BorderRadius.circular(6),
+                                onTap: () => _copyText('审计详情', copyPayload),
+                                child: const Padding(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.copy_rounded,
+                                        size: 12,
+                                        color: NexusColors.textSecondary,
+                                      ),
+                                      SizedBox(width: 4),
+                                      Text(
+                                        '复制',
+                                        style: TextStyle(
+                                          fontSize: 10.8,
+                                          color: NexusColors.textSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Container(
+                            width: double.infinity,
+                            constraints: const BoxConstraints(maxHeight: 200),
+                            padding: const EdgeInsets.all(9),
+                            decoration: BoxDecoration(
+                              color: NexusColors.bgSurface,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: NexusColors.borderSubtle,
+                              ),
+                            ),
+                            child: SingleChildScrollView(
+                              child: SelectableText(
+                                fullDetail,
+                                style: TextStyle(
+                                  fontFamily: NexusTheme.monospaceFontFamily,
+                                  fontSize: 11.2,
+                                  height: 1.45,
+                                  color: NexusColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (e.errorMessage != null &&
+                              e.errorMessage!.trim().isNotEmpty) ...[
+                            const SizedBox(height: 7),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: NexusColors.rose.withValues(alpha: 0.1),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: NexusColors.rose.withValues(
+                                    alpha: 0.35,
+                                  ),
+                                ),
+                              ),
+                              child: SelectableText(
+                                e.errorMessage!.trim(),
+                                style: const TextStyle(
+                                  fontSize: 11.2,
+                                  height: 1.4,
+                                  color: NexusColors.rose,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
                   ],
-                ),
+                ],
               ),
-            ],
+            ),
           );
         },
       ),
@@ -972,6 +1334,65 @@ class _TabChip extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _NotificationToggleRow extends StatelessWidget {
+  const _NotificationToggleRow({
+    required this.title,
+    required this.subtitle,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String title;
+  final String subtitle;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 12.2,
+                    fontWeight: FontWeight.w500,
+                    color: NexusColors.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  subtitle,
+                  style: const TextStyle(
+                    fontSize: 10.9,
+                    height: 1.3,
+                    color: NexusColors.textMuted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Transform.scale(
+            scale: 0.85,
+            alignment: Alignment.centerRight,
+            child: Switch(
+              value: value,
+              activeThumbColor: NexusColors.emerald,
+              onChanged: onChanged,
+            ),
+          ),
+        ],
       ),
     );
   }

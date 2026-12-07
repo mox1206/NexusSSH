@@ -1,12 +1,15 @@
 #include "flutter_window.h"
 
 #include <flutter/standard_method_codec.h>
+#include <shellapi.h>
 
+#include <cwchar>
 #include <optional>
 #include <string>
 #include <variant>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
 
 namespace {
 
@@ -135,6 +138,43 @@ bool SetExplorerContextMenuEnabled(bool enabled, std::string* error_out) {
   return true;
 }
 
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) {
+    return L"";
+  }
+  const int needed = ::MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) {
+    return L"";
+  }
+  std::wstring result(static_cast<size_t>(needed), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                        result.data(), needed);
+  return result;
+}
+
+void CopyWideTruncated(wchar_t* dest, size_t dest_count,
+                       const std::wstring& src) {
+  if (dest == nullptr || dest_count == 0) {
+    return;
+  }
+  if (src.size() < dest_count) {
+    std::wmemcpy(dest, src.c_str(), src.size());
+    dest[src.size()] = L'\0';
+    return;
+  }
+  if (dest_count == 1) {
+    dest[0] = L'\0';
+    return;
+  }
+  const size_t copy_len = dest_count - 2;
+  if (copy_len > 0) {
+    std::wmemcpy(dest, src.c_str(), copy_len);
+  }
+  dest[copy_len] = L'\u2026';
+  dest[copy_len + 1] = L'\0';
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -181,7 +221,98 @@ void FlutterWindow::SetupDesktopLaunchChannel() {
       });
 }
 
+void FlutterWindow::SetupDesktopAlertsChannel() {
+  if (!flutter_controller_ || !flutter_controller_->engine()) {
+    return;
+  }
+  desktop_alerts_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          kNexusDesktopAlertsChannelName,
+          &flutter::StandardMethodCodec::GetInstance());
+
+  desktop_alerts_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        const std::string& method = call.method_name();
+        if (method == "isWindowForeground") {
+          result->Success(
+              flutter::EncodableValue(IsWindowForeground(GetHandle())));
+          return;
+        }
+        if (method == "bringWindowToFront") {
+          BringWindowToFrontReliable(GetHandle());
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (method == "setTaskbarFlashing") {
+          const auto* active = std::get_if<bool>(call.arguments());
+          if (active == nullptr) {
+            result->Error("INVALID_ARGS", "Expected boolean argument");
+            return;
+          }
+          SetTaskbarFlashing(GetHandle(), *active);
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (method == "playAlertSound") {
+          bool is_high_risk = false;
+          if (const auto* flag = std::get_if<bool>(call.arguments())) {
+            is_high_risk = *flag;
+          }
+          ::MessageBeep(is_high_risk ? MB_ICONEXCLAMATION : MB_ICONASTERISK);
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (method == "showDesktopNotification") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args == nullptr) {
+            result->Error("INVALID_ARGS", "Expected map argument");
+            return;
+          }
+          std::string title_utf8;
+          std::string body_utf8;
+          bool is_high_risk = false;
+          if (const auto it = args->find(flutter::EncodableValue("title"));
+              it != args->end()) {
+            if (const auto* s = std::get_if<std::string>(&it->second)) {
+              title_utf8 = *s;
+            }
+          }
+          if (const auto it = args->find(flutter::EncodableValue("body"));
+              it != args->end()) {
+            if (const auto* s = std::get_if<std::string>(&it->second)) {
+              body_utf8 = *s;
+            }
+          }
+          if (const auto it =
+                  args->find(flutter::EncodableValue("isHighRisk"));
+              it != args->end()) {
+            if (const auto* b = std::get_if<bool>(&it->second)) {
+              is_high_risk = *b;
+            }
+          }
+          const bool ok = ShowDesktopNotification(
+              Utf8ToWide(title_utf8), Utf8ToWide(body_utf8), is_high_risk);
+          result->Success(flutter::EncodableValue(ok));
+          return;
+        }
+        if (method == "dismissDesktopNotification") {
+          ClearAlertNotificationIcon();
+          SetTaskbarFlashing(GetHandle(), false);
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        result->NotImplemented();
+      });
+}
+
 void FlutterWindow::RestoreAndFocusWindow(HWND hwnd) noexcept {
+  if (hwnd == nullptr) {
+    return;
+  }
   if (::IsIconic(hwnd)) {
     ::ShowWindow(hwnd, SW_RESTORE);
   } else if (!::IsWindowVisible(hwnd)) {
@@ -189,6 +320,111 @@ void FlutterWindow::RestoreAndFocusWindow(HWND hwnd) noexcept {
   }
   ::SetForegroundWindow(hwnd);
   ::BringWindowToTop(hwnd);
+}
+
+void FlutterWindow::BringWindowToFrontReliable(HWND hwnd) noexcept {
+  if (hwnd == nullptr) {
+    return;
+  }
+  if (::IsIconic(hwnd)) {
+    ::ShowWindow(hwnd, SW_RESTORE);
+  } else if (!::IsWindowVisible(hwnd)) {
+    ::ShowWindow(hwnd, SW_SHOW);
+  }
+  ::SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  ::BringWindowToTop(hwnd);
+  ::SetForegroundWindow(hwnd);
+}
+
+bool FlutterWindow::IsWindowForeground(HWND hwnd) noexcept {
+  if (hwnd == nullptr) {
+    return false;
+  }
+  return ::IsWindowVisible(hwnd) != FALSE && ::IsIconic(hwnd) == FALSE &&
+         ::GetForegroundWindow() == hwnd;
+}
+
+void FlutterWindow::SetTaskbarFlashing(HWND hwnd, bool active) noexcept {
+  if (hwnd == nullptr) {
+    return;
+  }
+  FLASHWINFO fwi{};
+  fwi.cbSize = sizeof(FLASHWINFO);
+  fwi.hwnd = hwnd;
+  if (active) {
+    fwi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+    fwi.uCount = 0;
+    fwi.dwTimeout = 0;
+  } else {
+    fwi.dwFlags = FLASHW_STOP;
+    fwi.uCount = 0;
+    fwi.dwTimeout = 0;
+  }
+  ::FlashWindowEx(&fwi);
+}
+
+bool FlutterWindow::ShowDesktopNotification(const std::wstring& title,
+                                            const std::wstring& body,
+                                            bool is_high_risk) noexcept {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return false;
+  }
+  if (alert_icon_handle_ == nullptr) {
+    alert_icon_handle_ = static_cast<HICON>(::LoadImageW(
+        ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR));
+  }
+
+  NOTIFYICONDATAW nid{};
+  nid.cbSize = sizeof(NOTIFYICONDATAW);
+  nid.hWnd = hwnd;
+  nid.uID = kNexusAlertNotificationIconId;
+  nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;
+  nid.uCallbackMessage = kNexusAlertTrayMessage;
+  nid.hIcon = alert_icon_handle_;
+  CopyWideTruncated(nid.szTip, ARRAYSIZE(nid.szTip), L"Nexus SSH - MCP");
+  CopyWideTruncated(nid.szInfoTitle, ARRAYSIZE(nid.szInfoTitle), title);
+  CopyWideTruncated(nid.szInfo, ARRAYSIZE(nid.szInfo), body);
+  // Keep sound controlled explicitly via MessageBeep so we never double-beep.
+  nid.dwInfoFlags = (is_high_risk ? NIIF_WARNING : NIIF_INFO) | NIIF_NOSOUND;
+
+  if (!alert_icon_added_) {
+    if (!::Shell_NotifyIconW(NIM_ADD, &nid)) {
+      return false;
+    }
+    alert_icon_added_ = true;
+    return true;
+  }
+
+  if (!::Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+    alert_icon_added_ = false;
+    if (::Shell_NotifyIconW(NIM_ADD, &nid)) {
+      alert_icon_added_ = true;
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+void FlutterWindow::ClearAlertNotificationIcon() noexcept {
+  if (!alert_icon_added_) {
+    return;
+  }
+  HWND hwnd = GetHandle();
+  if (hwnd != nullptr) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(NOTIFYICONDATAW);
+    nid.hWnd = hwnd;
+    nid.uID = kNexusAlertNotificationIconId;
+    ::Shell_NotifyIconW(NIM_DELETE, &nid);
+  }
+  alert_icon_added_ = false;
 }
 
 bool FlutterWindow::OnCreate() {
@@ -208,6 +444,7 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetupDesktopLaunchChannel();
+  SetupDesktopAlertsChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -223,6 +460,12 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  ClearAlertNotificationIcon();
+  if (alert_icon_handle_ != nullptr) {
+    ::DestroyIcon(alert_icon_handle_);
+    alert_icon_handle_ = nullptr;
+  }
+  desktop_alerts_channel_ = nullptr;
   desktop_launch_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -238,6 +481,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if (activate_window_message_ != 0 && message == activate_window_message_) {
     RestoreAndFocusWindow(hwnd);
     return 0;
+  }
+
+  if (message == kNexusAlertTrayMessage) {
+    const UINT tray_event = LOWORD(lparam);
+    if (tray_event == NIN_BALLOONUSERCLICK || tray_event == WM_LBUTTONUP ||
+        tray_event == WM_LBUTTONDBLCLK) {
+      BringWindowToFrontReliable(hwnd);
+      ClearAlertNotificationIcon();
+      return 0;
+    }
   }
 
   if (message == WM_COPYDATA) {

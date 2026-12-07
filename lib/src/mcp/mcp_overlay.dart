@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/mcp/mcp_models.dart';
 import 'package:nexus_ssh/src/mcp/mcp_service.dart';
@@ -115,7 +117,7 @@ class McpWorkspaceOverlay extends StatelessWidget {
   }
 }
 
-class _McpApprovalModal extends StatelessWidget {
+class _McpApprovalModal extends StatefulWidget {
   const _McpApprovalModal({
     super.key,
     required this.request,
@@ -128,12 +130,61 @@ class _McpApprovalModal extends StatelessWidget {
   final ValueChanged<McpApprovalDecision> onDecision;
 
   @override
+  State<_McpApprovalModal> createState() => _McpApprovalModalState();
+}
+
+class _McpApprovalModalState extends State<_McpApprovalModal> {
+  Timer? _countdownTimer;
+  late int _remainingSec;
+
+  int _computeRemainingSec() {
+    final diffMs = widget.request.expiresAt
+        .difference(DateTime.now())
+        .inMilliseconds;
+    if (diffMs <= 0) return 0;
+    return (diffMs / 1000).ceil();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _remainingSec = _computeRemainingSec();
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      final next = _computeRemainingSec();
+      if (next != _remainingSec) {
+        setState(() => _remainingSec = next);
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _McpApprovalModal oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.request.id != widget.request.id) {
+      _remainingSec = _computeRemainingSec();
+    }
+  }
+
+  @override
+  void dispose() {
+    _countdownTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final request = widget.request;
+    final pendingCount = widget.pendingCount;
+    final onDecision = widget.onDecision;
     final accent = request.isHighRisk ? NexusColors.rose : NexusColors.amber;
     final canTrustSession =
         !request.isHighRisk &&
         request.sessionId != null &&
         request.sessionId!.isNotEmpty;
+    final countdownColor = _remainingSec <= 10
+        ? NexusColors.rose
+        : (_remainingSec <= 25 ? NexusColors.amber : NexusColors.textSecondary);
 
     return ColoredBox(
       color: Colors.black.withValues(alpha: 0.62),
@@ -205,6 +256,40 @@ class _McpApprovalModal extends StatelessWidget {
                                   fontFamily: NexusTheme.monospaceFontFamily,
                                   fontSize: 11.8,
                                   color: NexusColors.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: countdownColor.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(99),
+                            border: Border.all(
+                              color: countdownColor.withValues(alpha: 0.32),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.timer_outlined,
+                                size: 12,
+                                color: countdownColor,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                '${_remainingSec}s',
+                                style: TextStyle(
+                                  fontFamily: NexusTheme.monospaceFontFamily,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: countdownColor,
                                 ),
                               ),
                             ],

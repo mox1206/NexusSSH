@@ -19,6 +19,10 @@ inline constexpr const wchar_t kNexusWindowClassName[] =
 inline constexpr ULONG_PTR kNexusCopyDataOpenLocalCwd = 0x4E585348;
 inline constexpr const char kNexusDesktopLaunchChannelName[] =
     "dev.nexusssh/desktop_launch";
+inline constexpr const char kNexusDesktopAlertsChannelName[] =
+    "dev.nexusssh/desktop_alerts";
+inline constexpr UINT kNexusAlertTrayMessage = WM_APP + 0x201;
+inline constexpr UINT kNexusAlertNotificationIconId = 0x4E58;
 
 inline UINT GetNexusActivateWindowMessage() {
   static const UINT message =
@@ -42,7 +46,15 @@ class FlutterWindow : public Win32Window {
 
  private:
   void SetupDesktopLaunchChannel();
+  void SetupDesktopAlertsChannel();
   void RestoreAndFocusWindow(HWND hwnd) noexcept;
+  void BringWindowToFrontReliable(HWND hwnd) noexcept;
+  bool IsWindowForeground(HWND hwnd) noexcept;
+  void SetTaskbarFlashing(HWND hwnd, bool active) noexcept;
+  bool ShowDesktopNotification(const std::wstring& title,
+                               const std::wstring& body,
+                               bool is_high_risk) noexcept;
+  void ClearAlertNotificationIcon() noexcept;
 
   // The project to run.
   flutter::DartProject project_;
@@ -53,6 +65,14 @@ class FlutterWindow : public Win32Window {
   // Platform channel bridging Explorer context menu & single-instance launches.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       desktop_launch_channel_;
+
+  // Platform channel bridging MCP approval alerts (toast, taskbar flash, beep).
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      desktop_alerts_channel_;
+
+  // Transient notification icon state for Win32 desktop balloon/toast alerts.
+  HICON alert_icon_handle_ = nullptr;
+  bool alert_icon_added_ = false;
 
   // Registered Win32 message posted by a secondary launch to wake this window.
   UINT activate_window_message_ = 0;
