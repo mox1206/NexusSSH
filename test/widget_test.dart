@@ -18,6 +18,7 @@ import 'package:nexus_ssh/src/terminal/sudo_prompt_detector.dart';
 import 'package:nexus_ssh/src/ui/desktop_close_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_editor_dialog.dart';
 import 'package:nexus_ssh/src/ui/known_hosts_dialog.dart';
+import 'package:nexus_ssh/src/ui/sftp_panel.dart';
 import 'package:nexus_ssh/src/ui/webdav_sync_dialog.dart';
 import 'package:xterm3/xterm.dart';
 
@@ -401,6 +402,7 @@ class _LoopbackMockBackend implements SshBackend {
   Future<WebDavSyncResult> syncWebDav({
     WebDavConfig? config,
     SyncMode mode = SyncMode.merge,
+    bool background = false,
   }) async {
     if (config != null) _davCfg = config;
     syncCalls.add(mode);
@@ -1051,6 +1053,17 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(backend.syncCalls, isEmpty);
 
+      await controller.saveHost(
+        const HostProfile(
+          id: 'h-new',
+          name: 'Local Temp',
+          host: '10.0.0.99',
+          username: 'root',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(backend.syncCalls, isEmpty);
+
       // 4. Default manual syncWebDav() uses persisted defaultSyncMode (pullOverwrite)
       await controller.saveWebDavConfig(
         const WebDavConfig(
@@ -1204,6 +1217,71 @@ void main() {
       expect(bio.authenticateCalls, greaterThanOrEqualTo(2));
     },
   );
+
+  testWidgets(
+    'App lock expires in the background and covers open modal routes',
+    (tester) async {
+      final controller = AppController(backend: _LoopbackMockBackend());
+      addTearDown(controller.dispose);
+      await controller.initialize('');
+      await controller.enableOrChangeAppLock(
+        passcode: '6789',
+        biometricsEnabled: false,
+        lockOnStartup: false,
+        autoLockMinutes: 1,
+      );
+      await tester.pumpWidget(NexusSshApp(controller: controller));
+      await tester.pumpAndSettle();
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+      var taps = 0;
+      unawaited(
+        showDialog<void>(
+          context: navigator.context,
+          builder: (_) => AlertDialog(
+            actions: [
+              TextButton(
+                onPressed: () => taps++,
+                child: const Text('Dialog action'),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final action = find.text('Dialog action');
+      expect(action.hitTestable(), findsOneWidget);
+
+      controller.onAppLifecycleChanged(AppLifecycleState.paused);
+      await tester.pump();
+      expect(action.hitTestable(), findsNothing);
+      expect(controller.isAppLocked, isFalse);
+      await tester.pump(const Duration(minutes: 1));
+      expect(controller.isAppLocked, isTrue);
+
+      controller.onAppLifecycleChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      await tester.tap(action, warnIfMissed: false);
+      expect(taps, 0);
+      expect(find.text('Nexus SSH 已锁定'), findsOneWidget);
+
+      expect(await controller.unlockWithPasscode('6789'), isTrue);
+      await tester.pumpAndSettle();
+      await tester.tap(action);
+      expect(taps, 1);
+    },
+  );
+
+  test('SFTP downloads require a portable local file name', () {
+    expect(sftpDownloadFileName('月报.csv', windows: true), '月报.csv');
+    expect(
+      () => sftpDownloadFileName('folder/report.csv', windows: false),
+      throwsFormatException,
+    );
+    expect(
+      () => sftpDownloadFileName('COM1.txt', windows: true),
+      throwsFormatException,
+    );
+  });
 
   test('SnippetTemplate.detectDangerReason flags destructive commands and allows safe ones', () {
     expect(SnippetTemplate.detectDangerReason('rm -rf /var/tmp/build'), isNotNull);
@@ -1932,7 +2010,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(controller.sessions, isEmpty);
 
-      // 2. While App Lock is active, clicking the close button shows the close dialog ABOVE the lock screen
       await controller.enableOrChangeAppLock(
         passcode: '1234',
         biometricsEnabled: false,
@@ -1942,17 +2019,41 @@ void main() {
       controller.lockNow();
       await tester.pumpAndSettle();
       expect(controller.isAppLocked, isTrue);
+      final passcode = find.byWidgetPredicate(
+        (widget) =>
+            widget is TextField && widget.decoration?.hintText == '输入应用锁密码',
+      );
+      final passcodeFocus = tester.widget<TextField>(passcode).focusNode!;
+      final lockOverlay = Overlay.of(tester.element(passcode));
+      expect(passcodeFocus.hasFocus, isTrue);
 
       desktopAdapter.triggerCloseRequest();
       await tester.pumpAndSettle();
+      final closePrompt = find.byType(DesktopCloseActionOverlay);
       expect(controller.closePromptPending, isTrue);
-      expect(find.byType(DesktopCloseActionOverlay), findsOneWidget);
-      expect(find.text('直接退出'), findsOneWidget);
+      expect(closePrompt, findsOneWidget);
+      expect(Overlay.of(tester.element(closePrompt)), isNot(same(lockOverlay)));
+      expect(passcodeFocus.hasFocus, isFalse);
 
-      // Tapping "直接退出" must hit DesktopCloseActionOverlay (NOT be blocked by AppLockOverlay)
-      await tester.tap(find.text('直接退出'));
+      await tester.tap(find.text('退到系统托盘').hitTestable());
+      await tester.pumpAndSettle();
+      expect(desktopAdapter.hideCount, 1);
+      expect(desktopAdapter.exitCount, 0);
+      expect(controller.isAppLocked, isTrue);
+      expect(closePrompt, findsNothing);
+
+      desktopAdapter.triggerTrayShow();
+      await tester.pumpAndSettle();
+      expect(desktopAdapter.showCount, 1);
+      expect(controller.isAppLocked, isTrue);
+      expect(passcodeFocus.hasFocus, isTrue);
+
+      desktopAdapter.triggerCloseRequest();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('直接退出').hitTestable());
       await tester.pumpAndSettle();
       expect(desktopAdapter.exitCount, equals(1));
+      expect(controller.isAppLocked, isTrue);
     },
   );
 }

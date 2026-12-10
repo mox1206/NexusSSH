@@ -171,7 +171,13 @@ class _AppUpdatePanelState extends State<AppUpdatePanel> {
   }
 
   void _saveMirrorAndRecheck() {
-    widget.controller.setUpdateMirrorPrefix(_mirrorCtrl.text);
+    try {
+      widget.controller.setUpdateMirrorPrefix(_mirrorCtrl.text);
+    } on FormatException catch (e) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+      return;
+    }
     widget.controller.checkForUpdates();
   }
 
@@ -479,9 +485,7 @@ class _AppUpdatePanelState extends State<AppUpdatePanel> {
                 ),
                 const SizedBox(width: 4),
                 Text(
-                  state.mirrorPrefix.isNotEmpty
-                      ? 'GitHub 加速镜像（已启用）'
-                      : 'GitHub 加速镜像（可选，直连缓慢时配置）',
+                  state.mirrorPrefix.isNotEmpty ? '更新镜像（已配置）' : '更新镜像（可选）',
                   style: const TextStyle(
                     fontSize: 12,
                     color: NexusColors.textMuted,
@@ -502,7 +506,7 @@ class _AppUpdatePanelState extends State<AppUpdatePanel> {
                   style: const TextStyle(fontSize: 12.5),
                   decoration: InputDecoration(
                     isDense: true,
-                    hintText: '留空直连 GitHub，例如 https://gh-proxy.com/',
+                    hintText: '填写 HTTPS 镜像前缀',
                     hintStyle: const TextStyle(
                       fontSize: 11.5,
                       color: NexusColors.textMuted,
@@ -536,6 +540,11 @@ class _AppUpdatePanelState extends State<AppUpdatePanel> {
               ),
             ],
           ),
+          const SizedBox(height: 6),
+          const Text(
+            '镜像同时提供更新清单和安装包。SHA-256 校验文件与清单是否一致，请填写你信任的镜像。',
+            style: TextStyle(fontSize: 11.5, color: NexusColors.textMuted),
+          ),
         ],
       ],
     );
@@ -544,10 +553,7 @@ class _AppUpdatePanelState extends State<AppUpdatePanel> {
   Widget _buildActionRow(UpdateState state, bool canInAppInstall) {
     final actions = <Widget>[];
 
-    if (state.hasAvailableUpdate &&
-        state.phase != UpdatePhase.downloading &&
-        state.phase != UpdatePhase.verifying &&
-        state.phase != UpdatePhase.installing) {
+    if (state.hasAvailableUpdate && !state.isBusy) {
       actions.add(
         TextButton(
           onPressed: () {
@@ -569,9 +575,12 @@ class _AppUpdatePanelState extends State<AppUpdatePanel> {
     }
 
     if (state.phase == UpdatePhase.readyToInstall) {
+      final useMirror = state.mirrorPrefix.isNotEmpty;
       final installLabel = !kIsWeb && Platform.isWindows
-          ? '立即重启并更新'
-          : (!kIsWeb && Platform.isAndroid ? '立即安装 APK' : '打开下载页');
+          ? (useMirror ? '从镜像安装并重启' : '立即重启并更新')
+          : !kIsWeb && Platform.isAndroid
+          ? (useMirror ? '安装镜像 APK' : '立即安装 APK')
+          : '打开下载页';
       actions.add(
         FilledButton.icon(
           onPressed: _handleInstall,
@@ -579,10 +588,7 @@ class _AppUpdatePanelState extends State<AppUpdatePanel> {
           label: Text(installLabel),
         ),
       );
-    } else if (state.hasAvailableUpdate &&
-        state.phase != UpdatePhase.downloading &&
-        state.phase != UpdatePhase.verifying &&
-        state.phase != UpdatePhase.installing) {
+    } else if (state.hasAvailableUpdate && !state.isBusy) {
       if (canInAppInstall) {
         actions.add(
           FilledButton.icon(

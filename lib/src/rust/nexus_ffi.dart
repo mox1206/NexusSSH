@@ -224,10 +224,13 @@ external Pointer<Utf8> nexus_save_webdav_config(Pointer<Utf8> configJson);
 @Native<Pointer<Utf8> Function(Pointer<Utf8>)>(isLeaf: false)
 external Pointer<Utf8> nexus_test_webdav(Pointer<Utf8> configJson);
 
-@Native<Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>)>(isLeaf: false)
+@Native<Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Uint8)>(
+  isLeaf: false,
+)
 external Pointer<Utf8> nexus_sync_webdav(
   Pointer<Utf8> configJsonOrEmpty,
   Pointer<Utf8> modeStr,
+  int background,
 );
 
 @Native<Pointer<Utf8> Function(Pointer<Utf8>, Uint32)>(isLeaf: false)

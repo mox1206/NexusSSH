@@ -109,6 +109,7 @@ abstract class SshBackend {
   Future<WebDavSyncResult> syncWebDav({
     WebDavConfig? config,
     SyncMode mode = SyncMode.merge,
+    bool background = false,
   });
   Future<ConnectionTestResult> testConnection(
     HostProfile profile, {
@@ -661,14 +662,18 @@ class RustSshBackend implements SshBackend {
   Future<WebDavSyncResult> syncWebDav({
     WebDavConfig? config,
     SyncMode mode = SyncMode.merge,
+    bool background = false,
   }) async {
     final cfgStr = config == null ? '' : jsonEncode(config.toJson());
     final modeWire = mode.wireValue;
+    final bgFlag = background ? 1 : 0;
     return Isolate.run(() {
       return using((arena) {
         final cCfg = cfgStr.toNativeUtf8(allocator: arena);
         final cMode = modeWire.toNativeUtf8(allocator: arena);
-        final map = _consumeJsonResponse(nexus_sync_webdav(cCfg, cMode));
+        final map = _consumeJsonResponse(
+          nexus_sync_webdav(cCfg, cMode, bgFlag),
+        );
         return WebDavSyncResult.fromJson(map['data'] as Map<String, dynamic>);
       });
     });

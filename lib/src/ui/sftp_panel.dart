@@ -1,13 +1,39 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+
+@visibleForTesting
+String sftpDownloadFileName(String name, {required bool windows}) {
+  if (name.isEmpty ||
+      name == '.' ||
+      name == '..' ||
+      name.contains(RegExp(r'[/\\\x00-\x1f\x7f]')) ||
+      p.isAbsolute(name) ||
+      p.split(name).length != 1) {
+    throw const FormatException('远端文件名无法用作本地文件名');
+  }
+  if (windows) {
+    final device = RegExp(
+      r'^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$',
+      caseSensitive: false,
+    );
+    final stem = name.split('.').first.trimRight();
+    if (name.contains(RegExp(r'[<>:"|?*]')) ||
+        name.endsWith('.') ||
+        name.endsWith(' ') ||
+        device.hasMatch(stem)) {
+      throw const FormatException('远端文件名不适用于 Windows');
+    }
+  }
+  return name;
+}
 
 class SftpPanel extends StatefulWidget {
   const SftpPanel({
@@ -159,91 +185,106 @@ class _SftpPanelState extends State<SftpPanel> {
       if (pickedList.isEmpty) return;
 
       for (final picked in pickedList) {
-        String? localPath = picked.path;
-        File? tempStaged;
-        if (localPath == null) {
-          // Android content:// URI fallback: stage to app temp dir before streaming upload
-          final tmpDir = await getTemporaryDirectory();
-          tempStaged = File(p.join(tmpDir.path, picked.name));
-          await tempStaged.writeAsBytes(await picked.readAsBytes());
-          localPath = tempStaged.path;
-        }
-
+        Directory? staging;
         try {
+          var localPath = picked.path;
+          if (localPath == null) {
+            staging = await (await getTemporaryDirectory()).createTemp(
+              'sftp_upload_',
+            );
+            final staged = File(p.join(staging.path, 'upload'));
+            final sink = staged.openWrite();
+            try {
+              await sink.addStream(picked.readAsByteStream());
+            } finally {
+              await sink.close();
+            }
+            localPath = staged.path;
+          }
           await widget.controller.sftpUpload(
             sessionId: widget.session.id,
             localPath: localPath,
             remotePath: _joinRemote(_currentPath, picked.name),
           );
         } finally {
-          if (tempStaged != null && tempStaged.existsSync()) {
-            await tempStaged.delete();
-          }
+          await _deleteStagingDirectory(staging);
         }
       }
 
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已上传 ${pickedList.length} 个文件')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已上传 ${pickedList.length} 个文件')));
       await _loadDirectory(_currentPath);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('上传失败: $e')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('上传失败: $e')));
+    }
+  }
+
+  static const _fileExportChannel = MethodChannel(
+    'dev.nexusssh.nexus_ssh/file_export',
+  );
+
+  static Future<void> _deleteStagingDirectory(Directory? staging) async {
+    try {
+      await staging?.delete(recursive: true);
+    } on FileSystemException {
+      // The platform can reclaim any leftovers in the app's cache.
     }
   }
 
   Future<void> _downloadEntry(SftpEntry entry) async {
+    Directory? staging;
     try {
+      final name = sftpDownloadFileName(
+        entry.name,
+        windows: Platform.isWindows,
+      );
       final isDesktop =
-          !kIsWeb &&
-          (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
-
+          Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+      final String savePath;
       if (isDesktop) {
         final dirUri = await FilePicker.pickDirectory(
-          dialogTitle: '选择保存位置 (${entry.name})',
+          dialogTitle: '选择保存位置 ($name)',
         );
-        if (dirUri == null) return;
-        final savePath = p.join(dirUri.toFilePath(), entry.name);
-        await widget.controller.sftpDownload(
-          sessionId: widget.session.id,
-          remotePath: entry.path,
-          localPath: savePath,
-        );
-        if (!mounted) return;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('已下载至 $savePath')));
-      } else {
-        // Mobile: stream to temp file first, then export via OS save sheet
-        final tmpDir = await getTemporaryDirectory();
-        final stagedPath = p.join(tmpDir.path, entry.name);
-        await widget.controller.sftpDownload(
-          sessionId: widget.session.id,
-          remotePath: entry.path,
-          localPath: stagedPath,
-        );
-        final stagedFile = File(stagedPath);
-        final bytes = await stagedFile.readAsBytes();
-        final savedUri = await FilePicker.saveFile(
-          fileName: entry.name,
-          bytes: bytes,
-        );
-        if (stagedFile.existsSync()) {
-          await stagedFile.delete();
+        if (dirUri == null || !mounted) return;
+        final directory = await Directory(p.fromUri(dirUri))
+            .resolveSymbolicLinks();
+        savePath = p.join(directory, name);
+        if (!p.isWithin(directory, savePath)) {
+          throw const FormatException('下载目标超出了保存目录');
         }
-        if (!mounted || savedUri == null) return;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('已保存 ${entry.name}')));
+      } else {
+        staging = await (await getTemporaryDirectory()).createTemp(
+          'sftp_download_',
+        );
+        savePath = p.join(staging.path, name);
       }
+
+      await widget.controller.sftpDownload(
+        sessionId: widget.session.id,
+        remotePath: entry.path,
+        localPath: savePath,
+      );
+      if (!mounted) return;
+      if (!isDesktop) {
+        final saved = await _fileExportChannel.invokeMethod<bool>(
+          'exportFile',
+          {'path': savePath, 'name': name},
+        );
+        if (saved != true || !mounted) return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(isDesktop ? '已下载至 $savePath' : '已保存 $name')),
+      );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('下载失败: $e')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('下载失败: $e')));
+    } finally {
+      await _deleteStagingDirectory(staging);
     }
   }
 
@@ -795,6 +836,7 @@ class _SftpEntryTile extends StatelessWidget {
                 ),
               ),
               PopupMenuButton<String>(
+                popUpAnimationStyle: NexusTheme.crispMenuAnimationStyle,
                 icon: const Icon(
                   Icons.more_horiz_rounded,
                   size: 17,

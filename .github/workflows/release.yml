@@ -6,17 +6,13 @@ on:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag to build (e.g. v1.0.1); leave empty to use v<pubspec version>"
-        required: false
-        default: ""
       prerelease:
         description: "Mark GitHub Release as pre-release"
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -51,23 +47,12 @@ jobs:
               raise SystemExit("Failed to parse version: x.y.z+N from pubspec.yaml")
 
           version, build_number = m.group(1), m.group(2)
-          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
-          ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          input_tag = os.environ.get("INPUT_TAG", "").strip()
-          input_pre = os.environ.get("INPUT_PRERELEASE", "false").lower()
-
-          if ref_type == "tag":
-              tag = ref_name
-              expected = f"v{version}"
-              if tag != expected:
-                  raise SystemExit(
-                      f"Tag '{tag}' does not match pubspec.yaml version '{expected}'. "
-                      "Please bump pubspec.yaml before tagging."
-                  )
-              prerelease = "true" if "-" in version else "false"
-          else:
-              tag = input_tag or f"v{version}"
-              prerelease = "true" if (input_pre == "true" or "-" in version) else "false"
+          tag = os.environ.get("GITHUB_REF_NAME", "")
+          expected = f"v{version}"
+          if os.environ.get("GITHUB_REF_TYPE") != "tag" or tag != expected:
+              raise SystemExit(f"Run this workflow on the existing mirrored tag {expected}.")
+          manual_prerelease = os.environ.get("INPUT_PRERELEASE", "").lower() == "true"
+          prerelease = "true" if "-" in version or manual_prerelease else "false"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"version={version}\n")
@@ -75,7 +60,6 @@ jobs:
               out.write(f"tag={tag}\n")
               out.write(f"prerelease={prerelease}\n")
         env:
-          INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
 
   build-windows:
@@ -177,18 +161,19 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/release-keystore.jks
-            cat <<EOF > android/key.properties
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::Android release signing secrets are required."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/release-keystore.jks
+          test -s android/release-keystore.jks
+          cat <<EOF > android/key.properties
           storePassword=${ANDROID_KEYSTORE_PASSWORD}
           keyPassword=${ANDROID_KEY_PASSWORD}
           keyAlias=${ANDROID_KEY_ALIAS}
           storeFile=release-keystore.jks
           EOF
-            echo "Android Release keystore configured."
-          else
-            echo "::warning::Android signing secrets are not configured; APK will be signed with debug keys and cannot upgrade cleanly across runners."
-          fi
 
       - name: Flutter pub get
         run: flutter pub get
@@ -336,11 +321,21 @@ jobs:
     name: Publish GitHub Release & latest.json
     needs: [prepare, build-windows, build-android, build-linux, build-macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Verify mirrored release tag
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          TAG_REF="refs/tags/$RELEASE_TAG"
+          git show-ref --verify "$TAG_REF"
+          test "$(git rev-parse "$TAG_REF^{commit}")" = "$(git rev-parse HEAD)"
 
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4

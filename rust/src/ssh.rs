@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use russh::client::{self, KeyboardInteractiveAuthResponse};
-use russh::{ChannelMsg, CryptoVec, Disconnect};
-use russh_keys::key::PrivateKeyWithHashAlg;
-use russh_keys::{decode_secret_key, HashAlg};
+use russh::keys::{
+    self, decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
+};
+use russh::{ChannelMsg, Disconnect};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
@@ -22,12 +22,24 @@ use crate::store::{self, KnownHostCheck};
 pub type OutputSinkFn = fn(&str, &[u8]);
 pub type StatusSinkFn = fn(SessionStatusEvent);
 
+#[derive(Debug, Clone)]
+enum TofuRejection {
+    UserRejected,
+    UntrustedUnknown {
+        fingerprint: String,
+    },
+    UntrustedMismatch {
+        fingerprint: String,
+        previous_fingerprint: String,
+    },
+}
+
 pub struct ClientHandler {
     host: String,
     port: u16,
     session_id_for_tofu: Option<String>,
     fingerprint: Arc<Mutex<Option<String>>>,
-    tofu_rejected: Arc<AtomicBool>,
+    tofu_rejection: Arc<Mutex<Option<TofuRejection>>>,
     disconnect_tx: watch::Sender<Option<String>>,
 }
 
@@ -101,7 +113,11 @@ pub fn emit_status(event: SessionStatusEvent) {
     }
 }
 
-pub fn respond_host_key_prompt(request_id: &str, accept: bool, persist: bool) -> Result<bool, String> {
+pub fn respond_host_key_prompt(
+    request_id: &str,
+    accept: bool,
+    persist: bool,
+) -> Result<bool, String> {
     let pending = {
         let mut guard = pending_tofu()
             .lock()
@@ -124,9 +140,7 @@ pub fn respond_host_key_prompt(request_id: &str, accept: bool, persist: bool) ->
     Ok(true)
 }
 
-pub fn get_session_handle(
-    session_id: &str,
-) -> Result<Arc<client::Handle<ClientHandler>>, String> {
+pub fn get_session_handle(session_id: &str) -> Result<Arc<client::Handle<ClientHandler>>, String> {
     let guard = sessions()
         .lock()
         .map_err(|_| "会话管理器锁异常".to_string())?;
@@ -152,24 +166,17 @@ enum SessionCommand {
     Disconnect,
 }
 
-#[async_trait]
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh_keys::PublicKey,
+        server_identity: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let server_public_key = server_identity.public_key();
         let fp = server_public_key.fingerprint(HashAlg::Sha256).to_string();
         if let Ok(mut guard) = self.fingerprint.lock() {
             *guard = Some(fp.clone());
-        }
-
-        let Some(ref sid) = self.session_id_for_tofu else {
-            return Ok(true);
-        };
-        if !INTERACTIVE_TOFU_ENABLED.load(Ordering::Acquire) {
-            return Ok(true);
         }
 
         let check = store::check_known_host(&self.host, self.port, &fp);
@@ -179,6 +186,24 @@ impl client::Handler for ClientHandler {
             KnownHostCheck::Mismatch {
                 previous_fingerprint,
             } => ("mismatch".to_string(), Some(previous_fingerprint)),
+        };
+
+        let Some(sid) = self
+            .session_id_for_tofu
+            .as_ref()
+            .filter(|_| INTERACTIVE_TOFU_ENABLED.load(Ordering::Acquire))
+        else {
+            let reason = match prev_fp {
+                Some(previous_fingerprint) => TofuRejection::UntrustedMismatch {
+                    fingerprint: fp,
+                    previous_fingerprint,
+                },
+                None => TofuRejection::UntrustedUnknown { fingerprint: fp },
+            };
+            if let Ok(mut guard) = self.tofu_rejection.lock() {
+                *guard = Some(reason);
+            }
+            return Ok(false);
         };
 
         let request_id = Uuid::new_v4().to_string();
@@ -222,7 +247,9 @@ impl client::Handler for ClientHandler {
         };
 
         if !accepted {
-            self.tofu_rejected.store(true, Ordering::Release);
+            if let Ok(mut guard) = self.tofu_rejection.lock() {
+                *guard = Some(TofuRejection::UserRejected);
+            }
         }
         Ok(accepted)
     }
@@ -339,6 +366,26 @@ async fn disconnect_jump_handles(jump_handles: Vec<client::Handle<ClientHandler>
     }
 }
 
+fn format_tofu_rejection(profile: &HostProfile, rejection: &TofuRejection) -> String {
+    match rejection {
+        TofuRejection::UserRejected => format!(
+            "已取消连接：未信任主机 {}:{} 的公钥指纹",
+            profile.host, profile.port
+        ),
+        TofuRejection::UntrustedUnknown { fingerprint } => format!(
+            "未信任 {}:{} 的主机指纹 {fingerprint}，未进行认证。首次连接请使用「保存并连接」并核对指纹",
+            profile.host, profile.port
+        ),
+        TofuRejection::UntrustedMismatch {
+            fingerprint,
+            previous_fingerprint,
+        } => format!(
+            "警告：主机 {}:{} 的公钥指纹已变更（原 {previous_fingerprint}，现 {fingerprint}），已阻止认证！请核实是否存在中间人攻击，或通过「保存并连接」重新确认指纹",
+            profile.host, profile.port
+        ),
+    }
+}
+
 async fn connect_tcp_hop(
     profile: &HostProfile,
     session_id_for_tofu: Option<String>,
@@ -347,7 +394,7 @@ async fn connect_tcp_hop(
     profile.validate()?;
     let config = build_client_config();
     let fingerprint_slot = Arc::new(Mutex::new(None));
-    let tofu_rejected = Arc::new(AtomicBool::new(false));
+    let tofu_rejection = Arc::new(Mutex::new(None));
     let (disconnect_tx, disconnect_rx) = watch::channel::<Option<String>>(None);
     let session_id_for_auth = session_id_for_tofu.clone();
     let handler = ClientHandler {
@@ -355,7 +402,7 @@ async fn connect_tcp_hop(
         port: profile.port,
         session_id_for_tofu,
         fingerprint: Arc::clone(&fingerprint_slot),
-        tofu_rejected: Arc::clone(&tofu_rejected),
+        tofu_rejection: Arc::clone(&tofu_rejection),
         disconnect_tx,
     };
 
@@ -382,11 +429,8 @@ async fn connect_tcp_hop(
             )
         })?
         .map_err(|e| {
-            if tofu_rejected.load(Ordering::Acquire) {
-                format!(
-                    "已取消连接：未信任主机 {}:{} 的公钥指纹",
-                    profile.host, profile.port
-                )
+            if let Some(rejection) = tofu_rejection.lock().ok().and_then(|g| g.clone()) {
+                format_tofu_rejection(profile, &rejection)
             } else {
                 format!("无法连接到 {}:{}: {e}", profile.host, profile.port)
             }
@@ -422,7 +466,7 @@ where
     profile.validate()?;
     let config = build_client_config();
     let fingerprint_slot = Arc::new(Mutex::new(None));
-    let tofu_rejected = Arc::new(AtomicBool::new(false));
+    let tofu_rejection = Arc::new(Mutex::new(None));
     let (disconnect_tx, disconnect_rx) = watch::channel::<Option<String>>(None);
     let session_id_for_auth = session_id_for_tofu.clone();
     let handler = ClientHandler {
@@ -430,7 +474,7 @@ where
         port: profile.port,
         session_id_for_tofu,
         fingerprint: Arc::clone(&fingerprint_slot),
-        tofu_rejected: Arc::clone(&tofu_rejected),
+        tofu_rejection: Arc::clone(&tofu_rejection),
         disconnect_tx,
     };
 
@@ -451,13 +495,13 @@ where
         )
     })?
     .map_err(|e| {
-        if tofu_rejected.load(Ordering::Acquire) {
+        if let Some(rejection) = tofu_rejection.lock().ok().and_then(|g| g.clone()) {
+            format_tofu_rejection(profile, &rejection)
+        } else {
             format!(
-                "已取消连接：未信任主机 {}:{} 的公钥指纹",
+                "经由 ProxyJump 握手 {}:{} 失败: {e}",
                 profile.host, profile.port
             )
-        } else {
-            format!("经由 ProxyJump 握手 {}:{} 失败: {e}", profile.host, profile.port)
         }
     })?;
 
@@ -489,14 +533,19 @@ enum ProxyJumpTransport {
 /// bastions that reject SSH `direct-tcpip` channels (e.g. Tailscale SSH or
 /// servers configured with `AllowTcpForwarding no`).
 pub fn build_stdio_forward_command(target_host: &str, target_port: u16) -> Result<String, String> {
-    let host = target_host.trim().trim_start_matches('[').trim_end_matches(']');
+    let host = target_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     if host.is_empty()
         || host.starts_with('-')
         || !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_'))
     {
-        return Err(format!("目标主机地址包含非法字符，无法建立 stdio 转发: {target_host}"));
+        return Err(format!(
+            "目标主机地址包含非法字符，无法建立 stdio 转发: {target_host}"
+        ));
     }
     if target_port == 0 {
         return Err("目标端口号无效".to_string());
@@ -787,8 +836,8 @@ async fn authenticate_session(
     // Tailscale SSH (`NoClientAuth`) and ZeroTrust gateways accept `none`
     // immediately (and may display a browser check URL via banner or session).
     match handle.authenticate_none(&profile.username).await {
-        Ok(true) => return Ok("none".to_string()),
-        Ok(false) => {}
+        Ok(result) if result.success() => return Ok("none".to_string()),
+        Ok(_) => {}
         Err(e) => {
             if profile.auth_method == AuthMethod::None {
                 return Err(format!("免密认证失败: {e}"));
@@ -818,7 +867,7 @@ async fn authenticate_session(
                         KeyboardInteractiveAuthResponse::Success => {
                             return Ok("keyboard-interactive".to_string());
                         }
-                        KeyboardInteractiveAuthResponse::Failure => break,
+                        KeyboardInteractiveAuthResponse::Failure { .. } => break,
                         KeyboardInteractiveAuthResponse::InfoRequest {
                             instructions,
                             prompts,
@@ -852,7 +901,7 @@ async fn authenticate_session(
                 .authenticate_password(&profile.username, &profile.password)
                 .await
                 .map_err(|e| format!("密码认证请求失败: {e}"))?;
-            if pw_ok {
+            if pw_ok.success() {
                 return Ok("password".to_string());
             }
 
@@ -866,7 +915,7 @@ async fn authenticate_session(
                             KeyboardInteractiveAuthResponse::Success => {
                                 return Ok("keyboard-interactive".to_string());
                             }
-                            KeyboardInteractiveAuthResponse::Failure => break,
+                            KeyboardInteractiveAuthResponse::Failure { .. } => break,
                             KeyboardInteractiveAuthResponse::InfoRequest {
                                 instructions,
                                 prompts,
@@ -920,19 +969,16 @@ async fn authenticate_session(
                 if handle.is_closed() {
                     break;
                 }
-                let Ok(key_with_alg) = PrivateKeyWithHashAlg::new(Arc::clone(&key_arc), hash_alg)
-                else {
-                    continue;
-                };
+                let key_with_alg = PrivateKeyWithHashAlg::new(Arc::clone(&key_arc), hash_alg);
                 match handle
                     .authenticate_publickey(&profile.username, key_with_alg)
                     .await
                 {
-                    Ok(true) => {
+                    Ok(result) if result.success() => {
                         let alg_label = key_arc.algorithm().to_string();
                         return Ok(format!("publickey ({alg_label})"));
                     }
-                    Ok(false) => continue,
+                    Ok(_) => continue,
                     Err(e) => return Err(format!("公钥认证异常: {e}")),
                 }
             }
@@ -942,7 +988,10 @@ async fn authenticate_session(
     }
 }
 
-pub fn test_connection_blocking(mut profile: HostProfile, timeout_secs: u64) -> ConnectionTestResult {
+pub fn test_connection_blocking(
+    mut profile: HostProfile,
+    timeout_secs: u64,
+) -> ConnectionTestResult {
     store::hydrate_host_secrets(&mut profile);
     let hop_timeout = Duration::from_secs(timeout_secs.clamp(3, 30));
     let has_jump = profile
@@ -978,7 +1027,7 @@ pub fn test_connection_blocking(mut profile: HostProfile, timeout_secs: u64) -> 
                 )
                 .await;
                 disconnect_jump_handles(chain.jump_handles).await;
-                let mut msg = if jump_count > 0 {
+                let msg = if jump_count > 0 {
                     format!(
                         "连接成功 · ProxyJump ({jump_count} 跳) · {} · {} ms",
                         chain.auth_used, chain.latency_ms
@@ -986,13 +1035,6 @@ pub fn test_connection_blocking(mut profile: HostProfile, timeout_secs: u64) -> 
                 } else {
                     format!("连接成功 · {} · {} ms", chain.auth_used, chain.latency_ms)
                 };
-                if let KnownHostCheck::Mismatch { .. } = store::check_known_host(
-                    &profile.host,
-                    profile.port,
-                    &chain.server_fingerprint,
-                ) {
-                    msg.push_str("（注意：服务端指纹已变更）");
-                }
                 ConnectionTestResult {
                     ok: true,
                     latency_ms: chain.latency_ms,
@@ -1488,7 +1530,7 @@ pub fn start_session(
                             if !bytes.is_empty() {
                                 match tokio::time::timeout(
                                     Duration::from_secs(5),
-                                    handle.data(channel_id, CryptoVec::from_slice(&bytes)),
+                                    handle.data(channel_id, bytes),
                                 )
                                 .await
                                 {
@@ -1759,8 +1801,7 @@ pub fn inspect_private_key(
         Err(err) => {
             let is_encrypted_err = matches!(
                 err,
-                russh_keys::Error::KeyIsEncrypted
-                    | russh_keys::Error::SshKey(russh_keys::ssh_key::Error::Encrypted)
+                keys::Error::KeyIsEncrypted | keys::Error::SshKey(keys::ssh_key::Error::Encrypted)
             ) || (passphrase.is_empty() && trimmed.contains("ENCRYPTED"));
 
             if is_encrypted_err {
@@ -1814,10 +1855,11 @@ pub fn exec_command_blocking(
             return Err("当前 SSH 会话已断开".to_string());
         }
 
-        let mut channel = tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session())
-            .await
-            .map_err(|_| "打开 SSH exec 通道超时".to_string())?
-            .map_err(|e| format!("打开 SSH exec 通道失败: {e}"))?;
+        let mut channel =
+            tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session())
+                .await
+                .map_err(|_| "打开 SSH exec 通道超时".to_string())?
+                .map_err(|e| format!("打开 SSH exec 通道失败: {e}"))?;
 
         tokio::time::timeout(Duration::from_secs(10), channel.exec(true, cmd.as_bytes()))
             .await
@@ -1833,7 +1875,8 @@ pub fn exec_command_blocking(
             while let Some(msg) = channel.wait().await {
                 match msg {
                     ChannelMsg::Data { ref data } => {
-                        let remaining = max_bytes.saturating_sub(stdout_buf.len() + stderr_buf.len());
+                        let remaining =
+                            max_bytes.saturating_sub(stdout_buf.len() + stderr_buf.len());
                         if remaining == 0 {
                             truncated = true;
                             break;
@@ -1952,7 +1995,8 @@ pub fn discover_local_ssh_keys() -> Vec<DiscoveredSshKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::build_stdio_forward_command;
+    use super::{build_stdio_forward_command, format_tofu_rejection, TofuRejection};
+    use crate::models::HostProfile;
 
     #[test]
     fn stdio_forward_command_handles_ipv4_ipv6_and_blocks_injection() {
@@ -1967,5 +2011,37 @@ mod tests {
         assert!(build_stdio_forward_command("10.0.0.5; rm -rf /", 22).is_err());
         assert!(build_stdio_forward_command("-oProxyCommand=evil", 22).is_err());
         assert!(build_stdio_forward_command("10.0.0.5", 0).is_err());
+    }
+
+    #[test]
+    fn tofu_rejection_messages_distinguish_cancel_unknown_and_mismatch() {
+        let profile = HostProfile {
+            host: "10.0.8.10".to_string(),
+            port: 22,
+            ..Default::default()
+        };
+        let cancel = format_tofu_rejection(&profile, &TofuRejection::UserRejected);
+        assert!(cancel.contains("已取消连接"));
+        assert!(!cancel.contains("首次连接"));
+
+        let unknown = format_tofu_rejection(
+            &profile,
+            &TofuRejection::UntrustedUnknown {
+                fingerprint: "SHA256:newfp".to_string(),
+            },
+        );
+        assert!(unknown.contains("SHA256:newfp"));
+        assert!(unknown.contains("首次连接"));
+
+        let mismatch = format_tofu_rejection(
+            &profile,
+            &TofuRejection::UntrustedMismatch {
+                fingerprint: "SHA256:newfp".to_string(),
+                previous_fingerprint: "SHA256:oldfp".to_string(),
+            },
+        );
+        assert!(mismatch.contains("已变更"));
+        assert!(mismatch.contains("SHA256:oldfp"));
+        assert!(mismatch.contains("SHA256:newfp"));
     }
 }

@@ -108,8 +108,18 @@ mod desktop_pty {
         }
     }
 
-    #[cfg(windows)]
+    static DISCOVERED_SHELLS: OnceLock<Vec<LocalShellOption>> = OnceLock::new();
+
+    /// Returns available local shells, caching the first discovery pass so opening
+    /// subsequent local tabs never re-scans PATH, registry, or `wsl.exe`.
     pub fn discover_local_shells() -> Vec<LocalShellOption> {
+        DISCOVERED_SHELLS
+            .get_or_init(discover_local_shells_uncached)
+            .clone()
+    }
+
+    #[cfg(windows)]
+    fn discover_local_shells_uncached() -> Vec<LocalShellOption> {
         let mut shells = Vec::new();
         let mut seen = HashSet::new();
 
@@ -478,7 +488,7 @@ mod desktop_pty {
     }
 
     #[cfg(not(windows))]
-    pub fn discover_local_shells() -> Vec<LocalShellOption> {
+    fn discover_local_shells_uncached() -> Vec<LocalShellOption> {
         let mut shells = Vec::new();
         let mut seen = HashSet::new();
 
@@ -667,7 +677,8 @@ mod desktop_pty {
         std::thread::Builder::new()
             .name(format!("nexus-pty-read-{session_id}"))
             .spawn(move || {
-                let mut buf = [0u8; 4096];
+                // 16 KB buffer reduces chunk splitting for synchronized TUI frames (?2026h..l).
+                let mut buf = [0u8; 16384];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,

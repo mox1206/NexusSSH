@@ -46,6 +46,32 @@ class _StubSshBackend implements SshBackend {
 
 class _DirectHttpOverrides extends HttpOverrides {}
 
+class _MirrorHttpClient implements HttpClient {
+  _MirrorHttpClient(this.server, this.requests);
+
+  final Uri server;
+  final List<Uri> requests;
+  final HttpClient _client = HttpClient();
+
+  @override
+  set connectionTimeout(Duration? value) => _client.connectionTimeout = value;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async {
+    requests.add(url);
+    if (url.host != 'mirror.example.com') {
+      throw const SocketException('Release origin is unavailable');
+    }
+    return _client.getUrl(server.replace(path: url.path));
+  }
+
+  @override
+  void close({bool force = false}) => _client.close(force: force);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _FakeUpdateService extends AppUpdateService {
   _FakeUpdateService(this.manifest);
 
@@ -58,6 +84,21 @@ class _FakeUpdateService extends AppUpdateService {
 }
 
 void main() {
+  test('Update assets require a SHA-256 before a download can start', () async {
+    const asset = UpdateAsset(
+      platformKey: 'windows-x64',
+      fileName: 'nexus_ssh-test.zip',
+      url: 'https://github.com/mox1206/NexusSSH/releases/download/v1.2.0/nexus_ssh-test.zip',
+      sha256: '',
+      size: 1,
+      kind: 'zip',
+    );
+    await expectLater(
+      AppUpdateService().downloadAndVerifyAsset(asset),
+      throwsFormatException,
+    );
+  });
+
   test('AppVersionInfo fallback matches pubspec.yaml version', () {
     final pubspec = File('pubspec.yaml').readAsStringSync();
     final match = RegExp(
@@ -101,10 +142,16 @@ void main() {
       AppUpdateService.applyMirrorPrefix(raw, 'https://mirror.example.com/'),
       equals('https://mirror.example.com/$raw'),
     );
-    expect(
-      AppUpdateService.applyMirrorPrefix(raw, 'ftp://invalid.example.com'),
-      equals(raw),
-    );
+    for (final invalid in [
+      'http://mirror.example.com',
+      'https://user@mirror.example.com',
+      'https://mirror.example.com/?proxy=',
+    ]) {
+      expect(
+        () => AppUpdateService.applyMirrorPrefix(raw, invalid),
+        throwsFormatException,
+      );
+    }
   });
 
   test('buildWindowsUpdaterScript escapes quotes, checks same-dir locks, and has valid PowerShell syntax', () {
@@ -119,6 +166,10 @@ void main() {
     expect(script, contains(r"'C:\Temp\it''s\nexus.zip'"));
     expect(script, contains('Set-Location -LiteralPath'));
     expect(script, contains('Get-LockingAppProcesses'));
+    expect(script, contains('[System.IO.FileMode]::CreateNew'));
+    expect(script, contains(r"Join-Path $PSScriptRoot 'proceed'"));
+    expect(script, contains('Get-FileHash -LiteralPath'));
+    expect(script, contains("'OpenConsole'"));
     expect(script, contains('CloseMainWindow'));
     expect(script, contains('Stop-Process'));
     expect(script, contains('Expand-Archive'));
@@ -240,7 +291,7 @@ void main() {
           if (req.uri.path.endsWith('.zip') ||
               req.uri.path.endsWith('.tar.gz')) {
             final body = tamperDownload
-                ? utf8.encode('tampered-malicious-bytes')
+                ? (List<int>.of(payloadBytes)..[0] = 0)
                 : payloadBytes;
             req.response.headers.contentLength = body.length;
             req.response.add(body);
@@ -282,6 +333,12 @@ void main() {
           expect(verifiedCalled, isTrue);
           expect(File(savedPath).existsSync(), isTrue);
           expect(await File(savedPath).readAsBytes(), equals(payloadBytes));
+          await service.verifyDownloadedAsset(savedPath, asset);
+          await File(savedPath).writeAsString('changed');
+          await expectLater(
+            service.verifyDownloadedAsset(savedPath, asset),
+            throwsStateError,
+          );
         } finally {
           await server.close(force: true);
           if (tempDir.existsSync()) {
@@ -291,6 +348,91 @@ void main() {
       }, _DirectHttpOverrides());
     },
   );
+
+  test('Checks and downloads from the mirror with GitHub unreachable', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      const mirror = 'https://mirror.example.com/';
+      const manifestUrl = AppUpdateConfig.defaultManifestUrl;
+      const fileName = 'nexus_ssh-9.9.9.zip';
+      const assetUrl =
+          '${AppUpdateConfig.defaultReleasesPageUrl}/download/v9.9.9/$fileName';
+      final payload = utf8.encode('release bundle');
+      final requests = <Uri>[];
+      final tempDir = await Directory.systemTemp.createTemp('nexus_mirror_');
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final service = AppUpdateService(
+        httpClientFactory: () => _MirrorHttpClient(
+          Uri(scheme: 'http', host: '127.0.0.1', port: server.port),
+          requests,
+        ),
+        tempDirProvider: () async => tempDir,
+      );
+      final controller = AppController(
+        backend: _StubSshBackend(),
+        updateService: service,
+      );
+      server.listen((request) async {
+        switch (request.uri.path) {
+          case '/$manifestUrl':
+            request.response.headers.contentType = ContentType.json;
+            request.response.write(
+              jsonEncode({
+                'version': '9.9.9',
+                'platforms': {
+                  for (final platform in [
+                    'windows-x64',
+                    'linux-x64',
+                    'macos-universal',
+                    'android-arm64-v8a',
+                  ])
+                    platform: {
+                      'fileName': fileName,
+                      'url': assetUrl,
+                      'size': payload.length,
+                      'sha256': sha256.convert(payload).toString(),
+                      'kind': 'zip',
+                    },
+                },
+              }),
+            );
+          case '/$assetUrl':
+            request.response.add(payload);
+          default:
+            request.response.statusCode = HttpStatus.notFound;
+        }
+        await request.response.close();
+      });
+
+      try {
+        await controller.initialize(tempDir.path);
+        await controller.checkForUpdates();
+        expect(controller.updateState.phase, UpdatePhase.error);
+        expect(requests, [Uri.parse(manifestUrl)]);
+
+        requests.clear();
+        controller.setUpdateMirrorPrefix(mirror);
+        await controller.checkForUpdates();
+        expect(controller.updateState.phase, UpdatePhase.available);
+        await controller.downloadAvailableUpdate();
+
+        expect(controller.updateState.phase, UpdatePhase.readyToInstall);
+        final download = File(controller.updateState.downloadedFilePath!);
+        expect(await download.readAsBytes(), payload);
+        expect(requests, [
+          Uri.parse('$mirror$manifestUrl'),
+          Uri.parse('$mirror$assetUrl'),
+        ]);
+
+        controller.setUpdateMirrorPrefix('');
+        expect(controller.updateState.manifest, isNull);
+        expect(controller.updateState.downloadedFilePath, isNull);
+      } finally {
+        controller.dispose();
+        await server.close(force: true);
+        await tempDir.delete(recursive: true);
+      }
+    }, _DirectHttpOverrides());
+  });
 
   testWidgets(
     'AppUpdateDialog displays release notes, persists ignored version and mirror prefix',
@@ -355,10 +497,9 @@ void main() {
           findsOneWidget,
         );
 
-        // Save mirror prefix and verify persistence
-        controller.setUpdateMirrorPrefix('https://mirror.example.com/');
         controller.ignoreAvailableUpdate();
         expect(controller.hasUnignoredUpdate, isFalse);
+        controller.setUpdateMirrorPrefix('https://mirror.example.com/');
 
         // Re-initialize a fresh controller on same dataDir to verify persistence
         final reloaded = AppController(backend: _StubSshBackend());

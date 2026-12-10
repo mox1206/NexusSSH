@@ -36,21 +36,24 @@ class AppUpdateService {
   static const Duration _connectTimeout = Duration(seconds: 15);
   static const Duration _requestTimeout = Duration(seconds: 25);
 
-  /// Normalizes an optional mirror prefix and prepends it to GitHub URLs.
-  /// Example: `https://gh-proxy.com/` + `https://github.com/a/b` -> `https://gh-proxy.com/https://github.com/a/b`.
-  static String applyMirrorPrefix(String rawUrl, String mirrorPrefix) {
+  /// Validates the explicitly configured HTTPS mirror for release requests.
+  static String normalizeMirrorPrefix(String mirrorPrefix) {
     final trimmedPrefix = mirrorPrefix.trim();
-    if (trimmedPrefix.isEmpty) return rawUrl;
+    if (trimmedPrefix.isEmpty) return '';
     final prefixUri = Uri.tryParse(trimmedPrefix);
     if (prefixUri == null ||
-        (prefixUri.scheme != 'https' && prefixUri.scheme != 'http')) {
-      return rawUrl;
+        prefixUri.scheme != 'https' ||
+        prefixUri.host.isEmpty ||
+        prefixUri.userInfo.isNotEmpty ||
+        prefixUri.hasQuery ||
+        prefixUri.hasFragment) {
+      throw const FormatException('请输入有效的 HTTPS 镜像前缀');
     }
-    final normalized = trimmedPrefix.endsWith('/')
-        ? trimmedPrefix
-        : '$trimmedPrefix/';
-    return '$normalized$rawUrl';
+    return trimmedPrefix.endsWith('/') ? trimmedPrefix : '$trimmedPrefix/';
   }
+
+  static String applyMirrorPrefix(String rawUrl, String mirrorPrefix) =>
+      '${normalizeMirrorPrefix(mirrorPrefix)}$rawUrl';
 
   /// Resolves the running application's version & build number.
   Future<AppVersionInfo> getCurrentVersion() async {
@@ -83,23 +86,72 @@ class AppUpdateService {
   bool get supportsInAppInstall =>
       !kIsWeb && (Platform.isWindows || Platform.isAndroid);
 
-  /// Fetches and parses `latest.json` from GitHub Releases (or via optional mirror).
+  bool get _usesOfficialManifest =>
+      manifestUrl == AppUpdateConfig.defaultManifestUrl;
+
+  void _validateUpdateUri(Uri uri, {required bool officialRelease}) {
+    final origin = Uri.parse(manifestUrl);
+    final loopbackFixture =
+        origin.scheme == 'http' &&
+        const {'127.0.0.1', '::1', 'localhost'}.contains(origin.host) &&
+        uri.scheme == 'http' &&
+        uri.host == origin.host &&
+        uri.port == origin.port;
+    if ((uri.scheme != 'https' && !loopbackFixture) ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
+      throw const FormatException('更新请求需要使用有效的 HTTPS 地址');
+    }
+    if (officialRelease &&
+        (uri.port != 443 ||
+            !const {
+              'github.com',
+              'release-assets.githubusercontent.com',
+              'objects.githubusercontent.com',
+            }.contains(uri.host))) {
+      throw const FormatException('更新地址超出 GitHub Releases 范围');
+    }
+  }
+
+  Future<HttpClientResponse> _get(
+    HttpClient client,
+    Uri uri, {
+    required bool officialRelease,
+    String? accept,
+  }) async {
+    for (var redirects = 0; redirects <= 5; redirects++) {
+      _validateUpdateUri(uri, officialRelease: officialRelease);
+      final request = await client.getUrl(uri).timeout(_requestTimeout);
+      request.followRedirects = false;
+      request.headers.set(HttpHeaders.userAgentHeader, 'NexusSSH-Updater/1.0');
+      if (accept != null) request.headers.set(HttpHeaders.acceptHeader, accept);
+      final response = await request.close().timeout(_requestTimeout);
+      final location = response.headers.value(HttpHeaders.locationHeader);
+      if (location == null ||
+          !const {301, 302, 303, 307, 308}.contains(response.statusCode)) {
+        return response;
+      }
+      await response.drain<void>().timeout(_requestTimeout);
+      uri = uri.resolve(location);
+    }
+    throw const FormatException('更新地址重定向次数过多');
+  }
+
+  /// Fetches the GitHub Releases manifest using the configured transport.
   Future<UpdateManifest> fetchLatestManifest({String mirrorPrefix = ''}) async {
     final targetUrl = applyMirrorPrefix(manifestUrl, mirrorPrefix);
     final uri = Uri.parse(targetUrl);
     final client = _httpClientFactory()..connectionTimeout = _connectTimeout;
     try {
-      final request = await client.getUrl(uri).timeout(_requestTimeout);
-      request.headers.set(HttpHeaders.userAgentHeader, 'NexusSSH-Updater/1.0');
-      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      final response = await request.close().timeout(_requestTimeout);
+      final response = await _get(
+        client,
+        uri,
+        officialRelease: _usesOfficialManifest && targetUrl == manifestUrl,
+        accept: 'application/json',
+      );
 
       if (response.statusCode != HttpStatus.ok) {
-        await response.drain<void>();
-        throw HttpException(
-          '检查更新失败（HTTP ${response.statusCode}）',
-          uri: uri,
-        );
+        throw HttpException('检查更新失败（HTTP ${response.statusCode}）', uri: uri);
       }
 
       final body = await response
@@ -163,11 +215,30 @@ class AppUpdateService {
     UpdateDownloadProgressCallback? onProgress,
     VoidCallback? onVerifying,
   }) async {
-    final safeName = p.basename(asset.fileName);
-    if (safeName.isEmpty || safeName == '.' || safeName == '..') {
+    final expectedHash = _expectedHash(asset);
+    final safeName = asset.fileName;
+    if (!RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$').hasMatch(safeName) ||
+        safeName.endsWith('.')) {
       throw const FormatException('更新包文件名非法');
     }
+    final assetUri = Uri.parse(asset.url);
+    _validateUpdateUri(assetUri, officialRelease: _usesOfficialManifest);
+    if (_usesOfficialManifest) {
+      final segments = assetUri.pathSegments;
+      final repo = AppUpdateConfig.githubRepo.split('/');
+      if (assetUri.host != 'github.com' ||
+          segments.length != 6 ||
+          segments[0] != repo[0] ||
+          segments[1] != repo[1] ||
+          segments[2] != 'releases' ||
+          segments[3] != 'download' ||
+          segments.last != safeName) {
+        throw const FormatException('更新包必须来自该项目的 GitHub Releases');
+      }
+    }
 
+    final targetUrl = applyMirrorPrefix(asset.url, mirrorPrefix);
+    final uri = Uri.parse(targetUrl);
     final baseTemp = await _tempDirProvider();
     final updateDir = Directory(p.join(baseTemp.path, 'nexus_ssh_updates'));
     if (!updateDir.existsSync()) {
@@ -178,37 +249,32 @@ class AppUpdateService {
     final partFile = File(p.join(updateDir.path, '$safeName.part'));
 
     // Reuse an already downloaded file if its SHA-256 matches exactly.
-    if (finalFile.existsSync() && asset.sha256.isNotEmpty) {
+    if (finalFile.existsSync()) {
       onVerifying?.call();
       final existingHash = await computeFileSha256(finalFile);
-      if (existingHash == asset.sha256.toLowerCase()) {
+      if (existingHash == expectedHash) {
         final existingSize = await finalFile.length();
         onProgress?.call(existingSize, existingSize);
         return finalFile.path;
       }
-      await finalFile.delete();
     }
 
     if (partFile.existsSync()) {
       await partFile.delete();
     }
 
-    final targetUrl = applyMirrorPrefix(asset.url, mirrorPrefix);
-    final uri = Uri.parse(targetUrl);
     final client = _httpClientFactory()..connectionTimeout = _connectTimeout;
     IOSink? sink;
 
     try {
-      final request = await client.getUrl(uri).timeout(_requestTimeout);
-      request.headers.set(HttpHeaders.userAgentHeader, 'NexusSSH-Updater/1.0');
-      final response = await request.close().timeout(_requestTimeout);
+      final response = await _get(
+        client,
+        uri,
+        officialRelease: _usesOfficialManifest && targetUrl == asset.url,
+      );
 
       if (response.statusCode != HttpStatus.ok) {
-        await response.drain<void>();
-        throw HttpException(
-          '下载更新包失败（HTTP ${response.statusCode}）',
-          uri: uri,
-        );
+        throw HttpException('下载更新包失败（HTTP ${response.statusCode}）', uri: uri);
       }
 
       final totalBytes = response.contentLength > 0
@@ -221,10 +287,13 @@ class AppUpdateService {
       sink = partFile.openWrite();
 
       var lastReportMs = 0;
-      await for (final chunk in response) {
+      await for (final chunk in response.timeout(_requestTimeout)) {
         sink.add(chunk);
         shaInput.add(chunk);
         receivedBytes += chunk.length;
+        if (asset.size > 0 && receivedBytes > asset.size) {
+          throw const FormatException('更新包大小超出清单声明');
+        }
         final nowMs = DateTime.now().millisecondsSinceEpoch;
         if (nowMs - lastReportMs >= 80 ||
             (totalBytes > 0 && receivedBytes >= totalBytes)) {
@@ -240,8 +309,7 @@ class AppUpdateService {
 
       onVerifying?.call();
       final actualHash = digestSink.digest.toString().toLowerCase();
-      final expectedHash = asset.sha256.trim().toLowerCase();
-      if (expectedHash.isNotEmpty && actualHash != expectedHash) {
+      if (actualHash != expectedHash) {
         if (partFile.existsSync()) {
           await partFile.delete();
         }
@@ -267,6 +335,22 @@ class AppUpdateService {
       rethrow;
     } finally {
       client.close(force: true);
+    }
+  }
+
+  static String _expectedHash(UpdateAsset asset) {
+    final hash = asset.sha256.trim().toLowerCase();
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(hash)) {
+      throw const FormatException('更新清单缺少有效的 SHA-256');
+    }
+    return hash;
+  }
+
+  Future<void> verifyDownloadedAsset(String path, UpdateAsset asset) async {
+    final expected = _expectedHash(asset);
+    final digest = await computeFileSha256(File(path));
+    if (digest != expected) {
+      throw StateError('本地更新包已变化，请重新下载');
     }
   }
 
@@ -313,10 +397,16 @@ class AppUpdateService {
   /// relaunches the new binary.
   Future<void> launchWindowsSelfUpdate({
     required String zipFilePath,
+    required String expectedSha256,
     required VoidCallback onRequestExit,
   }) async {
     if (kIsWeb || !Platform.isWindows) {
-      throw UnsupportedError('Windows self-update is only supported on Windows');
+      throw UnsupportedError(
+        'Windows self-update is only supported on Windows',
+      );
+    }
+    if (!RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(expectedSha256)) {
+      throw const FormatException('更新清单缺少有效的 SHA-256');
     }
     final zipFile = File(zipFilePath);
     if (!zipFile.existsSync()) {
@@ -332,36 +422,42 @@ class AppUpdateService {
 
     await ensureInstallDirWritable(installDir);
 
-    final scriptDir = zipFile.parent;
+    // Best-effort cleanup of stale script directories from earlier updates.
+    try {
+      for (final entity in zipFile.parent.listSync()) {
+        if (entity is Directory &&
+            p.basename(entity.path).startsWith('windows_update_')) {
+          try {
+            entity.deleteSync(recursive: true);
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    final scriptDir = await zipFile.parent.createTemp('windows_update_');
     final scriptFile = File(p.join(scriptDir.path, 'apply_nexus_update.ps1'));
     final vbsFile = File(p.join(scriptDir.path, 'launch_nexus_update.vbs'));
-    final logFile = File(p.join(scriptDir.path, 'update.log'));
-    final stagingDir = p.join(
-      scriptDir.path,
-      'staging_${DateTime.now().millisecondsSinceEpoch}',
-    );
-
-    // Write UTF-8 with BOM so Windows PowerShell 5.1 parses Unicode paths accurately
+    final readyFile = File(p.join(scriptDir.path, 'ready'));
+    final proceedFile = File(p.join(scriptDir.path, 'proceed'));
+    final logFile = File(p.join(zipFile.parent.path, 'update.log'));
     final scriptContent = buildWindowsUpdaterScript(
       targetPid: pid,
       zipPath: zipFile.path,
-      stagingDir: stagingDir,
+      stagingDir: p.join(scriptDir.path, 'staging'),
       installDir: installDir,
       exePath: exePath,
       logPath: logFile.path,
       vbsPath: vbsFile.path,
+      expectedSha256: expectedSha256,
     );
     await scriptFile.writeAsBytes(
       <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(scriptContent)],
       flush: true,
     );
 
-    // Use wscript.exe (GUI subsystem) so detached launch from Flutter GUI never
-    // fails under DETACHED_PROCESS stdio rules and flashes zero console windows.
-    // Explicitly set workingDirectory to scriptDir so the updater process never
-    // inherits a directory handle on installDir.
     await vbsFile.writeAsString(buildWindowsVbsLauncher(), encoding: ascii);
 
+    var launcherStarted = false;
     try {
       await Process.start(
         'wscript.exe',
@@ -369,8 +465,11 @@ class AppUpdateService {
         workingDirectory: scriptDir.path,
         mode: ProcessStartMode.detached,
       );
-    } catch (_) {
-      // Fallback when Windows Script Host is disabled by enterprise policy
+      launcherStarted = true;
+    } on ProcessException {
+      // Use the shell fallback when Windows Script Host is unavailable.
+    }
+    if (!launcherStarted || !await _waitForUpdater(readyFile)) {
       await Process.start(
         'powershell.exe',
         [
@@ -381,15 +480,28 @@ class AppUpdateService {
           '-WindowStyle',
           'Hidden',
           '-File',
-          scriptFile.path,
+          p.basename(scriptFile.path),
         ],
         workingDirectory: scriptDir.path,
         mode: ProcessStartMode.detached,
         runInShell: true,
       );
+      if (!await _waitForUpdater(readyFile)) {
+        throw StateError('更新脚本未能启动，应用仍可继续使用');
+      }
     }
 
+    await proceedFile.writeAsString('ok', flush: true);
     onRequestExit();
+  }
+
+  static Future<bool> _waitForUpdater(File readyFile) async {
+    final timer = Stopwatch()..start();
+    do {
+      if (await readyFile.exists()) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    } while (timer.elapsed < const Duration(seconds: 4));
+    return false;
   }
 
   /// Generates the hidden VBScript shim that spawns PowerShell cleanly without a console flash.
@@ -410,6 +522,7 @@ class AppUpdateService {
     required String exePath,
     String logPath = '',
     String vbsPath = '',
+    String expectedSha256 = '',
   }) {
     String psQuote(String value) => "'${value.replaceAll("'", "''")}'";
     final resolvedLog = logPath.isNotEmpty
@@ -424,6 +537,9 @@ class AppUpdateService {
 \$exePath = ${psQuote(exePath)}
 \$logPath = ${psQuote(resolvedLog)}
 \$vbsPath = ${psQuote(vbsPath)}
+\$expectedSha256 = ${psQuote(expectedSha256)}
+\$readyPath = Join-Path \$PSScriptRoot 'ready'
+\$proceedPath = Join-Path \$PSScriptRoot 'proceed'
 \$processBaseName = [System.IO.Path]::GetFileNameWithoutExtension(\$exePath)
 \$updateSucceeded = \$false
 
@@ -456,7 +572,8 @@ function Show-UpdateError([string]\$message) {
 function Get-LockingAppProcesses {
   \$normalizedInstall = \$installDir.TrimEnd('\\') + '\\'
   \$matched = @()
-  foreach (\$proc in @(Get-Process -Name \$processBaseName -ErrorAction SilentlyContinue)) {
+  \$candidateNames = @(\$processBaseName, 'OpenConsole') | Select-Object -Unique
+  foreach (\$proc in @(Get-Process -Name \$candidateNames -ErrorAction SilentlyContinue)) {
     if (\$proc.Id -eq \$targetPid) {
       \$matched += \$proc
       continue
@@ -477,6 +594,22 @@ function Get-LockingAppProcesses {
     }
   }
   return \$matched
+}
+
+# Both launchers can start PowerShell. Only the first process can create this file.
+try {
+  \$claim = [System.IO.File]::Open(\$readyPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+  \$claim.Dispose()
+} catch [System.IO.IOException] {
+  if (Test-Path -LiteralPath \$readyPath) { return }
+  throw
+}
+
+# A delayed launcher must never proceed if the app kept running after a timeout.
+\$deadline = [DateTime]::UtcNow.AddSeconds(30)
+while (-not (Test-Path -LiteralPath \$proceedPath)) {
+  if ([DateTime]::UtcNow -ge \$deadline) { return }
+  Start-Sleep -Milliseconds 100
 }
 
 Write-Log "Updater started (targetPid=\$targetPid, installDir=\$installDir)"
@@ -521,12 +654,18 @@ if (\$remaining.Count -gt 0) {
 Start-Sleep -Milliseconds 400
 
 try {
-  if (Test-Path \$stagingDir) {
-    Remove-Item -Recurse -Force \$stagingDir
+  if (Test-Path -LiteralPath \$stagingDir) {
+    Remove-Item -LiteralPath \$stagingDir -Recurse -Force
   }
   New-Item -ItemType Directory -Force -Path \$stagingDir | Out-Null
   Write-Log "Extracting \$zipPath"
-  Expand-Archive -Path \$zipPath -DestinationPath \$stagingDir -Force
+  if (\$expectedSha256) {
+    \$currentHash = (Get-FileHash -LiteralPath \$zipPath -Algorithm SHA256).Hash
+    if (\$currentHash -ne \$expectedSha256) {
+      throw '更新包已变化，请重新下载。'
+    }
+  }
+  Expand-Archive -LiteralPath \$zipPath -DestinationPath \$stagingDir -Force
 
   # Use robocopy /E (never /MIR) so nested folders merge cleanly while preserving extra user files
   Write-Log "Syncing files to \$installDir via robocopy"
@@ -559,12 +698,17 @@ try {
   Show-UpdateError \$dialogMsg
   throw
 } finally {
-  Remove-Item -Recurse -Force \$stagingDir -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath \$stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath \$readyPath -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath \$proceedPath -Force -ErrorAction SilentlyContinue
   if (\$updateSucceeded) {
-    Remove-Item -Force \$zipPath -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath \$zipPath -Force -ErrorAction SilentlyContinue
   }
   if (\$vbsPath) {
-    Remove-Item -Force \$vbsPath -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath \$vbsPath -Force -ErrorAction SilentlyContinue
+  }
+  if ((Split-Path -Leaf \$PSScriptRoot) -like 'windows_update_*') {
+    Remove-Item -LiteralPath \$PSScriptRoot -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
 ''';

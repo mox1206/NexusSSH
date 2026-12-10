@@ -256,6 +256,9 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
     if (!_autoSync) {
       return '当前为手动同步，仅在点击同步按钮时执行';
     }
+    if (!_willBeEncrypted && _defaultSyncMode != SyncMode.pullOverwrite) {
+      return '设置同步加密口令后才会执行后台上传';
+    }
     return switch (_defaultSyncMode) {
       SyncMode.merge => '启动与保存变更后自动合并 · 删除主机不会自动上传',
       SyncMode.pullOverwrite => '仅启动应用时自动从云端拉取 · 绝不上传本机改动',
@@ -728,6 +731,7 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
                   const SizedBox(width: 8),
                   PopupMenuButton<SyncMode>(
                     tooltip: '临时单次执行其他模式',
+                    popUpAnimationStyle: NexusTheme.crispMenuAnimationStyle,
                     enabled: !_testing && !_syncing,
                     onSelected: _runSync,
                     style: IconButton.styleFrom(

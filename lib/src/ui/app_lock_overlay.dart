@@ -38,19 +38,21 @@ class _AppLockOverlayState extends State<AppLockOverlay> {
   }
 
   void _refocusPasscodeField() {
-    if (!mounted) return;
+    if (!mounted || widget.controller.closePromptPending) return;
     _focusNode.requestFocus();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_focusNode.hasFocus) {
+      if (mounted &&
+          !widget.controller.closePromptPending &&
+          !_focusNode.hasFocus) {
         _focusNode.requestFocus();
       }
     });
   }
 
   void _maybeAutoPromptBiometrics() {
-    if (!mounted || widget.controller.privacyShieldActive) {
-      // Wait until the app is actually foreground/resumed before popping
-      // system Face ID / Touch ID / Windows Hello prompts.
+    if (!mounted ||
+        widget.controller.privacyShieldActive ||
+        widget.controller.closePromptPending) {
       return;
     }
     if (widget.controller.canUseBiometricsForUnlock &&
@@ -58,7 +60,7 @@ class _AppLockOverlayState extends State<AppLockOverlay> {
       _autoBiometricAttempted = true;
       _triggerBiometrics();
     } else if (!_focusNode.hasFocus) {
-      _focusNode.requestFocus();
+      _refocusPasscodeField();
     }
   }
 

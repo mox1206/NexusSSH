@@ -1,107 +1,91 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::sync::{OnceLock, RwLock};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rand::RngCore;
+use zeroize::Zeroizing;
 
 const ENC_PREFIX: &str = "enc:v1:";
 
-static MASTER_KEY: OnceLock<RwLock<[u8; 32]>> = OnceLock::new();
+pub(crate) struct VaultKey(Zeroizing<[u8; 32]>);
 
-fn key_slot() -> &'static RwLock<[u8; 32]> {
-    MASTER_KEY.get_or_init(|| RwLock::new([0u8; 32]))
+pub(crate) fn is_sealed(value: &str) -> bool {
+    value.starts_with(ENC_PREFIX)
 }
 
-/// Initializes or loads the 256-bit local vault master key in `data_dir`.
-/// - On Windows: sealed using OS-level DPAPI (`CryptProtectData` / `CryptUnprotectData`),
-///   binding the key to the current Windows user's OS credential context.
-/// - On Unix / Mobile sandboxes: stored in an app-private `0600` sealed keyfile.
-pub fn init_master_key(data_dir: &Path) -> Result<(), String> {
-    let key_file = data_dir.join(".vault_master_v1.bin");
-
-    let loaded_or_new = if key_file.is_file() {
-        let blob = fs::read(&key_file).map_err(|e| format!("读取本地安全密钥失败: {e}"))?;
-        match unprotect_key_blob(&blob) {
-            Ok(k) => k,
-            Err(_) => generate_and_persist_key(&key_file)?,
+impl VaultKey {
+    pub(crate) fn load(data_dir: &Path, has_encrypted_data: bool) -> Result<Self, String> {
+        let key_file = data_dir.join(".vault_master_v1.bin");
+        match fs::read(&key_file) {
+            Ok(blob) => unprotect_key_blob(&blob)
+                .map(|key| Self(Zeroizing::new(key)))
+                .map_err(|e| format!("无法解封本地安全密钥，已保留原始凭据文件: {e}")),
+            Err(e) if e.kind() == ErrorKind::NotFound && !has_encrypted_data => {
+                Self::create(&key_file)
+            }
+            Err(e) => Err(format!("无法读取本地安全密钥，已保留原始凭据文件: {e}")),
         }
-    } else {
-        generate_and_persist_key(&key_file)?
-    };
-
-    let mut guard = key_slot()
-        .write()
-        .map_err(|_| "安全密钥锁异常".to_string())?;
-    *guard = loaded_or_new;
-    Ok(())
-}
-
-fn generate_and_persist_key(key_file: &Path) -> Result<[u8; 32], String> {
-    let mut raw_key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut raw_key);
-    let sealed = protect_key_blob(&raw_key)?;
-    fs::write(key_file, &sealed).map_err(|e| format!("保存本地安全密钥失败: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(key_file, fs::Permissions::from_mode(0o600));
     }
 
-    Ok(raw_key)
-}
+    fn create(key_file: &Path) -> Result<Self, String> {
+        let mut raw_key = Zeroizing::new([0u8; 32]);
+        rand::thread_rng().fill_bytes(&mut *raw_key);
+        let sealed = protect_key_blob(&raw_key)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(key_file)
+            .map_err(|e| format!("创建本地安全密钥失败: {e}"))?;
+        if let Err(e) = file.write_all(&sealed).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(key_file);
+            return Err(format!("保存本地安全密钥失败: {e}"));
+        }
+        Ok(Self(raw_key))
+    }
 
-/// Encrypts a sensitive plaintext string into `enc:v1:<nonce_b64>:<ct_b64>`.
-/// Empty strings remain empty; already-encrypted strings are returned unchanged.
-pub fn seal_secret(plain: &str) -> String {
-    if plain.is_empty() || plain.starts_with(ENC_PREFIX) {
-        return plain.to_string();
+    pub(crate) fn seal(&self, plain: &str) -> Result<String, String> {
+        if plain.is_empty() {
+            return Ok(String::new());
+        }
+        let cipher = Aes256Gcm::new((&*self.0).into());
+        let mut nonce = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), plain.as_bytes())
+            .map_err(|_| "本地凭据加密失败".to_string())?;
+        Ok(format!(
+            "{ENC_PREFIX}{}:{}",
+            B64.encode(nonce),
+            B64.encode(ciphertext)
+        ))
     }
-    let Ok(guard) = key_slot().read() else {
-        return plain.to_string();
-    };
-    if *guard == [0u8; 32] {
-        return plain.to_string();
-    }
-    let Ok(cipher) = Aes256Gcm::new_from_slice(&*guard) else {
-        return plain.to_string();
-    };
-    let mut nonce_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    match cipher.encrypt(Nonce::from_slice(&nonce_bytes), plain.as_bytes()) {
-        Ok(ct) => format!("{ENC_PREFIX}{}:{}", B64.encode(nonce_bytes), B64.encode(ct)),
-        Err(_) => plain.to_string(),
-    }
-}
 
-/// Decrypts an `enc:v1:<nonce_b64>:<ct_b64>` string back to plaintext.
-/// Legacy plaintext values (without `enc:v1:`) are returned as-is for seamless migration.
-pub fn open_secret(stored: &str) -> String {
-    let Some(rest) = stored.strip_prefix(ENC_PREFIX) else {
-        return stored.to_string();
-    };
-    let Some((nonce_b64, ct_b64)) = rest.split_once(':') else {
-        return String::new();
-    };
-    let (Ok(nonce_bytes), Ok(ct)) = (B64.decode(nonce_b64), B64.decode(ct_b64)) else {
-        return String::new();
-    };
-    if nonce_bytes.len() != 12 {
-        return String::new();
-    }
-    let Ok(guard) = key_slot().read() else {
-        return String::new();
-    };
-    let Ok(cipher) = Aes256Gcm::new_from_slice(&*guard) else {
-        return String::new();
-    };
-    match cipher.decrypt(Nonce::from_slice(&nonce_bytes), ct.as_ref()) {
-        Ok(plain) => String::from_utf8(plain).unwrap_or_default(),
-        Err(_) => String::new(),
+    pub(crate) fn open(&self, stored: &str) -> Result<String, String> {
+        let Some(rest) = stored.strip_prefix(ENC_PREFIX) else {
+            return Ok(stored.to_string());
+        };
+        let invalid = || "无法解密本地凭据，请恢复原始主密钥和凭据文件".to_string();
+        let (nonce_b64, ct_b64) = rest.split_once(':').ok_or_else(invalid)?;
+        let nonce = B64.decode(nonce_b64).map_err(|_| invalid())?;
+        let ciphertext = B64.decode(ct_b64).map_err(|_| invalid())?;
+        if nonce.len() != 12 {
+            return Err(invalid());
+        }
+        let cipher = Aes256Gcm::new((&*self.0).into());
+        let plaintext = cipher
+            .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
+            .map_err(|_| invalid())?;
+        String::from_utf8(plaintext).map_err(|_| invalid())
     }
 }
 
@@ -135,8 +119,7 @@ fn protect_key_blob(raw_key: &[u8; 32]) -> Result<Vec<u8>, String> {
         if ok == 0 || out_blob.pbData.is_null() {
             return Err("Windows DPAPI 加密主密钥失败".to_string());
         }
-        let result =
-            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
+        let result = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
         LocalFree(out_blob.pbData as _);
         Ok(result)
     }
@@ -219,15 +202,18 @@ mod tests {
         let _guard = TEST_VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("nexus_dpapi_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        init_master_key(&dir).unwrap();
+        let key = VaultKey::load(&dir, false).unwrap();
 
-        let sealed = seal_secret("MySuperSecretSshPassword!");
+        let sealed = key.seal("MySuperSecretSshPassword!").unwrap();
         assert!(sealed.starts_with("enc:v1:"));
         assert!(!sealed.contains("MySuperSecretSshPassword!"));
-        assert_eq!(open_secret(&sealed), "MySuperSecretSshPassword!");
+        assert_eq!(
+            VaultKey::load(&dir, true).unwrap().open(&sealed).unwrap(),
+            "MySuperSecretSshPassword!"
+        );
 
         // Legacy plaintext passthrough
-        assert_eq!(open_secret("legacy_plain"), "legacy_plain");
+        assert_eq!(key.open("legacy_plain").unwrap(), "legacy_plain");
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -8,10 +8,8 @@ import 'package:nexus_ssh/src/mcp/mcp_overlay.dart';
 import 'package:nexus_ssh/src/mcp/mcp_scope.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
-import 'package:nexus_ssh/src/ui/app_lock_overlay.dart';
 import 'package:nexus_ssh/src/ui/app_lock_settings_dialog.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
-import 'package:nexus_ssh/src/ui/desktop_close_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_editor_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_key_dialog.dart';
 import 'package:nexus_ssh/src/ui/hosts_view.dart';
@@ -74,6 +72,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (identical(event, _lastHandledShortcutEvent)) return true;
     if (!controller.initialized ||
         controller.isAppLocked ||
+        controller.privacyShieldActive ||
         controller.closePromptPending ||
         controller.shortcutRecordingActive ||
         McpScope.peekOf(context)?.nextApproval != null) {
@@ -432,16 +431,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     service: mcpService,
                     isAppLocked: controller.isAppLocked,
                   ),
-                ),
-              if (controller.privacyShieldActive && !controller.isAppLocked)
-                const Positioned.fill(child: PrivacyShieldOverlay()),
-              if (controller.isAppLocked)
-                Positioned.fill(
-                  child: AppLockOverlay(controller: controller),
-                ),
-              if (controller.closePromptPending)
-                Positioned.fill(
-                  child: DesktopCloseActionOverlay(controller: controller),
                 ),
             ],
           ),
@@ -1623,119 +1612,270 @@ class _RailIconButton extends StatelessWidget {
   }
 }
 
+class _ContextMenuAction {
+  const _ContextMenuAction({
+    required this.value,
+    required this.icon,
+    required this.iconColor,
+    required this.label,
+    this.labelColor,
+  });
+
+  final String value;
+  final IconData icon;
+  final Color iconColor;
+  final String label;
+  final Color? labelColor;
+}
+
+class _ContextMenuPositionDelegate extends SingleChildLayoutDelegate {
+  const _ContextMenuPositionDelegate({required this.anchor});
+
+  static const double _screenPadding = 8.0;
+
+  final Offset anchor;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    return BoxConstraints.loose(
+      Size(
+        (constraints.maxWidth - _screenPadding * 2).clamp(0.0, double.infinity),
+        (constraints.maxHeight - _screenPadding * 2).clamp(
+          0.0,
+          double.infinity,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    double dx = anchor.dx;
+    if (dx + childSize.width > size.width - _screenPadding) {
+      dx = anchor.dx - childSize.width;
+    }
+    dx = dx.clamp(
+      _screenPadding,
+      (size.width - childSize.width - _screenPadding).clamp(
+        _screenPadding,
+        double.infinity,
+      ),
+    );
+
+    double dy = anchor.dy;
+    if (dy + childSize.height > size.height - _screenPadding) {
+      dy = anchor.dy - childSize.height;
+    }
+    dy = dy.clamp(
+      _screenPadding,
+      (size.height - childSize.height - _screenPadding).clamp(
+        _screenPadding,
+        double.infinity,
+      ),
+    );
+    return Offset(dx, dy);
+  }
+
+  @override
+  bool shouldRelayout(_ContextMenuPositionDelegate oldDelegate) {
+    return anchor != oldDelegate.anchor;
+  }
+}
+
+class _CrispContextMenuRoute<T> extends PopupRoute<T> {
+  _CrispContextMenuRoute({
+    required this.anchor,
+    required this.menuChild,
+    required this.barrierLabel,
+  });
+
+  final Offset anchor;
+  final Widget menuChild;
+
+  @override
+  final String barrierLabel;
+
+  @override
+  Color? get barrierColor => Colors.transparent;
+
+  @override
+  bool get barrierDismissible => true;
+
+  @override
+  Duration get transitionDuration => const Duration(milliseconds: 85);
+
+  @override
+  Duration get reverseTransitionDuration => const Duration(milliseconds: 50);
+
+  @override
+  Widget buildPage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) {
+    final fade = animation.drive(CurveTween(curve: Curves.easeOut));
+    final scale = animation.drive(
+      Tween<double>(begin: 0.96, end: 1.0).chain(
+        CurveTween(curve: Curves.easeOutCubic),
+      ),
+    );
+    return MediaQuery.removePadding(
+      context: context,
+      removeTop: true,
+      removeBottom: true,
+      removeLeft: true,
+      removeRight: true,
+      child: CustomSingleChildLayout(
+        delegate: _ContextMenuPositionDelegate(anchor: anchor),
+        child: FadeTransition(
+          opacity: fade,
+          child: ScaleTransition(
+            scale: scale,
+            alignment: Alignment.topLeft,
+            child: menuChild,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget buildTransitions(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    return child;
+  }
+}
+
 Future<void> _showSessionContextMenu(
   BuildContext context, {
   required AppController controller,
   required TerminalSessionItem session,
   required Offset globalPosition,
 }) async {
-  final overlay =
-      Overlay.of(context).context.findRenderObject() as RenderBox?;
-  if (overlay == null) return;
-  final position = RelativeRect.fromRect(
-    Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 1, 1),
-    Offset.zero & overlay.size,
-  );
   final canDisconnect =
       !session.isLocal &&
       (session.phase == SessionPhase.connected ||
           session.phase == SessionPhase.connecting);
   final hasOtherTabs = controller.sessions.length > 1;
 
-  final action = await showMenu<String>(
-    context: context,
-    position: position,
-    items: [
-      PopupMenuItem<String>(
-        value: 'duplicate',
-        height: 36,
-        child: Row(
-          children: [
-            const Icon(
-              Icons.control_point_duplicate_rounded,
-              size: 16,
-              color: NexusColors.emerald,
-            ),
-            const SizedBox(width: 10),
-            Text(
-              session.isLocal ? '新建同类终端' : '复制新连接',
-              style: const TextStyle(fontSize: 13),
-            ),
-          ],
-        ),
+  final primaryActions = <_ContextMenuAction>[
+    _ContextMenuAction(
+      value: 'duplicate',
+      icon: Icons.control_point_duplicate_rounded,
+      iconColor: NexusColors.emerald,
+      label: session.isLocal ? '新建同类终端' : '复制新连接',
+    ),
+    _ContextMenuAction(
+      value: 'reconnect',
+      icon: Icons.refresh_rounded,
+      iconColor: NexusColors.textSecondary,
+      label: session.isLocal ? '重启终端' : '重新连接',
+    ),
+    if (canDisconnect)
+      const _ContextMenuAction(
+        value: 'disconnect',
+        icon: Icons.power_settings_new_rounded,
+        iconColor: NexusColors.amber,
+        label: '断开连接',
       ),
-      PopupMenuItem<String>(
-        value: 'reconnect',
-        height: 36,
-        child: Row(
-          children: [
-            const Icon(
-              Icons.refresh_rounded,
-              size: 16,
-              color: NexusColors.textSecondary,
-            ),
-            const SizedBox(width: 10),
-            Text(
-              session.isLocal ? '重启终端' : '重新连接',
-              style: const TextStyle(fontSize: 13),
-            ),
-          ],
-        ),
+  ];
+
+  final closeActions = <_ContextMenuAction>[
+    const _ContextMenuAction(
+      value: 'close',
+      icon: Icons.close_rounded,
+      iconColor: NexusColors.rose,
+      label: '关闭标签页',
+      labelColor: NexusColors.rose,
+    ),
+    if (hasOtherTabs)
+      const _ContextMenuAction(
+        value: 'close_others',
+        icon: Icons.tab_unselected_rounded,
+        iconColor: NexusColors.textSecondary,
+        label: '关闭其他标签页',
       ),
-      if (canDisconnect)
-        const PopupMenuItem<String>(
-          value: 'disconnect',
-          height: 36,
+  ];
+
+  Widget buildRow(BuildContext routeContext, _ContextMenuAction item) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        hoverColor: NexusColors.bgSurface.withValues(alpha: 0.9),
+        onTap: () => Navigator.of(routeContext).pop(item.value),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
           child: Row(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                Icons.power_settings_new_rounded,
-                size: 16,
-                color: NexusColors.amber,
+              Icon(item.icon, size: 16, color: item.iconColor),
+              const SizedBox(width: 10),
+              Text(
+                item.label,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: item.labelColor ?? NexusColors.textPrimary,
+                ),
               ),
-              SizedBox(width: 10),
-              Text('断开连接', style: TextStyle(fontSize: 13)),
             ],
           ),
         ),
-      const PopupMenuDivider(
-        height: 9,
-        thickness: 0.6,
-        indent: 10,
-        endIndent: 10,
-        color: NexusColors.dividerHairline,
       ),
-      const PopupMenuItem<String>(
-        value: 'close',
-        height: 36,
-        child: Row(
-          children: [
-            Icon(Icons.close_rounded, size: 16, color: NexusColors.rose),
-            SizedBox(width: 10),
-            Text(
-              '关闭标签页',
-              style: TextStyle(fontSize: 13, color: NexusColors.rose),
-            ),
-          ],
-        ),
-      ),
-      if (hasOtherTabs)
-        const PopupMenuItem<String>(
-          value: 'close_others',
-          height: 36,
-          child: Row(
-            children: [
-              Icon(
-                Icons.tab_unselected_rounded,
-                size: 16,
-                color: NexusColors.textSecondary,
+    );
+  }
+
+  final action = await Navigator.of(context).push<String>(
+    _CrispContextMenuRoute<String>(
+      anchor: globalPosition,
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      menuChild: Builder(
+        builder: (routeContext) => ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 168, maxWidth: 260),
+          child: IntrinsicWidth(
+            child: Material(
+              color: NexusColors.bgElevated,
+              surfaceTintColor: Colors.transparent,
+              elevation: 10,
+              shadowColor: Colors.black.withValues(alpha: 0.45),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: BorderSide(
+                  color: NexusColors.borderActive.withValues(alpha: 0.75),
+                  width: 0.8,
+                ),
               ),
-              SizedBox(width: 10),
-              Text('关闭其他标签页', style: TextStyle(fontSize: 13)),
-            ],
+              clipBehavior: Clip.antiAlias,
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final item in primaryActions)
+                      buildRow(routeContext, item),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      child: Divider(
+                        height: 1,
+                        thickness: 0.6,
+                        color: NexusColors.dividerHairline,
+                      ),
+                    ),
+                    for (final item in closeActions)
+                      buildRow(routeContext, item),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
-    ],
+      ),
+    ),
   );
 
   if (action == null) return;

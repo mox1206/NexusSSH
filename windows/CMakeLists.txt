@@ -95,6 +95,78 @@ install(DIRECTORY "${NATIVE_ASSETS_DIR}"
    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
    COMPONENT Runtime)
 
+# Bundle Microsoft's redistributable ConPTY (conpty.dll + OpenConsole.exe, MIT).
+# Windows 10's inbox conhost.exe swallows alternate screen (?1049h), SGR mouse
+# tracking (?1002h/?1006h), and synchronized output (?2026h), causing Ink/TUI
+# apps (e.g. Qwen Code, Claude Code, Gemini CLI) to push repeated redraw frames
+# into the main scrollback buffer and break mouse-wheel scrolling.
+# portable-pty automatically sideloads conpty.dll from the executable directory,
+# which in turn spawns the sibling OpenConsole.exe with full VT passthrough.
+set(NEXUS_CONPTY_VERSION "1.25.261109001")
+set(NEXUS_CONPTY_SHA256 "3D77F535DF848E44225C2A8912AC844FECB23F3057732B639F3034B587496F09")
+set(NEXUS_CONPTY_URL
+  "https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/${NEXUS_CONPTY_VERSION}/microsoft.windows.console.conpty.${NEXUS_CONPTY_VERSION}.nupkg"
+)
+
+if(CMAKE_GENERATOR_PLATFORM MATCHES "^[Aa][Rr][Mm]64$" OR CMAKE_SYSTEM_PROCESSOR MATCHES "^[Aa][Rr][Mm]64$")
+  set(NEXUS_CONPTY_ARCH "arm64")
+elseif(CMAKE_GENERATOR_PLATFORM MATCHES "^([Ww][Ii][Nn]32|[Xx]86)$")
+  set(NEXUS_CONPTY_ARCH "x86")
+else()
+  set(NEXUS_CONPTY_ARCH "x64")
+endif()
+
+set(NEXUS_CONPTY_CACHE_DIR "${CMAKE_BINARY_DIR}/conpty/${NEXUS_CONPTY_VERSION}")
+set(NEXUS_CONPTY_NUPKG "${NEXUS_CONPTY_CACHE_DIR}/Microsoft.Windows.Console.ConPTY.${NEXUS_CONPTY_VERSION}.nupkg")
+set(NEXUS_CONPTY_EXTRACT_DIR "${NEXUS_CONPTY_CACHE_DIR}/extracted")
+set(NEXUS_CONPTY_DLL "${NEXUS_CONPTY_EXTRACT_DIR}/runtimes/win-${NEXUS_CONPTY_ARCH}/native/conpty.dll")
+set(NEXUS_OPENCONSOLE_EXE "${NEXUS_CONPTY_EXTRACT_DIR}/build/native/runtimes/${NEXUS_CONPTY_ARCH}/OpenConsole.exe")
+
+if(NOT EXISTS "${NEXUS_CONPTY_DLL}" OR NOT EXISTS "${NEXUS_OPENCONSOLE_EXE}")
+  file(MAKE_DIRECTORY "${NEXUS_CONPTY_CACHE_DIR}")
+  if(EXISTS "${NEXUS_CONPTY_NUPKG}")
+    file(SHA256 "${NEXUS_CONPTY_NUPKG}" NEXUS_CONPTY_EXISTING_SHA)
+    string(TOUPPER "${NEXUS_CONPTY_EXISTING_SHA}" NEXUS_CONPTY_EXISTING_SHA)
+    if(NOT NEXUS_CONPTY_EXISTING_SHA STREQUAL "${NEXUS_CONPTY_SHA256}")
+      file(REMOVE "${NEXUS_CONPTY_NUPKG}")
+    endif()
+  endif()
+  if(NOT EXISTS "${NEXUS_CONPTY_NUPKG}")
+    message(STATUS "Downloading Microsoft.Windows.Console.ConPTY ${NEXUS_CONPTY_VERSION} (${NEXUS_CONPTY_ARCH})...")
+    file(DOWNLOAD
+      "${NEXUS_CONPTY_URL}"
+      "${NEXUS_CONPTY_NUPKG}"
+      EXPECTED_HASH "SHA256=${NEXUS_CONPTY_SHA256}"
+      TLS_VERIFY ON
+      STATUS NEXUS_CONPTY_DL_STATUS
+    )
+    list(GET NEXUS_CONPTY_DL_STATUS 0 NEXUS_CONPTY_DL_CODE)
+    if(NOT NEXUS_CONPTY_DL_CODE EQUAL 0)
+      list(GET NEXUS_CONPTY_DL_STATUS 1 NEXUS_CONPTY_DL_MSG)
+      file(REMOVE "${NEXUS_CONPTY_NUPKG}")
+      message(FATAL_ERROR
+        "Failed to download Microsoft.Windows.Console.ConPTY ${NEXUS_CONPTY_VERSION}: ${NEXUS_CONPTY_DL_MSG}"
+      )
+    endif()
+  endif()
+  file(REMOVE_RECURSE "${NEXUS_CONPTY_EXTRACT_DIR}")
+  file(MAKE_DIRECTORY "${NEXUS_CONPTY_EXTRACT_DIR}")
+  file(ARCHIVE_EXTRACT
+    INPUT "${NEXUS_CONPTY_NUPKG}"
+    DESTINATION "${NEXUS_CONPTY_EXTRACT_DIR}"
+  )
+endif()
+
+if(NOT EXISTS "${NEXUS_CONPTY_DLL}" OR NOT EXISTS "${NEXUS_OPENCONSOLE_EXE}")
+  message(FATAL_ERROR
+    "Expected ConPTY binaries not found after extraction: ${NEXUS_CONPTY_DLL}, ${NEXUS_OPENCONSOLE_EXE}"
+  )
+endif()
+
+install(FILES "${NEXUS_CONPTY_DLL}" "${NEXUS_OPENCONSOLE_EXE}"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime)
+
 # Fully re-copy the assets directory on each build to avoid having stale files
 # from a previous install.
 set(FLUTTER_ASSET_DIR_NAME "flutter_assets")

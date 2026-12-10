@@ -304,7 +304,7 @@ class McpService extends ChangeNotifier {
       _pruneClosedTrustedSessions();
 
       if (gateway.isAppLocked) {
-        const msg = 'Nexus SSH 当前处于锁定状态，请先在应用内解锁后再调用 MCP 工具。';
+        const msg = _lockedError;
         _appendAudit(
           toolName: toolName,
           sessionId: sessionIdArg,
@@ -322,6 +322,7 @@ class McpService extends ChangeNotifier {
         toolName,
         args,
       );
+      _requireUnlocked();
       summary = auditSummary;
       detail = auditDetail;
       final resolvedSessionTitle =
@@ -452,10 +453,12 @@ class McpService extends ChangeNotifier {
           );
         }
 
+        _requireUnlocked();
         gateway.writeTerminal(sid, payload);
         Map<String, dynamic>? snapshot;
         if (waitMs > 0) {
           await Future<void>.delayed(Duration(milliseconds: waitMs));
+          _requireUnlocked();
           try {
             snapshot = gateway
                 .readTerminal(sid, mode: 'tail', maxLines: readLines)
@@ -497,6 +500,7 @@ class McpService extends ChangeNotifier {
           );
         }
 
+        _requireUnlocked();
         final execRes = await gateway.execCommand(
           sid,
           command,
@@ -554,6 +558,7 @@ class McpService extends ChangeNotifier {
             '目标主机: $hostDesc',
           );
         }
+        _requireUnlocked();
         final session = await gateway.connectHost(
           hostId,
           waitTimeoutSecs: waitTimeout,
@@ -608,6 +613,7 @@ class McpService extends ChangeNotifier {
             localDetail,
           );
         }
+        _requireUnlocked();
         final session = await gateway.openLocalTerminal(
           shellId: shellId,
           cwd: cwd,
@@ -698,6 +704,7 @@ class McpService extends ChangeNotifier {
             auditWriteDetail,
           );
         }
+        _requireUnlocked();
         final written = await gateway.sftpWriteFile(
           sid,
           path,
@@ -722,6 +729,18 @@ class McpService extends ChangeNotifier {
           '',
         );
     }
+  }
+
+  static const _lockedError = 'Nexus SSH 当前处于锁定状态，请先在应用内解锁后再调用 MCP 工具。';
+
+  void _requireUnlocked() {
+    if (gateway.isAppLocked) throw StateError(_lockedError);
+  }
+
+  void rejectPendingApprovals() {
+    if (_pendingApprovals.isEmpty) return;
+    _rejectAllPendingApprovals();
+    _safeNotify();
   }
 
   /// Enforces [McpAccessPolicy] and [McpRiskAnalyzer].
@@ -793,6 +812,7 @@ class McpService extends ChangeNotifier {
           return McpApprovalDecision.deny;
         },
       );
+      if (gateway.isAppLocked) return _lockedError;
       if (decision == McpApprovalDecision.deny) {
         return '用户拒绝或超时未确认该操作（$toolName）';
       }

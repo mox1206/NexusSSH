@@ -809,6 +809,7 @@ class _TermiusHostTile extends StatelessWidget {
               else
                 PopupMenuButton<String>(
                   tooltip: '更多',
+                  popUpAnimationStyle: NexusTheme.crispMenuAnimationStyle,
                   icon: const Icon(
                     Icons.more_horiz_rounded,
                     size: 19,

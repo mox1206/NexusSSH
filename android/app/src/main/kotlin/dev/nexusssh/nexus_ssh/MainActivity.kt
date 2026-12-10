@@ -4,7 +4,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.Settings
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -16,8 +18,70 @@ class MainActivity : FlutterFragmentActivity() {
         private const val UPDATER_CHANNEL = "dev.nexusssh.nexus_ssh/updater"
     }
 
+    private data class FileExport(val file: File, val reply: MethodChannel.Result)
+
+    private var pendingExport: FileExport? = null
+    private val exportPicker = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val export = pendingExport ?: return@registerForActivityResult
+        if (uri == null) {
+            pendingExport = null
+            export.reply.success(false)
+            return@registerForActivityResult
+        }
+
+        Thread {
+            val failure = runCatching {
+                val output = contentResolver.openOutputStream(uri, "w")
+                    ?: error("Cannot open the selected document")
+                output.use { sink -> export.file.inputStream().use { it.copyTo(sink, 65536) } }
+            }.exceptionOrNull()
+            if (failure != null) {
+                runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+            }
+            runOnUiThread {
+                pendingExport = null
+                if (failure == null) {
+                    export.reply.success(true)
+                } else {
+                    export.reply.error("EXPORT_ERROR", failure.message, null)
+                }
+            }
+        }.start()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.nexusssh.nexus_ssh/file_export")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "exportFile") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val name = call.argument<String>("name")
+                val path = call.argument<String>("path")
+                if (name.isNullOrEmpty() || path.isNullOrEmpty()) {
+                    result.error("INVALID_ARGS", "A source path and file name are required", null)
+                    return@setMethodCallHandler
+                }
+                if (pendingExport != null) {
+                    result.error("EXPORT_BUSY", "A document export is already in progress", null)
+                    return@setMethodCallHandler
+                }
+                try {
+                    val file = File(path).canonicalFile
+                    val cacheRoot = cacheDir.canonicalPath + File.separator
+                    require(file.path.startsWith(cacheRoot) && file.isFile) {
+                        "The export source must be a staged file in the app cache"
+                    }
+                    pendingExport = FileExport(file, result)
+                    exportPicker.launch(name)
+                } catch (e: Exception) {
+                    pendingExport = null
+                    result.error("EXPORT_ERROR", e.message, null)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATER_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {

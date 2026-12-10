@@ -372,6 +372,8 @@ class _SnippetsPanelState extends State<SnippetsPanel> {
                                     ),
                                   ),
                                   PopupMenuButton<String>(
+                                    popUpAnimationStyle:
+                                        NexusTheme.crispMenuAnimationStyle,
                                     icon: const Icon(
                                       Icons.more_vert_rounded,
                                       size: 17,

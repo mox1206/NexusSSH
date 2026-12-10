@@ -199,14 +199,24 @@ class _SettingsDialogState extends State<SettingsDialog> {
   }
 
   Future<void> _quickSyncWebDav(SyncMode mode) async {
-    final res = await widget.controller.syncWebDav(mode: mode);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(res.message),
-        backgroundColor: res.ok ? NexusColors.bgElevated : NexusColors.rose,
-      ),
-    );
+    try {
+      final res = await widget.controller.syncWebDav(mode: mode);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(res.message),
+          backgroundColor: res.ok ? NexusColors.bgElevated : NexusColors.rose,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('同步失败: $e'),
+          backgroundColor: NexusColors.rose,
+        ),
+      );
+    }
   }
 
   @override
@@ -1345,6 +1355,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
                         PopupMenuButton<SyncMode>(
                           enabled: !syncing,
                           tooltip: '选择其他方式执行一次同步',
+                          popUpAnimationStyle:
+                              NexusTheme.crispMenuAnimationStyle,
                           color: NexusColors.bgElevated,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12),

@@ -40,6 +40,8 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
   final GlobalKey<TerminalViewState> _terminalViewKey =
       GlobalKey<TerminalViewState>();
   Timer? _delayedFocusTimer;
+  Timer? _localStartupHintTimer;
+  bool _showLocalStartupHint = false;
   SessionPhase? _lastObservedPhase;
   bool _hadHostKeyPrompt = false;
   bool _hadAppLock = false;
@@ -93,6 +95,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
         widget.controller.isAppLocked || widget.controller.privacyShieldActive;
     _terminalScrollController.addListener(_handleScrollOrTerminalChange);
     widget.session.terminal.addListener(_handleScrollOrTerminalChange);
+    _syncLocalStartupHintTimer();
     _scheduleTerminalFocus();
   }
 
@@ -105,8 +108,40 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
       _lastMobileTapAt = null;
       _lastMobileTapPos = null;
       _lastOverlayCursorOffset = null;
+      _showLocalStartupHint = false;
+      _localStartupHintTimer?.cancel();
+      _localStartupHintTimer = null;
+      _syncLocalStartupHintTimer();
       _scheduleTerminalFocus();
+    } else {
+      _syncLocalStartupHintTimer();
     }
+  }
+
+  bool get _isWaitingForLocalFirstOutput {
+    final s = widget.session;
+    return s.isLocal &&
+        !s.localShellReady &&
+        !s.pendingLazyConnect &&
+        (s.phase == SessionPhase.connecting ||
+            s.phase == SessionPhase.connected);
+  }
+
+  void _syncLocalStartupHintTimer() {
+    if (!_isWaitingForLocalFirstOutput) {
+      _localStartupHintTimer?.cancel();
+      _localStartupHintTimer = null;
+      if (_showLocalStartupHint) {
+        _showLocalStartupHint = false;
+      }
+      return;
+    }
+    if (_showLocalStartupHint || _localStartupHintTimer != null) return;
+    _localStartupHintTimer = Timer(const Duration(milliseconds: 150), () {
+      _localStartupHintTimer = null;
+      if (!mounted || !_isWaitingForLocalFirstOutput) return;
+      setState(() => _showLocalStartupHint = true);
+    });
   }
 
   void _scheduleTerminalFocus() {
@@ -174,6 +209,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
   @override
   void dispose() {
     _delayedFocusTimer?.cancel();
+    _localStartupHintTimer?.cancel();
     widget.session.terminal.removeListener(_handleScrollOrTerminalChange);
     _terminalScrollController.removeListener(_handleScrollOrTerminalChange);
     _terminalScrollController.dispose();
@@ -762,6 +798,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
     _hadHostKeyPrompt = hasPrompt;
     _hadAppLock = isLocked;
     _lastObservedPhase = session.phase;
+    _syncLocalStartupHintTimer();
 
     final palette = widget.controller.palette;
     final statusColor = _phaseColor(session.phase);
@@ -1087,6 +1124,51 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                           ),
                         ),
                         ?overlay,
+                        if (session.isLocal &&
+                            _showLocalStartupHint &&
+                            _isWaitingForLocalFirstOutput)
+                          Positioned(
+                            top: 12,
+                            left: 14,
+                            child: IgnorePointer(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 6,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: NexusColors.bgElevated.withValues(
+                                    alpha: 0.92,
+                                  ),
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: NexusColors.borderActive.withValues(
+                                      alpha: 0.75,
+                                    ),
+                                    width: 0.8,
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(
+                                      Icons.terminal_rounded,
+                                      size: 13.5,
+                                      color: NexusColors.cyan,
+                                    ),
+                                    const SizedBox(width: 7),
+                                    Text(
+                                      '正在启动 ${session.localShellName.isNotEmpty ? session.localShellName : '本地终端'}...',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: NexusColors.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
                         if (canReconnect)
                           Positioned(
                             left: 14,

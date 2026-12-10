@@ -40,6 +40,14 @@ class NexusColors {
 }
 
 class NexusTheme {
+  /// Snappy popup menu animation for desktop-grade responsiveness.
+  static const AnimationStyle crispMenuAnimationStyle = AnimationStyle(
+    duration: Duration(milliseconds: 95),
+    reverseDuration: Duration(milliseconds: 60),
+    curve: Curves.easeOutCubic,
+    reverseCurve: Curves.easeIn,
+  );
+
   static String get monospaceFontFamily {
     if (kIsWeb) return 'monospace';
     if (Platform.isWindows) return 'Consolas';

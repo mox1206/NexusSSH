@@ -1,18 +1,52 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use nexus_ssh_core::models::{AuthMethod, HostProfile, SessionStatusEvent};
-use nexus_ssh_core::ssh;
-use russh::server::{self, Auth, Msg, Session};
-use russh::{Channel, ChannelId, CryptoVec, Pty};
-use russh_keys::ssh_key::rand_core::OsRng;
-use russh_keys::{Algorithm, PrivateKey};
+use nexus_ssh_core::{ssh, store};
+use russh::keys::ssh_encoding::bytes::Bytes;
+use russh::keys::{Algorithm, HashAlg, PrivateKey};
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
+use russh::{Channel, ChannelId, Pty};
 use tokio::net::TcpListener;
+
+static STORE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct TestVault {
+    _lock: MutexGuard<'static, ()>,
+    path: std::path::PathBuf,
+}
+
+impl TestVault {
+    fn open() -> Self {
+        let lock = STORE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let path = std::env::temp_dir().join(format!("nexus_loopback_{}", uuid::Uuid::new_v4()));
+        store::init_store(path.to_str().unwrap()).expect("initialize loopback vault");
+        Self { _lock: lock, path }
+    }
+}
+
+impl Drop for TestVault {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn trust_loopback(port: u16, host_key: &PrivateKey) {
+    let key = host_key.public_key();
+    store::trust_known_host(
+        "127.0.0.1",
+        port,
+        &key.algorithm().to_string(),
+        &key.fingerprint(HashAlg::Sha256).to_string(),
+        &key.to_openssh().unwrap(),
+    )
+    .expect("trust the loopback fixture");
+}
 
 struct EchoSshHandler;
 
-#[async_trait]
 impl server::Handler for EchoSshHandler {
     type Error = russh::Error;
 
@@ -20,32 +54,30 @@ impl server::Handler for EchoSshHandler {
         if user == "tester" && password == "s3cr3t!" {
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-            })
+            Ok(Auth::reject())
         }
     }
 
     async fn auth_publickey(
         &mut self,
         user: &str,
-        _public_key: &russh_keys::PublicKey,
+        _public_key: server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         if user == "keyuser" {
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-            })
+            Ok(Auth::reject())
         }
     }
 
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -69,7 +101,7 @@ impl server::Handler for EchoSshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        session.data(channel, CryptoVec::from_slice(b"NEXUS_READY$ "))?;
+        session.data(channel, Bytes::copy_from_slice(b"NEXUS_READY$ "))?;
         Ok(())
     }
 
@@ -83,7 +115,7 @@ impl server::Handler for EchoSshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let msg = format!("[RESIZE:{col_width}x{row_height}]");
-        session.data(channel, CryptoVec::from_slice(msg.as_bytes()))?;
+        session.data(channel, Bytes::copy_from_slice(msg.as_bytes()))?;
         Ok(())
     }
 
@@ -95,7 +127,7 @@ impl server::Handler for EchoSshHandler {
     ) -> Result<(), Self::Error> {
         let mut reply = b"ECHO:".to_vec();
         reply.extend_from_slice(data);
-        session.data(channel, CryptoVec::from_slice(&reply))?;
+        session.data(channel, Bytes::copy_from_slice(&reply))?;
         Ok(())
     }
 }
@@ -104,25 +136,34 @@ static CAPTURED_OUTPUT: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
 static CAPTURED_EVENTS: OnceLock<Mutex<Vec<SessionStatusEvent>>> = OnceLock::new();
 
 fn on_test_output(_sid: &str, bytes: &[u8]) {
-    if let Ok(mut buf) = CAPTURED_OUTPUT.get_or_init(|| Mutex::new(Vec::new())).lock() {
+    if let Ok(mut buf) = CAPTURED_OUTPUT
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+    {
         buf.extend_from_slice(bytes);
     }
 }
 
 fn on_test_status(ev: SessionStatusEvent) {
-    if let Ok(mut list) = CAPTURED_EVENTS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+    if let Ok(mut list) = CAPTURED_EVENTS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+    {
         list.push(ev);
     }
 }
 
 #[test]
 fn end_to_end_ssh_handshake_pty_echo_and_resize() {
+    let _vault = TestVault::open();
     let listener = ssh::runtime()
         .block_on(TcpListener::bind("127.0.0.1:0"))
         .expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
 
-    let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("generate ed25519");
+    let host_key =
+        PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).expect("generate ed25519");
+    let server_cfg_key = host_key.clone();
     let mut server_cfg = server::Config::default();
     server_cfg.auth_rejection_time = Duration::from_millis(20);
     server_cfg.keys.push(host_key);
@@ -151,7 +192,9 @@ fn end_to_end_ssh_handshake_pty_echo_and_resize() {
         ..Default::default()
     };
 
-    // 1. Verify connection tester
+    // The test action cannot authenticate before the host is trusted.
+    assert!(!ssh::test_connection_blocking(profile.clone(), 5).ok);
+    trust_loopback(port, &server_cfg_key);
     let probe = ssh::test_connection_blocking(profile.clone(), 5);
     assert!(probe.ok, "probe failed: {}", probe.message);
     assert!(probe
@@ -167,7 +210,10 @@ fn end_to_end_ssh_handshake_pty_echo_and_resize() {
     // Wait for shell greeting
     for _ in 0..50 {
         let text = {
-            let guard = CAPTURED_OUTPUT.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+            let guard = CAPTURED_OUTPUT
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap();
             String::from_utf8_lossy(&guard).to_string()
         };
         if text.contains("NEXUS_READY$") {
@@ -182,7 +228,10 @@ fn end_to_end_ssh_handshake_pty_echo_and_resize() {
     let mut final_output = String::new();
     for _ in 0..50 {
         final_output = {
-            let guard = CAPTURED_OUTPUT.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+            let guard = CAPTURED_OUTPUT
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap();
             String::from_utf8_lossy(&guard).to_string()
         };
         if final_output.contains("ECHO:uname -a") && final_output.contains("[RESIZE:132x42]") {
@@ -207,22 +256,26 @@ fn end_to_end_ssh_handshake_pty_echo_and_resize() {
     ssh::disconnect_session("loopback_sess").expect("disconnect");
 
     // 3. Verify file-based SSH PrivateKey authentication (private_key_path on disk, empty private_key text)
-    let client_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("gen client key");
+    let client_key =
+        PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).expect("gen client key");
     let openssh_pem = client_key
-        .to_openssh(russh_keys::ssh_key::LineEnding::LF)
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
         .expect("encode openssh")
         .to_string();
-    let key_file_path = std::env::temp_dir().join(format!(
-        "nexus_test_id_ed25519_{}",
-        std::process::id()
-    ));
+    let key_file_path =
+        std::env::temp_dir().join(format!("nexus_test_id_ed25519_{}", std::process::id()));
     std::fs::write(&key_file_path, &openssh_pem).expect("write temp key file");
 
     let inspect_ok = ssh::inspect_private_key("", key_file_path.to_str().unwrap(), "");
-    assert!(inspect_ok.valid, "expected valid key file: {:?}", inspect_ok);
+    assert!(
+        inspect_ok.valid,
+        "expected valid key file: {:?}",
+        inspect_ok
+    );
     assert_eq!(inspect_ok.algorithm.as_deref(), Some("ssh-ed25519"));
 
-    let pub_warn = ssh::inspect_private_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test@host", "", "");
+    let pub_warn =
+        ssh::inspect_private_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test@host", "", "");
     assert!(!pub_warn.valid);
     assert!(pub_warn.message.contains(".pub"));
 
@@ -240,12 +293,15 @@ fn end_to_end_ssh_handshake_pty_echo_and_resize() {
     };
     let key_probe = ssh::test_connection_blocking(key_profile, 5);
     let _ = std::fs::remove_file(&key_file_path);
-    assert!(key_probe.ok, "file-based key auth failed: {}", key_probe.message);
+    assert!(
+        key_probe.ok,
+        "file-based key auth failed: {}",
+        key_probe.message
+    );
 }
 
 struct TailscaleLikeNoneAuthHandler;
 
-#[async_trait]
 impl server::Handler for TailscaleLikeNoneAuthHandler {
     type Error = russh::Error;
 
@@ -256,9 +312,11 @@ impl server::Handler for TailscaleLikeNoneAuthHandler {
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -284,7 +342,7 @@ impl server::Handler for TailscaleLikeNoneAuthHandler {
         session.channel_success(channel)?;
         session.data(
             channel,
-            CryptoVec::from_slice(
+            Bytes::copy_from_slice(
                 b"# Tailscale SSH requires an additional check.\r\n# To authenticate, visit: https://login.tailscale.com/a/testcheck123\r\n",
             ),
         )?;
@@ -304,7 +362,9 @@ impl server::Server for TailscaleServerFactory {
 
 #[test]
 fn tailscale_style_none_auth_works_for_both_none_and_private_key_profiles() {
-    let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("gen host key");
+    let _vault = TestVault::open();
+    let host_key =
+        PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).expect("gen host key");
     let mut srv_cfg = server::Config::default();
     srv_cfg.keys.push(host_key);
     let srv_cfg = Arc::new(srv_cfg);
@@ -312,6 +372,7 @@ fn tailscale_style_none_auth_works_for_both_none_and_private_key_profiles() {
     let port = ssh::runtime().block_on(async move {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().unwrap().port();
+        trust_loopback(port, &srv_cfg.keys[0]);
         tokio::spawn(async move {
             let mut factory = TailscaleServerFactory;
             loop {
@@ -341,9 +402,10 @@ fn tailscale_style_none_auth_works_for_both_none_and_private_key_profiles() {
 
     // 2. Existing host profile that still has a PrivateKey configured ALSO succeeds
     // via `none` probe first (no more `Channel send error`!)
-    let dummy_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("gen dummy key");
+    let dummy_key =
+        PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).expect("gen dummy key");
     let dummy_pem = dummy_key
-        .to_openssh(russh_keys::ssh_key::LineEnding::LF)
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
         .unwrap()
         .to_string();
     let legacy_key_profile = HostProfile {
@@ -356,14 +418,17 @@ fn tailscale_style_none_auth_works_for_both_none_and_private_key_profiles() {
         ..Default::default()
     };
     let probe2 = ssh::test_connection_blocking(legacy_key_profile, 5);
-    assert!(probe2.ok, "tailscale none fallback with legacy key failed: {}", probe2.message);
+    assert!(
+        probe2.ok,
+        "tailscale none fallback with legacy key failed: {}",
+        probe2.message
+    );
 }
 
 struct BastionTcpipHandler {
     forward_hits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-#[async_trait]
 impl server::Handler for BastionTcpipHandler {
     type Error = russh::Error;
 
@@ -371,9 +436,7 @@ impl server::Handler for BastionTcpipHandler {
         if user == "bastion" && password == "jump-pass!" {
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-            })
+            Ok(Auth::reject())
         }
     }
 
@@ -384,19 +447,21 @@ impl server::Handler for BastionTcpipHandler {
         port_to_connect: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         let mut upstream =
             tokio::net::TcpStream::connect((host_to_connect, port_to_connect as u16))
                 .await
                 .map_err(|_| russh::Error::Disconnect)?;
         self.forward_hits
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        reply.accept().await;
         tokio::spawn(async move {
             let mut ch_stream = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut ch_stream, &mut upstream).await;
         });
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -420,7 +485,6 @@ struct NoDirectTcpipBastionHandler {
     channels: std::collections::HashMap<ChannelId, Channel<Msg>>,
 }
 
-#[async_trait]
 impl server::Handler for NoDirectTcpipBastionHandler {
     type Error = russh::Error;
 
@@ -435,19 +499,22 @@ impl server::Handler for NoDirectTcpipBastionHandler {
         _port_to_connect: u32,
         _originator_address: &str,
         _originator_port: u32,
+        _reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         // Simulate Tailscale SSH / `AllowTcpForwarding no` rejecting direct-tcpip
-        Ok(false)
+        Ok(())
     }
 
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.channels.insert(channel.id(), channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn exec_request(
@@ -480,13 +547,7 @@ impl server::Handler for NoDirectTcpipBastionHandler {
 
 #[test]
 fn proxy_jump_direct_tcpip_tunnel_and_cycle_guard() {
-    let temp_dir = std::env::temp_dir().join(format!(
-        "nexus_proxyjump_test_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&temp_dir);
-    nexus_ssh_core::store::init_store(temp_dir.to_str().unwrap()).expect("init temp store");
-
+    let _vault = TestVault::open();
     let forward_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hits_for_srv = Arc::clone(&forward_hits);
     let stdio_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -494,12 +555,13 @@ fn proxy_jump_direct_tcpip_tunnel_and_cycle_guard() {
 
     let (bastion_port, tailscale_bastion_port, target_port) = ssh::runtime().block_on(async move {
         // 1. Target SSH server (accepts tester / s3cr3t!)
-        let target_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let target_key = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
         let mut target_cfg = server::Config::default();
         target_cfg.keys.push(target_key);
         let target_cfg = Arc::new(target_cfg);
         let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_port = target_listener.local_addr().unwrap().port();
+        trust_loopback(target_port, &target_cfg.keys[0]);
         tokio::spawn(async move {
             while let Ok((stream, _)) = target_listener.accept().await {
                 let cfg = Arc::clone(&target_cfg);
@@ -512,13 +574,14 @@ fn proxy_jump_direct_tcpip_tunnel_and_cycle_guard() {
         });
 
         // 2. Standard Bastion SSH server (accepts bastion / jump-pass!, forwards direct-tcpip)
-        let bastion_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let bastion_key = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
         let mut bastion_cfg = server::Config::default();
         bastion_cfg.auth_rejection_time = Duration::from_millis(20);
         bastion_cfg.keys.push(bastion_key);
         let bastion_cfg = Arc::new(bastion_cfg);
         let bastion_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bastion_port = bastion_listener.local_addr().unwrap().port();
+        trust_loopback(bastion_port, &bastion_cfg.keys[0]);
         tokio::spawn(async move {
             let mut factory = BastionServerFactory {
                 forward_hits: hits_for_srv,
@@ -535,12 +598,13 @@ fn proxy_jump_direct_tcpip_tunnel_and_cycle_guard() {
         });
 
         // 3. Tailscale-style Bastion (none auth, rejects direct-tcpip, allows exec stdio forward)
-        let ts_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let ts_key = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
         let mut ts_cfg = server::Config::default();
         ts_cfg.keys.push(ts_key);
         let ts_cfg = Arc::new(ts_cfg);
         let ts_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ts_port = ts_listener.local_addr().unwrap().port();
+        trust_loopback(ts_port, &ts_cfg.keys[0]);
         tokio::spawn(async move {
             while let Ok((stream, _)) = ts_listener.accept().await {
                 let handler = NoDirectTcpipBastionHandler {
@@ -631,7 +695,6 @@ fn proxy_jump_direct_tcpip_tunnel_and_cycle_guard() {
     .expect("save target via tailscale bastion");
 
     let ts_probe = ssh::test_connection_blocking(target_via_ts.redacted_for_ui(), 8);
-    let _ = std::fs::remove_dir_all(&temp_dir);
 
     assert!(
         ts_probe.ok,
@@ -647,7 +710,6 @@ fn proxy_jump_direct_tcpip_tunnel_and_cycle_guard() {
 
 struct ShutdownEofOnlyHandler;
 
-#[async_trait]
 impl server::Handler for ShutdownEofOnlyHandler {
     type Error = russh::Error;
 
@@ -655,18 +717,18 @@ impl server::Handler for ShutdownEofOnlyHandler {
         if user == "tester" && password == "s3cr3t!" {
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-            })
+            Ok(Auth::reject())
         }
     }
 
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -690,7 +752,7 @@ impl server::Handler for ShutdownEofOnlyHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        session.data(channel, CryptoVec::from_slice(b"SHUTDOWN_READY$ "))?;
+        session.data(channel, Bytes::copy_from_slice(b"SHUTDOWN_READY$ "))?;
         Ok(())
     }
 
@@ -700,10 +762,13 @@ impl server::Handler for ShutdownEofOnlyHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if std::str::from_utf8(data).unwrap_or_default().contains("shutdown") {
+        if std::str::from_utf8(data)
+            .unwrap_or_default()
+            .contains("shutdown")
+        {
             session.data(
                 channel,
-                CryptoVec::from_slice(b"Broadcast message: system is going down NOW!\r\n"),
+                Bytes::copy_from_slice(b"Broadcast message: system is going down NOW!\r\n"),
             )?;
             // Simulate `sudo shutdown now` where sshd sends EOF right before host poweroff
             // and never gets a chance to send ChannelMsg::Close.
@@ -715,12 +780,15 @@ impl server::Handler for ShutdownEofOnlyHandler {
 
 #[test]
 fn server_eof_without_close_exits_gracefully_without_hanging() {
+    let _vault = TestVault::open();
     let listener = ssh::runtime()
         .block_on(TcpListener::bind("127.0.0.1:0"))
         .expect("bind shutdown loopback");
     let port = listener.local_addr().unwrap().port();
 
-    let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("generate ed25519");
+    let host_key =
+        PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).expect("generate ed25519");
+    trust_loopback(port, &host_key);
     let mut server_cfg = server::Config::default();
     server_cfg.auth_rejection_time = Duration::from_millis(20);
     server_cfg.keys.push(host_key);
@@ -759,9 +827,9 @@ fn server_eof_without_close_exits_gracefully_without_hanging() {
             .get_or_init(|| Mutex::new(Vec::new()))
             .lock()
             .unwrap();
-        if events.iter().any(|e| {
-            matches!(e, SessionStatusEvent::Connected { session_id, .. } if session_id == &sid)
-        }) {
+        if events.iter().any(
+            |e| matches!(e, SessionStatusEvent::Connected { session_id, .. } if session_id == &sid),
+        ) {
             connected = true;
             break;
         }
@@ -816,7 +884,6 @@ struct DelayedHandshakeResizeHandler {
     pty_entered: Arc<tokio::sync::Notify>,
 }
 
-#[async_trait]
 impl server::Handler for DelayedHandshakeResizeHandler {
     type Error = russh::Error;
 
@@ -826,18 +893,18 @@ impl server::Handler for DelayedHandshakeResizeHandler {
         if user == "tester" && password == "s3cr3t!" {
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-            })
+            Ok(Auth::reject())
         }
     }
 
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -864,7 +931,7 @@ impl server::Handler for DelayedHandshakeResizeHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        session.data(channel, CryptoVec::from_slice(b"RESIZE_READY$ "))?;
+        session.data(channel, Bytes::copy_from_slice(b"RESIZE_READY$ "))?;
         Ok(())
     }
 
@@ -887,6 +954,7 @@ impl server::Handler for DelayedHandshakeResizeHandler {
 
 #[test]
 fn handshake_and_pty_inflight_resizes_are_not_dropped() {
+    let _vault = TestVault::open();
     let pty_sizes = Arc::new(Mutex::new(Vec::new()));
     let window_changes = Arc::new(Mutex::new(Vec::new()));
     let auth_entered = Arc::new(tokio::sync::Notify::new());
@@ -897,7 +965,9 @@ fn handshake_and_pty_inflight_resizes_are_not_dropped() {
         .expect("bind resize loopback");
     let port = listener.local_addr().unwrap().port();
 
-    let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("generate ed25519");
+    let host_key =
+        PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).expect("generate ed25519");
+    trust_loopback(port, &host_key);
     let mut server_cfg = server::Config::default();
     server_cfg.auth_rejection_time = Duration::from_millis(20);
     server_cfg.keys.push(host_key);
@@ -960,11 +1030,10 @@ fn handshake_and_pty_inflight_resizes_are_not_dropped() {
     // Start with default 80x24 before layout completes
     ssh::start_session(sid.clone(), profile, 80, 24).expect("start resize session");
 
-    ssh::runtime()
-        .block_on(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(5), auth_wait).await;
-            let _ = tokio::time::timeout(Duration::from_secs(5), pty_wait).await;
-        });
+    ssh::runtime().block_on(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(5), auth_wait).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), pty_wait).await;
+    });
 
     let mut reached_latest = false;
     for _ in 0..80 {
@@ -989,7 +1058,6 @@ fn handshake_and_pty_inflight_resizes_are_not_dropped() {
 
 struct ReconnectEchoHandler;
 
-#[async_trait]
 impl server::Handler for ReconnectEchoHandler {
     type Error = russh::Error;
 
@@ -997,18 +1065,18 @@ impl server::Handler for ReconnectEchoHandler {
         if user == "tester" && password == "s3cr3t!" {
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-            })
+            Ok(Auth::reject())
         }
     }
 
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -1032,7 +1100,7 @@ impl server::Handler for ReconnectEchoHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        session.data(channel, CryptoVec::from_slice(b"RECONNECT_READY$ "))?;
+        session.data(channel, Bytes::copy_from_slice(b"RECONNECT_READY$ "))?;
         Ok(())
     }
 
@@ -1044,19 +1112,22 @@ impl server::Handler for ReconnectEchoHandler {
     ) -> Result<(), Self::Error> {
         let mut reply = b"ECHO:".to_vec();
         reply.extend_from_slice(data);
-        session.data(channel, CryptoVec::from_slice(&reply))?;
+        session.data(channel, Bytes::copy_from_slice(&reply))?;
         Ok(())
     }
 }
 
 #[test]
 fn reconnect_same_session_id_does_not_evict_new_session_or_emit_stale_disconnect() {
+    let _vault = TestVault::open();
     let listener = ssh::runtime()
         .block_on(TcpListener::bind("127.0.0.1:0"))
         .expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
 
-    let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("generate ed25519");
+    let host_key =
+        PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).expect("generate ed25519");
+    trust_loopback(port, &host_key);
     let mut server_cfg = server::Config::default();
     server_cfg.auth_rejection_time = Duration::from_millis(20);
     server_cfg.keys.push(host_key);
@@ -1133,7 +1204,11 @@ fn reconnect_same_session_id_does_not_evict_new_session_or_emit_stale_disconnect
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert_eq!(count_connected(&sid), 2, "reconnected session should connect");
+    assert_eq!(
+        count_connected(&sid),
+        2,
+        "reconnected session should connect"
+    );
 
     // Allow the superseded session's async teardown to finish completely
     std::thread::sleep(Duration::from_millis(350));
@@ -1160,7 +1235,10 @@ fn reconnect_same_session_id_does_not_evict_new_session_or_emit_stale_disconnect
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert!(saw_echo, "reconnected session should stay live and echo writes");
+    assert!(
+        saw_echo,
+        "reconnected session should stay live and echo writes"
+    );
 
     // 4. Explicit disconnect on the active generation still emits Disconnected cleanly
     ssh::disconnect_session(&sid).expect("explicit disconnect");
@@ -1170,5 +1248,9 @@ fn reconnect_same_session_id_does_not_evict_new_session_or_emit_stale_disconnect
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert_eq!(count_disconnected(&sid), 1, "explicit disconnect should emit Disconnected");
+    assert_eq!(
+        count_disconnected(&sid),
+        1,
+        "explicit disconnect should emit Disconnected"
+    );
 }

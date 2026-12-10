@@ -566,6 +566,7 @@ pub extern "C" fn nexus_test_webdav(config_json: *const c_char) -> *mut c_char {
 pub extern "C" fn nexus_sync_webdav(
     config_json_or_empty: *const c_char,
     mode_str: *const c_char,
+    background: u8,
 ) -> *mut c_char {
     let result = (|| {
         let raw_cfg = cstr_to_str(config_json_or_empty)?.trim();
@@ -582,7 +583,7 @@ pub extern "C" fn nexus_sync_webdav(
             "pull_overwrite" => models::SyncMode::PullOverwrite,
             _ => models::SyncMode::Merge,
         };
-        webdav::sync_blocking(cfg_opt, mode)
+        webdav::sync_blocking_with_options(cfg_opt, mode, background != 0)
     })();
 
     let resp = match result {

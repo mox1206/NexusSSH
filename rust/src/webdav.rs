@@ -7,6 +7,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
+use reqwest::header::{HeaderValue, ETAG, IF_MATCH, IF_NONE_MATCH};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -18,6 +19,7 @@ use crate::store::{self, SyncSnapshot};
 const PBKDF2_ROUNDS: u32 = 100_000;
 
 static RUSTLS_INIT: OnceLock<()> = OnceLock::new();
+static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn ensure_tls_provider() {
     RUSTLS_INIT.get_or_init(|| {
@@ -126,8 +128,7 @@ fn encode_envelope(snapshot: &SyncSnapshot, encryption_password: &str) -> Result
             ciphertext_b64: None,
             snapshot: Some(snapshot.clone()),
         };
-        return serde_json::to_string_pretty(&env)
-            .map_err(|e| format!("序列化同步数据失败: {e}"));
+        return serde_json::to_string_pretty(&env).map_err(|e| format!("序列化同步数据失败: {e}"));
     }
 
     let plain_bytes =
@@ -160,8 +161,19 @@ fn decode_envelope(raw: &str, encryption_password: &str) -> Result<SyncSnapshot,
     let env: CloudSyncEnvelope =
         serde_json::from_str(raw).map_err(|e| format!("云端同步文件格式无效: {e}"))?;
 
+    if env.version != 1 {
+        return Err("不支持此版本的 WebDAV 同步文件".to_string());
+    }
     if !env.encrypted {
-        return Ok(env.snapshot.unwrap_or_default());
+        if !encryption_password.is_empty() {
+            return Err(
+                "云端仍是明文快照。请核对本机数据后，使用「上传并覆盖云端」将其迁移为加密快照"
+                    .to_string(),
+            );
+        }
+        return env
+            .snapshot
+            .ok_or("云端明文文件缺少快照，已保留本机数据".to_string());
     }
 
     if encryption_password.is_empty() {
@@ -275,14 +287,31 @@ pub fn test_connection_blocking(mut config: WebDavConfig) -> ConnectionTestResul
     })
 }
 
-pub fn sync_blocking(config: Option<WebDavConfig>, mode: SyncMode) -> Result<WebDavSyncResult, String> {
-    let active_cfg = match config {
-        Some(cfg) => store::save_webdav_config(cfg)?,
-        None => store::get_webdav_config()?,
-    };
-    active_cfg.validate()?;
+pub fn sync_blocking(
+    config: Option<WebDavConfig>,
+    mode: SyncMode,
+) -> Result<WebDavSyncResult, String> {
+    sync_blocking_with_options(config, mode, false)
+}
 
+pub fn sync_blocking_with_options(
+    config: Option<WebDavConfig>,
+    mode: SyncMode,
+    background: bool,
+) -> Result<WebDavSyncResult, String> {
     ssh::runtime().block_on(async move {
+        let _guard = SYNC_LOCK.lock().await;
+        let active_cfg = match config {
+            Some(cfg) => store::save_webdav_config(cfg)?,
+            None => store::get_webdav_config()?,
+        };
+        active_cfg.validate()?;
+        if background
+            && mode != SyncMode::PullOverwrite
+            && active_cfg.encryption_password.is_empty()
+        {
+            return Err("后台上传需要设置同步加密口令".to_string());
+        }
         let endpoints = resolve_endpoints(&active_cfg)?;
         let client = build_http_client(20)?;
 
@@ -290,7 +319,14 @@ pub fn sync_blocking(config: Option<WebDavConfig>, mode: SyncMode) -> Result<Web
             SyncMode::PushOverwrite => {
                 let local_snapshot = store::export_local_snapshot()?;
                 ensure_remote_collections(&client, &active_cfg, &endpoints.collection_urls).await?;
-                upload_snapshot(&client, &active_cfg, &endpoints.file_url, &local_snapshot).await?;
+                upload_snapshot(
+                    &client,
+                    &active_cfg,
+                    &endpoints.file_url,
+                    &local_snapshot,
+                    UploadCondition::Unconditional,
+                )
+                .await?;
 
                 let hosts = store::list_hosts()?;
                 let snippets = store::list_snippets()?;
@@ -315,9 +351,11 @@ pub fn sync_blocking(config: Option<WebDavConfig>, mode: SyncMode) -> Result<Web
                 let Some(remote_snapshot) =
                     download_snapshot(&client, &active_cfg, &endpoints.file_url).await?
                 else {
-                    return Err("云端尚未找到同步配置文件，请先执行一次「立即同步」或「上传」".to_string());
+                    return Err(
+                        "云端尚未找到同步配置文件，请先执行一次「立即同步」或「上传」".to_string(),
+                    );
                 };
-                let (hosts, snippets) = store::replace_with_snapshot(remote_snapshot)?;
+                let (hosts, snippets) = store::replace_with_snapshot(remote_snapshot.data)?;
                 let ts = store::now_ms();
                 let msg = format!(
                     "已从云端拉取覆盖本地（{} 台主机 · {} 条片段）",
@@ -336,21 +374,10 @@ pub fn sync_blocking(config: Option<WebDavConfig>, mode: SyncMode) -> Result<Web
                 })
             }
             SyncMode::Merge => {
-                let remote_opt =
-                    download_snapshot(&client, &active_cfg, &endpoints.file_url).await?;
-                let (merged_snapshot, hosts, snippets) = match remote_opt {
-                    Some(remote_snapshot) => store::merge_with_remote_snapshot(remote_snapshot)?,
-                    None => {
-                        let snap = store::export_local_snapshot()?;
-                        let listed_h = store::list_hosts()?;
-                        let listed_s = store::list_snippets()?;
-                        (snap, listed_h, listed_s)
-                    }
-                };
-
                 ensure_remote_collections(&client, &active_cfg, &endpoints.collection_urls).await?;
-                upload_snapshot(&client, &active_cfg, &endpoints.file_url, &merged_snapshot)
-                    .await?;
+                let merged =
+                    merge_remote_snapshot(&client, &active_cfg, &endpoints.file_url).await?;
+                let (hosts, snippets) = store::merge_with_remote_snapshot(merged)?;
 
                 let ts = store::now_ms();
                 let msg = format!(
@@ -387,17 +414,73 @@ async fn ensure_remote_collections(
         let code = resp.status().as_u16();
         // RFC 4918: 201 Created, or 405 / 301 / 200 / 409 if collection already exists
         if code == 401 || code == 403 {
-            return Err(format!("WebDAV 权限不足 ({code})：请检查账号密码或目录写权限"));
+            return Err(format!(
+                "WebDAV 权限不足 ({code})：请检查账号密码或目录写权限"
+            ));
         }
     }
     Ok(())
+}
+
+struct RemoteSnapshot {
+    data: SyncSnapshot,
+    etag: Option<HeaderValue>,
+}
+
+enum UploadCondition {
+    Unconditional,
+    Missing,
+    Matches(HeaderValue),
+}
+
+async fn merge_remote_snapshot(
+    client: &Client,
+    config: &WebDavConfig,
+    file_url: &str,
+) -> Result<SyncSnapshot, String> {
+    let mut allow_unconditional_create = false;
+    for _ in 0..3 {
+        let remote = download_snapshot(client, config, file_url).await?;
+        let remote_existed = remote.is_some();
+        let local = store::export_local_snapshot()?;
+        let (snapshot, condition) = match remote {
+            Some(remote) => {
+                // Use optimistic concurrency (`If-Match`) when the WebDAV server provides
+                // a strong ETag, and fall back gracefully for servers returning weak/no ETag
+                // (e.g. Alist/OpenList, gzip reverse proxies, or NAS WebDAV implementations).
+                let condition = match remote.etag {
+                    Some(etag) => UploadCondition::Matches(etag),
+                    None => UploadCondition::Unconditional,
+                };
+                (store::merged_snapshot(local, remote.data), condition)
+            }
+            None => {
+                let condition = if allow_unconditional_create {
+                    UploadCondition::Unconditional
+                } else {
+                    UploadCondition::Missing
+                };
+                (local, condition)
+            }
+        };
+        if upload_snapshot(client, config, file_url, &snapshot, condition).await? {
+            return Ok(snapshot);
+        }
+        if !remote_existed {
+            // If `If-None-Match: *` got 412 because another device just created the file,
+            // the next iteration will download & merge it. If the server still returns 404
+            // (quirky WebDAV server rejecting `If-None-Match: *`), fall back to unconditional PUT.
+            allow_unconditional_create = true;
+        }
+    }
+    Err("云端配置在合并期间持续变化，请稍后重试".to_string())
 }
 
 async fn download_snapshot(
     client: &Client,
     config: &WebDavConfig,
     file_url: &str,
-) -> Result<Option<SyncSnapshot>, String> {
+) -> Result<Option<RemoteSnapshot>, String> {
     let resp = apply_auth(client.get(file_url), config)
         .send()
         .await
@@ -414,15 +497,21 @@ async fn download_snapshot(
         return Err(format!("读取云端配置失败，HTTP 状态码: {status}"));
     }
 
+    let etag = resp
+        .headers()
+        .get(ETAG)
+        .filter(|value| {
+            value
+                .to_str()
+                .is_ok_and(|tag| tag.len() >= 2 && tag.starts_with('"') && tag.ends_with('"'))
+        })
+        .cloned();
     let body = resp
         .text()
         .await
         .map_err(|e| format!("读取响应内容失败: {e}"))?;
-    if body.trim().is_empty() {
-        return Ok(None);
-    }
-    let snapshot = decode_envelope(&body, &config.encryption_password)?;
-    Ok(Some(snapshot))
+    let data = decode_envelope(&body, &config.encryption_password)?;
+    Ok(Some(RemoteSnapshot { data, etag }))
 }
 
 async fn upload_snapshot(
@@ -430,27 +519,38 @@ async fn upload_snapshot(
     config: &WebDavConfig,
     file_url: &str,
     snapshot: &SyncSnapshot,
-) -> Result<(), String> {
+    condition: UploadCondition,
+) -> Result<bool, String> {
     let payload = encode_envelope(snapshot, &config.encryption_password)?;
-    let resp = apply_auth(
-        client
-            .put(file_url)
-            .header("Content-Type", "application/json; charset=utf-8")
-            .body(payload),
-        config,
-    )
-    .send()
-    .await
-    .map_err(|e| format!("上传配置到 WebDAV 失败: {e}"))?;
+    let request = client
+        .put(file_url)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .body(payload);
+    let conditional = !matches!(condition, UploadCondition::Unconditional);
+    let request = match condition {
+        UploadCondition::Unconditional => request,
+        UploadCondition::Missing => request.header(IF_NONE_MATCH, "*"),
+        UploadCondition::Matches(etag) => request.header(IF_MATCH, etag),
+    };
+    let resp = apply_auth(request, config)
+        .send()
+        .await
+        .map_err(|e| format!("上传配置到 WebDAV 失败: {e}"))?;
 
     let status = resp.status();
+    if conditional && status == StatusCode::PRECONDITION_FAILED {
+        return Ok(false);
+    }
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return Err(format!("上传被拒绝 ({})：请检查账号密码或写入权限", status.as_u16()));
+        return Err(format!(
+            "上传被拒绝 ({})：请检查账号密码或写入权限",
+            status.as_u16()
+        ));
     }
     if !status.is_success() {
         return Err(format!("上传失败，WebDAV 返回状态码: {status}"));
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -458,6 +558,15 @@ mod tests {
     use super::*;
     use crate::models::{AuthMethod, HostProfile};
     use std::collections::HashMap;
+
+    #[test]
+    fn plaintext_snapshot_requires_unencrypted_mode_and_real_snapshot() {
+        let plaintext = encode_envelope(&SyncSnapshot::default(), "").unwrap();
+        assert!(decode_envelope(&plaintext, "").is_ok());
+        assert!(decode_envelope(&plaintext, "placeholder-passphrase").is_err());
+        let missing_snapshot = r#"{"version":1,"encrypted":false,"updated_at_ms":1}"#;
+        assert!(decode_envelope(missing_snapshot, "").is_err());
+    }
 
     #[test]
     fn encrypted_envelope_roundtrip_and_wrong_password_rejected() {

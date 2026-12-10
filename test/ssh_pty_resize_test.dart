@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -12,12 +13,22 @@ class _RecordingSshBackend implements SshBackend {
 
   final List<({String sessionId, int cols, int rows})> connectCalls = [];
   final List<({String sessionId, int cols, int rows})> resizeCalls = [];
+  final List<({String sessionId, String text})> writes = [];
 
   @override
   Stream<SessionOutputChunk> get outputStream => _outputCtrl.stream;
 
   @override
   Stream<SessionStatusEvent> get statusStream => _statusCtrl.stream;
+
+  void emitOutput(String sessionId, String text) {
+    _outputCtrl.add(
+      SessionOutputChunk(
+        sessionId: sessionId,
+        bytes: Uint8List.fromList(utf8.encode(text)),
+      ),
+    );
+  }
 
   void emitStatus(SessionStatusEvent event) {
     _statusCtrl.add(event);
@@ -185,6 +196,7 @@ class _RecordingSshBackend implements SshBackend {
   Future<WebDavSyncResult> syncWebDav({
     WebDavConfig? config,
     SyncMode mode = SyncMode.merge,
+    bool background = false,
   }) => throw UnimplementedError();
 
   @override
@@ -216,7 +228,9 @@ class _RecordingSshBackend implements SshBackend {
   }) async => 'sh';
 
   @override
-  void writeSession(String sessionId, Uint8List data) {}
+  void writeSession(String sessionId, Uint8List data) {
+    writes.add((sessionId: sessionId, text: utf8.decode(data, allowMalformed: true)));
+  }
 
   @override
   bool fillSudoPassword(String sessionId) => false;
@@ -306,6 +320,67 @@ void main() {
       expect(backend.connectCalls, hasLength(2));
       expect(backend.connectCalls.last.cols, 154);
       expect(backend.connectCalls.last.rows, 42);
+    },
+  );
+
+  test(
+    'Local session answers ConPTY DA1 handshake and isolates alt-screen Ink redraws from scrollback',
+    () async {
+      final backend = _RecordingSshBackend();
+      final controller = AppController(backend: backend);
+      addTearDown(controller.dispose);
+
+      final sid = await controller.openLocalSession();
+      final session = controller.sessions.single;
+      controller.notifyTerminalViewLaidOut(sid, cols: 80, rows: 10);
+      session.terminal.resize(80, 10);
+
+      // Modern OpenConsole.exe startup handshake + shell prompt in main buffer
+      backend.emitOutput(sid, '\x1b[1t\x1b[c\x1b[?1004h\x1b[?9001hPS C:\\work> qwen\r\n');
+      await Future<void>.delayed(Duration.zero);
+
+      expect(
+        backend.writes.any((w) => w.sessionId == sid && w.text == '\x1b[?6c'),
+        isTrue,
+        reason: 'Terminal must reply to DA1 so OpenConsole.exe proceeds immediately',
+      );
+      expect(session.terminal.isUsingAltBuffer, isFalse);
+      expect(session.terminal.mainBuffer.scrollBack, 0);
+
+      // Qwen Code enters alt-screen (?1049h) + SGR mouse (?1002h/?1006h) and redraws 5 full-height frames
+      backend.emitOutput(sid, '\x1b[?1049h\x1b[2J\x1b[3J\x1b[H\x1b[?1002h\x1b[?1006h');
+      for (var frame = 1; frame <= 5; frame++) {
+        final lines = List.generate(10, (i) => 'Frame $frame Line $i').join('\r\n');
+        final erase = frame == 1
+            ? ''
+            : '\x1b[10A${'\x1b[2K\x1b[1B' * 10}\x1b[2K\x1b[10A\x1b[G';
+        backend.emitOutput(sid, '\x1b[?2026h$erase$lines\r\n\x1b[?2026l');
+      }
+      await Future<void>.delayed(Duration.zero);
+
+      expect(session.terminal.isUsingAltBuffer, isTrue);
+      expect(session.terminal.mouseMode.reportScroll, isTrue);
+      expect(
+        session.terminal.mainBuffer.scrollBack,
+        0,
+        reason: 'Alt-screen redraws must never leak duplicate lines into main scrollback',
+      );
+
+      // Exiting TUI restores main screen and disables mouse tracking cleanly
+      backend.emitOutput(sid, '\x1b[?1006l\x1b[?1002l\x1b[?1049l');
+      await Future<void>.delayed(Duration.zero);
+
+      expect(session.terminal.isUsingAltBuffer, isFalse);
+      expect(session.terminal.mouseMode.reportScroll, isFalse);
+      expect(session.terminal.mainBuffer.scrollBack, 0);
+      expect(
+        session.terminal.mainBuffer.getText(),
+        contains('PS C:\\work> qwen'),
+      );
+      expect(
+        session.terminal.mainBuffer.getText(),
+        isNot(contains('Frame 1 Line 0')),
+      );
     },
   );
 }

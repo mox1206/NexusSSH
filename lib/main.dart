@@ -11,7 +11,9 @@ import 'package:nexus_ssh/src/mcp/mcp_service.dart';
 import 'package:nexus_ssh/src/rust/ssh_bridge.dart';
 import 'package:nexus_ssh/src/security/biometric_auth_service.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
+import 'package:nexus_ssh/src/ui/app_lock_overlay.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/desktop_close_dialog.dart';
 import 'package:nexus_ssh/src/ui/workspace_screen.dart';
 import 'package:nexus_ssh/src/update/app_update_models.dart';
 import 'package:path_provider/path_provider.dart';
@@ -42,17 +44,22 @@ Future<void> main(List<String> args) async {
   McpService? mcpService;
   if (isDesktopHostPlatform) {
     try {
-      mcpService = McpService(
+      final service = McpService(
         gateway: AppControllerMcpGateway(controller),
         approvalNotifier: DesktopMcpApprovalNotifier(
           desktopAdapter: desktopAdapter,
         ),
         serverVersion: AppUpdateConfig.fallbackVersion,
       );
+      mcpService = service;
+      void rejectPendingApprovalsWhenLocked() {
+        if (controller.isAppLocked) service.rejectPendingApprovals();
+      }
+
+      controller.addListener(rejectPendingApprovalsWhenLocked);
       controller.addShutdownHook(() {
-        try {
-          mcpService?.dispose();
-        } catch (_) {}
+        controller.removeListener(rejectPendingApprovalsWhenLocked);
+        service.dispose();
       });
     } catch (_) {
       mcpService = null;
@@ -103,6 +110,52 @@ class NexusSshApp extends StatelessWidget {
         debugShowCheckedModeBanner: false,
         theme: NexusTheme.dark(),
         home: WorkspaceScreen(controller: controller),
+        builder: (context, navigator) => ListenableBuilder(
+          listenable: controller,
+          child: navigator,
+          builder: (context, child) {
+            final locked = controller.isAppLocked;
+            final shielded = controller.privacyShieldActive;
+            final closing = controller.closePromptPending;
+            final covered = locked || shielded || closing;
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                ExcludeSemantics(
+                  excluding: covered,
+                  child: ExcludeFocus(
+                    excluding: covered,
+                    child: IgnorePointer(ignoring: covered, child: child),
+                  ),
+                ),
+                if (locked || shielded)
+                  ExcludeSemantics(
+                    key: const ValueKey('privacyLayer'),
+                    excluding: closing,
+                    child: ExcludeFocus(
+                      excluding: closing,
+                      child: IgnorePointer(
+                        ignoring: closing,
+                        child: Overlay.wrap(
+                          child: locked
+                              ? AppLockOverlay(controller: controller)
+                              : const PrivacyShieldOverlay(),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (closing)
+                  FocusScope(
+                    key: const ValueKey('desktopCloseLayer'),
+                    autofocus: true,
+                    child: Overlay.wrap(
+                      child: DesktopCloseActionOverlay(controller: controller),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }

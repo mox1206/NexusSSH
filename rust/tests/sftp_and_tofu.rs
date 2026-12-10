@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use nexus_ssh_core::models::{AuthMethod, HostProfile, SessionStatusEvent};
 use nexus_ssh_core::{monitor, sftp, ssh, store};
-use russh::server::{self, Auth, Msg, Session};
-use russh::{Channel, ChannelId, CryptoVec, Pty};
-use russh_keys::ssh_key::rand_core::OsRng;
-use russh_keys::{Algorithm, PrivateKey};
+use russh::keys::ssh_encoding::bytes::Bytes;
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
+use russh::{Channel, ChannelId, Pty};
+use russh_sftp::protocol::SftpHandle;
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
 };
@@ -76,8 +76,8 @@ impl MemFs {
 
 struct LoopbackSftpHandler {
     fs: Arc<Mutex<MemFs>>,
-    dir_read_done: HashMap<String, bool>,
-    open_files: HashMap<String, String>,
+    dir_read_done: HashMap<Vec<u8>, bool>,
+    open_files: HashMap<Vec<u8>, String>,
     next_handle: u64,
 }
 
@@ -149,20 +149,24 @@ impl russh_sftp::server::Handler for LoopbackSftpHandler {
         }
         self.next_handle += 1;
         let h = format!("dir:{}:{norm}", self.next_handle);
-        self.dir_read_done.insert(h.clone(), false);
-        Ok(Handle { id, handle: h })
+        self.dir_read_done.insert(h.as_bytes().to_vec(), false);
+        Ok(Handle {
+            id,
+            handle: h.into(),
+        })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         let done = self
             .dir_read_done
-            .get(&handle)
+            .get(handle.as_bytes())
             .copied()
             .unwrap_or(true);
         if done {
             return Err(StatusCode::Eof);
         }
-        self.dir_read_done.insert(handle.clone(), true);
+        self.dir_read_done.insert(handle.as_bytes().to_vec(), true);
+        let handle = std::str::from_utf8(handle.as_bytes()).map_err(|_| StatusCode::BadMessage)?;
         let dir_path = handle.splitn(3, ':').nth(2).unwrap_or("/");
 
         let guard = self.fs.lock().unwrap();
@@ -272,18 +276,24 @@ impl russh_sftp::server::Handler for LoopbackSftpHandler {
         }
         self.next_handle += 1;
         let h = format!("file:{}", self.next_handle);
-        self.open_files.insert(h.clone(), norm);
-        Ok(Handle { id, handle: h })
+        self.open_files.insert(h.as_bytes().to_vec(), norm);
+        Ok(Handle {
+            id,
+            handle: h.into(),
+        })
     }
 
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let path = self.open_files.get(&handle).ok_or(StatusCode::BadMessage)?;
+        let path = self
+            .open_files
+            .get(handle.as_bytes())
+            .ok_or(StatusCode::BadMessage)?;
         let guard = self.fs.lock().unwrap();
         let node = guard.nodes.get(path).ok_or(StatusCode::NoSuchFile)?;
         let start = offset as usize;
@@ -300,13 +310,13 @@ impl russh_sftp::server::Handler for LoopbackSftpHandler {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
         let path = self
             .open_files
-            .get(&handle)
+            .get(handle.as_bytes())
             .cloned()
             .ok_or(StatusCode::BadMessage)?;
         let mut guard = self.fs.lock().unwrap();
@@ -319,9 +329,9 @@ impl russh_sftp::server::Handler for LoopbackSftpHandler {
         Ok(Self::ok_status(id))
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        self.open_files.remove(&handle);
-        self.dir_read_done.remove(&handle);
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        self.open_files.remove(handle.as_bytes());
+        self.dir_read_done.remove(handle.as_bytes());
         Ok(Self::ok_status(id))
     }
 }
@@ -340,7 +350,6 @@ impl FullLoopbackSshServer {
     }
 }
 
-#[async_trait]
 impl server::Handler for FullLoopbackSshServer {
     type Error = russh::Error;
 
@@ -348,19 +357,19 @@ impl server::Handler for FullLoopbackSshServer {
         if user == "ops" && password == "pass123" {
             Ok(Auth::Accept)
         } else {
-            Ok(Auth::Reject {
-                proceed_with_methods: None,
-            })
+            Ok(Auth::reject())
         }
     }
 
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.channels.lock().await.insert(channel.id(), channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -384,7 +393,7 @@ impl server::Handler for FullLoopbackSshServer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        session.data(channel, CryptoVec::from_slice(b"OPS_SHELL_READY$ "))?;
+        session.data(channel, Bytes::copy_from_slice(b"OPS_SHELL_READY$ "))?;
         Ok(())
     }
 
@@ -415,8 +424,8 @@ impl server::Handler for FullLoopbackSshServer {
         session.channel_success(channel_id)?;
         let cmd = String::from_utf8_lossy(data);
         if cmd.trim() == "echo nexus_exec_ok && echo err_line >&2 && exit 7" {
-            session.data(channel_id, CryptoVec::from_slice(b"nexus_exec_ok\n"))?;
-            session.extended_data(channel_id, 1, CryptoVec::from_slice(b"err_line\n"))?;
+            session.data(channel_id, Bytes::copy_from_slice(b"nexus_exec_ok\n"))?;
+            session.extended_data(channel_id, 1, Bytes::copy_from_slice(b"err_line\n"))?;
             session.exit_status_request(channel_id, 7)?;
             session.eof(channel_id)?;
             session.close(channel_id)?;
@@ -433,7 +442,7 @@ impl server::Handler for FullLoopbackSshServer {
 ===MEM===\nMemTotal:        8388608 kB\nMemAvailable:    5242880 kB\nSwapTotal:       2097152 kB\nSwapFree:        2097152 kB\n\
 ===DISK===\nFilesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 41943040 62914560 40% /\n\
 ===NET===\n  eth0: 120480 120 0 0 0 0 0 0 60240 90 0 0 0 0 0 0\n";
-        session.data(channel_id, CryptoVec::from_slice(mock_probe.as_bytes()))?;
+        session.data(channel_id, Bytes::copy_from_slice(mock_probe.as_bytes()))?;
         session.exit_status_request(channel_id, 0)?;
         session.eof(channel_id)?;
         session.close(channel_id)?;
@@ -453,10 +462,8 @@ fn on_ev(ev: SessionStatusEvent) {
 
 #[test]
 fn interactive_tofu_sftp_operations_and_server_telemetry() {
-    let store_dir = std::env::temp_dir().join(format!(
-        "nexus_sftp_tofu_test_{}",
-        std::process::id()
-    ));
+    let store_dir =
+        std::env::temp_dir().join(format!("nexus_sftp_tofu_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&store_dir);
     store::init_store(store_dir.to_str().unwrap()).expect("init temp store");
 
@@ -465,7 +472,8 @@ fn interactive_tofu_sftp_operations_and_server_telemetry() {
         .expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
 
-    let host_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).expect("gen host key");
+    let host_key =
+        PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).expect("gen host key");
     let mut server_cfg = server::Config::default();
     server_cfg.auth_rejection_time = Duration::from_millis(10);
     server_cfg.keys.push(host_key);
@@ -506,7 +514,10 @@ fn interactive_tofu_sftp_operations_and_server_telemetry() {
     // 1. Wait for VerifyHostKey event and approve it
     let mut tofu_req_id = None;
     for _ in 0..60 {
-        let guard = EVENTS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+        let guard = EVENTS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap();
         for ev in guard.iter() {
             if let SessionStatusEvent::VerifyHostKey {
                 request_id,
@@ -536,7 +547,10 @@ fn interactive_tofu_sftp_operations_and_server_telemetry() {
     // Wait for Connected phase
     let mut connected = false;
     for _ in 0..60 {
-        let guard = EVENTS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+        let guard = EVENTS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap();
         if guard.iter().any(|ev| {
             matches!(
                 ev,
@@ -549,7 +563,10 @@ fn interactive_tofu_sftp_operations_and_server_telemetry() {
         drop(guard);
         std::thread::sleep(Duration::from_millis(30));
     }
-    assert!(connected, "session did not enter Connected phase after TOFU accept");
+    assert!(
+        connected,
+        "session did not enter Connected phase after TOFU accept"
+    );
 
     let known = store::list_known_hosts().expect("list known hosts");
     assert_eq!(known.len(), 1);
@@ -587,6 +604,7 @@ fn interactive_tofu_sftp_operations_and_server_telemetry() {
     assert_eq!(rel_listing.entries[0].permissions_octal, 0o750);
     assert_eq!(rel_listing.entries[0].size, payload.len() as u64);
 
+    std::fs::write(&local_dst, b"previous download").unwrap();
     let downloaded = sftp::download_file_blocking(
         "sftp_sess",
         "tx_dl_1",
@@ -603,11 +621,20 @@ fn interactive_tofu_sftp_operations_and_server_telemetry() {
     assert_eq!(after_del.entries.len(), 1);
 
     // 2b. SFTP text read/write helpers
-    let readme = sftp::read_file_text_blocking("sftp_sess", "/readme.txt", 4096)
-        .expect("read /readme.txt");
+    let readme =
+        sftp::read_file_text_blocking("sftp_sess", "/readme.txt", 4096).expect("read /readme.txt");
     assert_eq!(readme.content, "hello nexus sftp");
     assert!(!readme.truncated);
     assert!(!readme.is_binary);
+
+    // Overwriting an existing file must succeed even on SFTP v3 servers without posix-rename
+    let overwritten =
+        sftp::write_file_text_blocking("sftp_sess", "/readme.txt", "updated text", false)
+            .expect("overwrite /readme.txt");
+    assert_eq!(overwritten, "updated text".len() as u64);
+    let updated =
+        sftp::read_file_text_blocking("sftp_sess", "/readme.txt", 4096).expect("read updated");
+    assert_eq!(updated.content, "updated text");
 
     let written = sftp::write_file_text_blocking(
         "sftp_sess",

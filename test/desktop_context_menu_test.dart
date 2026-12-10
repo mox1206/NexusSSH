@@ -162,6 +162,7 @@ class _ContextMenuTestBackend implements SshBackend {
   Future<WebDavSyncResult> syncWebDav({
     WebDavConfig? config,
     SyncMode mode = SyncMode.merge,
+    bool background = false,
   }) => throw UnimplementedError();
 
   @override

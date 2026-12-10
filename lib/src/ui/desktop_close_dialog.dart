@@ -21,13 +21,16 @@ class _DesktopCloseActionOverlayState extends State<DesktopCloseActionOverlay> {
 
   @override
   Widget build(BuildContext context) {
-    final activeCount = widget.controller.sessions
-        .where(
-          (s) =>
-              s.phase == SessionPhase.connected ||
-              s.phase == SessionPhase.connecting,
-        )
-        .length;
+    final controller = widget.controller;
+    final activeCount = controller.isAppLocked || controller.privacyShieldActive
+        ? 0
+        : controller.sessions
+              .where(
+                (s) =>
+                    s.phase == SessionPhase.connected ||
+                    s.phase == SessionPhase.connecting,
+              )
+              .length;
 
     return ColoredBox(
       color: Colors.black.withValues(alpha: 0.62),
