@@ -10,6 +10,38 @@ import 'package:nexus_ssh/src/mcp/mcp_models.dart';
 import 'package:nexus_ssh/src/mcp/mcp_protocol.dart';
 import 'package:nexus_ssh/src/mcp/mcp_server.dart';
 
+import 'package:nexus_ssh/src/security/device_secrets.dart';
+
+class _ClientAccess {
+  _ClientAccess(this.token);
+  final String token;
+  final shares = <String, ({int revision, String? root})>{};
+  bool local = false;
+  bool hosts = false;
+
+  bool sharesSession(McpSessionSummary? session) =>
+      session != null &&
+      session.phase == 'connected' &&
+      shares[session.id]?.revision == session.connectionRevision;
+
+  void reset() {
+    shares.clear();
+    local = hosts = false;
+  }
+}
+
+class _McpCall {
+  _McpCall(this.epoch, this.source, this.access, this.sid);
+  final int epoch;
+  final McpClient source;
+  final _ClientAccess access;
+  final String? sid;
+  String? get client => source.sessionId;
+  String authorization = '共享范围';
+  String get label =>
+      '${source.name} · ${client == null ? "单次请求" : client!.substring(0, 8)}';
+}
+
 /// Independent, crash-isolated MCP subsystem service.
 ///
 /// Design guarantees:
@@ -34,7 +66,7 @@ class McpService extends ChangeNotifier {
     );
     _httpServer = McpHttpServer(
       protocolHandler: _protocol,
-      tokenProvider: () => _config.token,
+      tokenProvider: () => _tokens,
       onError: _recordInternalError,
     );
   }
@@ -57,10 +89,172 @@ class McpService extends ChangeNotifier {
   int _auditSeq = 0;
 
   final List<McpApprovalRequest> _pendingApprovals = [];
-  final Set<String> _trustedSessionIds = <String>{};
+  // Only credentials are persistent. Every client starts with an empty scope.
+  static const defaultClient = '默认客户端';
+  final _clients = {defaultClient: _ClientAccess('')};
+  String _selectedName = defaultClient;
+  String get selectedClient => _selectedName;
+  List<String> get clientNames => List.unmodifiable(_clients.keys);
+  _ClientAccess get _selected => _clients[_selectedName]!;
+  Map<String, String> get _tokens => {
+    for (final entry in _clients.entries)
+      if (entry.value.token.isNotEmpty && entry.key != _revoking)
+        entry.key: entry.value.token,
+  };
+
+  void selectClient(String name) {
+    if (!_clients.containsKey(name) || _saving) return;
+    _selectedName = name;
+    _safeNotify();
+  }
+
+  bool get allowLocal => _selected.local;
+  bool get allowHostList => _selected.hosts;
+  void setDiscovery({bool? local, bool? hosts}) {
+    if (gateway.isAppLocked) return;
+    _selected.local = local ?? _selected.local;
+    _selected.hosts = hosts ?? _selected.hosts;
+    _invalidate();
+    _safeNotify();
+  }
+
+  int _epoch = 0;
+  int _lifecycle = 0;
+  final _grants = <({String client, String sid}), DateTime>{};
+  final _writing = <String>{};
+  Timer? _expiryTimer;
+  List<McpSessionSummary> get availableSessions =>
+      gateway.listSessions().where((s) => s.phase == 'connected').toList();
+  int get sharedTerminalCount => availableSessions
+      .where(
+        (session) =>
+            _clients.values.any((access) => access.sharesSession(session)),
+      )
+      .length;
+  int get activeGrantCount =>
+      _grants.keys.where((key) => _trusted(key.client, key.sid)).length;
+
+  String grantStatus(String sid) {
+    final active = _grants.entries.where(
+      (g) =>
+          g.key.sid == sid &&
+          _httpServer.sessionOwner(g.key.client) == _selectedName &&
+          _trusted(g.key.client, sid),
+    );
+    return active.map((g) {
+      final remaining = g.value
+          .difference(DateTime.now())
+          .inSeconds
+          .clamp(0, 300);
+      return '\n命令授权 · ${g.key.client.substring(0, 8)} · 剩余 ${remaining ~/ 60} 分 ${remaining % 60} 秒';
+    }).join();
+  }
+
+  Iterable<McpSessionSummary> _visibleSessions(_McpCall call) =>
+      availableSessions.where(
+        (s) => !s.sensitive && call.access.sharesSession(s),
+      );
+  bool isShared(String sid) =>
+      _selected.sharesSession(gateway.findSession(sid));
+
+  String? sharedRoot(String sid) =>
+      isShared(sid) ? _selected.shares[sid]?.root : null;
+
+  static bool validPath(String path) =>
+      path == '/' ||
+      (path.startsWith('/') &&
+          !RegExp(r'[\\\x00-\x1f\x7f]').hasMatch(path) &&
+          path
+              .split('/')
+              .skip(1)
+              .every(
+                (part) =>
+                    part.isNotEmpty &&
+                    part != '.' &&
+                    part != '..' &&
+                    part.trim() == part,
+              ));
+
+  void shareSession(String sid, bool enabled, {String? sftpRoot}) {
+    if (enabled) {
+      final session = gateway.findSession(sid);
+      if (gateway.isAppLocked ||
+          session == null ||
+          session.phase != 'connected') {
+        return;
+      }
+      if (sftpRoot != null && (session.isLocal || !validPath(sftpRoot))) {
+        throw ArgumentError('请选择绝对目录路径');
+      }
+      _selected.shares[sid] = (
+        revision: session.connectionRevision,
+        root: sftpRoot,
+      );
+    } else {
+      _selected.shares.remove(sid);
+    }
+    _invalidate(sid: sid);
+    _safeNotify();
+  }
+
+  void _invalidate({String? sid, bool dropShares = false}) {
+    _epoch++;
+    _grants.removeWhere((key, _) => sid == null || key.sid == sid);
+    if (_grants.isEmpty) _expiryTimer?.cancel();
+    if (dropShares) {
+      for (final access in _clients.values) {
+        access.reset();
+      }
+    }
+    _rejectAllPendingApprovals();
+  }
+
+  void onWorkspaceChanged() {
+    if (gateway.isAppLocked) {
+      if (_clients.values.any(
+            (a) => a.local || a.hosts || a.shares.isNotEmpty,
+          ) ||
+          _pendingApprovals.isNotEmpty ||
+          _grants.isNotEmpty) {
+        _invalidate(dropShares: true);
+        _safeNotify();
+      }
+      return;
+    }
+    final stale = <String>{};
+    for (final access in _clients.values) {
+      access.shares.removeWhere((sid, _) {
+        if (access.sharesSession(gateway.findSession(sid))) return false;
+        stale.add(sid);
+        return true;
+      });
+    }
+    for (final sid in stale) {
+      _invalidate(sid: sid);
+    }
+    if (stale.isNotEmpty) _safeNotify();
+  }
+
+  bool _trusted(String? client, String sid) =>
+      client != null &&
+      (_clients[_httpServer.sessionOwner(client)]?.sharesSession(
+            gateway.findSession(sid),
+          ) ??
+          false) &&
+      (_grants[(client: client, sid: sid)]?.isAfter(DateTime.now()) ?? false);
+
+  void _expireGrants() {
+    _grants.removeWhere(
+      (key, end) =>
+          !end.isAfter(DateTime.now()) || !_trusted(key.client, key.sid),
+    );
+    if (_grants.isEmpty) _expiryTimer?.cancel();
+    _safeNotify();
+  }
+
   final List<McpAuditEntry> _auditLog = [];
 
-  McpConfig get config => _config;
+  McpConfig get config => _config.copyWith(token: _tokens[_selectedName] ?? '');
   Duration get effectiveApprovalTimeout =>
       _approvalTimeoutOverride ?? Duration(seconds: _config.approvalTimeoutSec);
   McpServerStatus get status => _status;
@@ -71,9 +265,17 @@ class McpService extends ChangeNotifier {
   List<McpApprovalRequest> get pendingApprovals =>
       List<McpApprovalRequest>.unmodifiable(_pendingApprovals);
   McpApprovalRequest? get nextApproval => _pendingApprovals.firstOrNull;
-  Set<String> get trustedSessionIds =>
-      Set<String>.unmodifiable(_trustedSessionIds);
-  List<McpAuditEntry> get auditLog => List<McpAuditEntry>.unmodifiable(_auditLog);
+  Set<String> get trustedSessionIds => Set<String>.unmodifiable(
+    _grants.keys
+        .where(
+          (key) =>
+              _httpServer.sessionOwner(key.client) == _selectedName &&
+              _trusted(key.client, key.sid),
+        )
+        .map((key) => key.sid),
+  );
+  List<McpAuditEntry> get auditLog =>
+      List<McpAuditEntry>.unmodifiable(_auditLog);
 
   File? get _configFile {
     if (_dataDir.trim().isEmpty) return null;
@@ -85,17 +287,45 @@ class McpService extends ChangeNotifier {
     try {
       _dataDir = dataDir;
       _loadConfig();
-      if (_config.token.isEmpty) {
-        _config = _config.copyWith(token: generateSecureToken());
-        _saveConfig();
+      final saved = await DeviceSecrets.storage.read(key: _tokenKey);
+      if (_disposed) return;
+      final legacyToken = _config.token;
+      _config = _config.copyWith(token: '');
+      final tokens = saved == null
+          ? {
+              defaultClient: _validToken(legacyToken)
+                  ? legacyToken
+                  : generateSecureToken(),
+            }
+          : Map<String, String>.from(jsonDecode(saved) as Map);
+      if (!tokens.containsKey(defaultClient) ||
+          tokens.keys.any((name) => !_validName(name)) ||
+          tokens.values.any((token) => !_validToken(token)) ||
+          tokens.values.toSet().length != tokens.length) {
+        throw const FormatException('MCP 凭据已损坏');
       }
+      if (saved == null) await _storeTokens(tokens);
+      if (_disposed) return;
+      _saveConfig(requireSuccess: legacyToken.isNotEmpty);
+      _clients
+        ..clear()
+        ..addAll(
+          tokens.map((name, token) => MapEntry(name, _ClientAccess(token))),
+        );
+      _selectedName = defaultClient;
       if (_config.enabled) {
         await start();
       } else {
         _safeNotify();
       }
     } catch (e) {
-      _recordInternalError('MCP 初始化失败: $e');
+      _clients
+        ..clear()
+        ..[defaultClient] = _ClientAccess('');
+      _selectedName = defaultClient;
+      _config = _config.copyWith(enabled: false, token: '');
+      await stop();
+      _recordInternalError('无法访问系统安全存储，MCP 已停用');
     }
   }
 
@@ -106,16 +336,18 @@ class McpService extends ChangeNotifier {
   }
 
   Future<bool> start() async {
-    if (_disposed) return false;
-    if (_config.token.isEmpty) {
-      _config = _config.copyWith(token: generateSecureToken());
-      _saveConfig();
-    }
+    if (_disposed || _tokens.isEmpty || _saving) return false;
+    final generation = ++_lifecycle;
+    _invalidate(dropShares: true);
     _status = McpServerStatus.starting;
     _lastError = null;
     _safeNotify();
     try {
       final port = await _httpServer.start(_config.port);
+      if (_disposed || generation != _lifecycle) {
+        await _httpServer.stop();
+        return false;
+      }
       _boundPort = port;
       _status = McpServerStatus.running;
       _lastError = null;
@@ -131,7 +363,9 @@ class McpService extends ChangeNotifier {
   }
 
   Future<void> stop() async {
-    _rejectAllPendingApprovals();
+    ++_lifecycle;
+    _status = McpServerStatus.stopped;
+    _invalidate(dropShares: true);
     try {
       await _httpServer.stop();
     } catch (_) {}
@@ -166,10 +400,7 @@ class McpService extends ChangeNotifier {
   void setPolicy(McpAccessPolicy policy) {
     if (_config.policy == policy) return;
     _config = _config.copyWith(policy: policy);
-    if (policy == McpAccessPolicy.readOnly) {
-      _trustedSessionIds.clear();
-      _rejectAllPendingApprovals();
-    }
+    _invalidate();
     _saveConfig();
     _safeNotify();
   }
@@ -208,38 +439,122 @@ class McpService extends ChangeNotifier {
     );
   }
 
-  void regenerateToken() {
-    _config = _config.copyWith(token: generateSecureToken());
-    _saveConfig();
+  static const _tokenKey = 'nexus.mcp.clients.v1';
+  static bool _validToken(String value) =>
+      RegExp(r'^[0-9a-f]{48}$').hasMatch(value);
+  static bool _validName(String value) =>
+      value.isNotEmpty &&
+      value.length <= 32 &&
+      !RegExp(r'[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]').hasMatch(value);
+  bool _saving = false;
+  String? _revoking;
+  bool get editingClients => _saving;
+  Future<void> _storeTokens(Map<String, String> tokens) async {
+    final encoded = jsonEncode(tokens);
+    await DeviceSecrets.storage.write(key: _tokenKey, value: encoded);
+    if (await DeviceSecrets.storage.read(key: _tokenKey) != encoded) {
+      throw StateError('令牌保存失败');
+    }
+  }
+
+  Future<bool> addClient(String name) {
+    name = name.trim();
+    if (!_validName(name) ||
+        _clients.containsKey(name) ||
+        _clients.length >= 16 ||
+        _tokens.isEmpty) {
+      return Future.value(false);
+    }
+    return _changeClient(name, generateSecureToken());
+  }
+
+  Future<bool> regenerateToken() =>
+      _changeClient(_selectedName, generateSecureToken());
+
+  Future<bool> removeClient() {
+    if (_selectedName == defaultClient) return Future.value(false);
+    return _changeClient(_selectedName, null);
+  }
+
+  Future<bool> _changeClient(String name, String? next) async {
+    if (_saving ||
+        _disposed ||
+        gateway.isAppLocked ||
+        (_dataDir.isNotEmpty && _tokens.isEmpty)) {
+      return false;
+    }
+    _saving = true;
+    if (_clients.containsKey(name)) {
+      _revoking = name;
+      _clients[name]!.reset();
+      _grants.removeWhere(
+        (key, _) => _httpServer.sessionOwner(key.client) == name,
+      );
+      _httpServer.revokeClient(name);
+      for (final request in pendingApprovals.where(
+        (r) => r.clientName == name,
+      )) {
+        resolveApproval(request.id, McpApprovalDecision.cancelled);
+      }
+    }
     _safeNotify();
+    try {
+      final tokens = _tokens;
+      if (next != null) tokens[name] = next;
+      if (_dataDir.isNotEmpty) await _storeTokens(tokens);
+      if (_disposed) return false;
+      if (next == null) {
+        _clients.remove(name);
+        _selectedName = defaultClient;
+      } else {
+        _clients[name] = _ClientAccess(next);
+        _selectedName = name;
+      }
+      return true;
+    } catch (_) {
+      await setEnabled(false);
+      _clients
+        ..clear()
+        ..[defaultClient] = _ClientAccess('');
+      _selectedName = defaultClient;
+      _lastError = '令牌保存失败，MCP 已关闭。请检查安全存储后重试撤销。';
+      return false;
+    } finally {
+      _revoking = null;
+      _saving = false;
+      _safeNotify();
+    }
   }
 
   void resolveApproval(String requestId, McpApprovalDecision decision) {
     final idx = _pendingApprovals.indexWhere((r) => r.id == requestId);
     if (idx < 0) return;
     final req = _pendingApprovals.removeAt(idx);
-    if (decision == McpApprovalDecision.allowSession &&
-        req.sessionId != null &&
-        req.sessionId!.isNotEmpty &&
-        !req.isHighRisk) {
-      _trustedSessionIds.add(req.sessionId!);
-    }
     if (!req.completer.isCompleted) {
+      if (!req.expiresAt.isAfter(DateTime.now())) {
+        decision = McpApprovalDecision.timedOut;
+      }
       req.completer.complete(decision);
     }
     unawaited(_approvalNotifier.syncPendingCount(_pendingApprovals.length));
     _safeNotify();
   }
 
+  void revokeClientTrust() {
+    _grants.removeWhere(
+      (key, _) => _httpServer.sessionOwner(key.client) == _selectedName,
+    );
+    if (_grants.isEmpty) _expiryTimer?.cancel();
+    _safeNotify();
+  }
+
   void revokeSessionTrust(String sessionId) {
-    if (_trustedSessionIds.remove(sessionId)) {
-      _safeNotify();
-    }
+    _invalidate(sid: sessionId);
+    _safeNotify();
   }
 
   void emergencyRevokeAll({bool stopServer = false}) {
-    _trustedSessionIds.clear();
-    _rejectAllPendingApprovals();
+    _invalidate(dropShares: true);
     _safeNotify();
     if (stopServer) {
       unawaited(setEnabled(false));
@@ -261,7 +576,7 @@ class McpService extends ChangeNotifier {
       'mcpServers': {
         'nexus-ssh': {
           'url': endpointUrl,
-          'headers': {'Authorization': 'Bearer ${_config.token}'},
+          'headers': {'Authorization': 'Bearer ${config.token}'},
         },
       },
     });
@@ -270,7 +585,7 @@ class McpService extends ChangeNotifier {
   /// Generates the one-line CLI command for Claude Code.
   String buildClaudeCodeCliCommand() {
     return 'claude mcp add --transport http nexus-ssh $endpointUrl '
-        '--header "Authorization: Bearer ${_config.token}"';
+        '--header "Authorization: Bearer ${config.token}"';
   }
 
   /// Generates the project/user `.mcp.json` snippet for Claude Code.
@@ -280,7 +595,7 @@ class McpService extends ChangeNotifier {
         'nexus-ssh': {
           'type': 'http',
           'url': endpointUrl,
-          'headers': {'Authorization': 'Bearer ${_config.token}'},
+          'headers': {'Authorization': 'Bearer ${config.token}'},
         },
       },
     });
@@ -293,15 +608,20 @@ class McpService extends ChangeNotifier {
     String toolName,
     Map<String, dynamic> args,
   ) {
-    return _executeToolSafely(toolName, args);
+    return _executeToolSafely(toolName, args, null);
   }
 
   Future<McpToolResult> _executeToolSafely(
     String toolName,
     Map<String, dynamic> args,
+    McpClient? client,
   ) async {
     final sw = Stopwatch()..start();
-    final sessionIdArg = _optString(args, 'session_id');
+    final sessionIdArg = _optString(args, 'session_id')?.trim();
+    final source = client ?? (name: _selectedName, sessionId: null);
+    final access = _clients[source.name];
+    if (access == null) return const McpToolResult.error('客户端授权已失效');
+    final call = _McpCall(_epoch, source, access, sessionIdArg);
     final initialSessionTitle = sessionIdArg != null
         ? gateway.findSession(sessionIdArg)?.title
         : null;
@@ -309,11 +629,12 @@ class McpService extends ChangeNotifier {
     var detail = _fallbackAuditDetail(args);
     try {
       // Prune trust entries for sessions that have already been closed.
-      _pruneClosedTrustedSessions();
+      onWorkspaceChanged();
 
       if (gateway.isAppLocked) {
         const msg = _lockedError;
         _appendAudit(
+          call: call,
           toolName: toolName,
           sessionId: sessionIdArg,
           sessionTitle: initialSessionTitle,
@@ -326,11 +647,13 @@ class McpService extends ChangeNotifier {
         return const McpToolResult.error(msg);
       }
 
+      _requireAccess(call);
       final (result, auditSummary, auditDetail) = await _dispatchTool(
+        call,
         toolName,
         args,
       );
-      _requireUnlocked();
+      if (!result.isError) _requireAccess(call);
       summary = auditSummary;
       detail = auditDetail;
       final resolvedSessionTitle =
@@ -339,6 +662,7 @@ class McpService extends ChangeNotifier {
               ? gateway.findSession(sessionIdArg)?.title
               : null);
       _appendAudit(
+        call: call,
         toolName: toolName,
         sessionId: sessionIdArg,
         sessionTitle: resolvedSessionTitle,
@@ -352,6 +676,7 @@ class McpService extends ChangeNotifier {
     } catch (e) {
       final err = e.toString();
       _appendAudit(
+        call: call,
         toolName: toolName,
         sessionId: sessionIdArg,
         sessionTitle: initialSessionTitle,
@@ -375,18 +700,91 @@ class McpService extends ChangeNotifier {
     return '';
   }
 
+  String _sharedPath(_McpCall call, String raw) {
+    final root = call.access.shares[call.sid]?.root;
+    if (root == null) throw StateError('请先在 MCP 设置中授权 SFTP 目录');
+    final path = raw.isEmpty ? root : raw;
+    if (!validPath(path) ||
+        !(root == '/' || path == root || path.startsWith('$root/'))) {
+      throw StateError('路径必须是共享目录内的绝对路径，不能包含相对路径或链接');
+    }
+    return path;
+  }
+
+  // Never show a partial diff, or silently overwrite a file changed during approval.
+  Future<String?> _originalText(
+    _McpCall call,
+    String path,
+    bool createParents,
+  ) async {
+    final sid = call.sid!;
+    var parent = call.access.shares[sid]!.root!;
+    if (path == parent) throw StateError('不能覆盖共享目录');
+    final parts = path
+        .substring(parent == '/' ? 1 : parent.length + 1)
+        .split('/');
+    for (var i = 0; i < parts.length; i++) {
+      final listing = await gateway.sftpListDir(sid, path: parent);
+      _requireAccess(call);
+      if (listing.currentPath != parent) throw StateError('实际目录与申请路径不符');
+      final entry = listing.entries
+          .where((e) => e.name == parts[i])
+          .firstOrNull;
+      if (entry == null) {
+        if (!createParents && i != parts.length - 1) throw StateError('父目录不存在');
+        return null;
+      }
+      if (i == parts.length - 1) {
+        if (entry.kind != 'file') throw StateError('仅允许覆盖普通文件');
+      } else {
+        if (!entry.isDir) throw StateError('不允许沿链接写入');
+        parent = parent == '/' ? '/${parts[i]}' : '$parent/${parts[i]}';
+      }
+    }
+    final file = await gateway.sftpReadFile(sid, path, maxBytes: 256 * 1024);
+    _requireAccess(call);
+    if (file.path != path ||
+        file.truncated ||
+        file.isBinary ||
+        file.content.contains('\uFFFD')) {
+      throw StateError('无法安全预览原文件，请使用 SFTP 手动确认');
+    }
+    return file.content;
+  }
+
+  static String _fileChanges(String? previous, String next) {
+    if (previous == null) return '新建文件\n$next';
+    final a = previous.split('\n'), b = next.split('\n');
+    var first = 0, end = 0;
+    final count = min(a.length, b.length);
+    while (first < count && a[first] == b[first]) {
+      first++;
+    }
+    while (first + end < count &&
+        a[a.length - 1 - end] == b[b.length - 1 - end]) {
+      end++;
+    }
+    if (first == a.length && first == b.length) return '文件内容未变化';
+    return [
+      '从第 ${first + 1} 行开始，减号为删除，加号为写入',
+      for (final line in a.sublist(first, a.length - end)) '- $line',
+      for (final line in b.sublist(first, b.length - end)) '+ $line',
+    ].join('\n');
+  }
+
   Future<(McpToolResult, String, String)> _dispatchTool(
+    _McpCall call,
     String toolName,
     Map<String, dynamic> args,
   ) async {
     switch (toolName) {
       case 'list_sessions':
-        final list = gateway
-            .listSessions()
+        final list = _visibleSessions(call)
             .map(
-              (s) => s.toJson(
-                trustedForAutoApprove: _trustedSessionIds.contains(s.id),
-              ),
+              (s) => {
+                ...s.toJson(trustedForAutoApprove: _trusted(call.client, s.id)),
+                'shared_sftp_root': ?call.access.shares[s.id]?.root,
+              },
             )
             .toList(growable: false);
         return (
@@ -412,98 +810,122 @@ class McpService extends ChangeNotifier {
 
       case 'write_terminal':
         final sid = _requireString(args, 'session_id');
-        final text = _optString(args, 'text') ?? '';
-        final controlKey = _optString(args, 'control_key');
-        final pressEnter =
-            args['press_enter'] is bool
-                ? args['press_enter'] as bool
-                : (text.isNotEmpty && controlKey == null);
-        final waitMs = (_optInt(args, 'wait_ms') ?? 300).clamp(0, 5000);
-        final readLines = (_optInt(args, 'read_lines') ?? 60).clamp(1, 400);
+        if (!_writing.add(sid)) throw StateError('此终端已有待处理输入');
+        try {
+          final text = _optString(args, 'text') ?? '';
+          final controlKey = _optString(args, 'control_key');
+          final pressEnter = args['press_enter'] is bool
+              ? args['press_enter'] as bool
+              : (text.isNotEmpty && controlKey == null);
+          final waitMs = (_optInt(args, 'wait_ms') ?? 300).clamp(0, 5000);
+          final readLines = (_optInt(args, 'read_lines') ?? 60).clamp(1, 400);
 
-        final payload = _composeTerminalPayload(
-          text: text,
-          pressEnter: pressEnter,
-          controlKey: controlKey,
-        );
-        if (payload.isEmpty) {
-          return (
-            const McpToolResult.error('text 与 control_key 不能同时为空'),
-            '空输入被拒绝',
-            '',
+          final payload = _composeTerminalPayload(
+            text: text,
+            pressEnter: pressEnter,
+            controlKey: controlKey,
           );
-        }
+          if (payload.isEmpty) {
+            return (
+              const McpToolResult.error('text 与 control_key 不能同时为空'),
+              '空输入被拒绝',
+              '',
+            );
+          }
 
-        final risk = McpRiskAnalyzer.assessCommand(text);
-        final isCommandWrite = text.isNotEmpty && controlKey == null;
-        final inputState = isCommandWrite
-            ? gateway.inspectTerminalInput(sid)
-            : const McpTerminalInputState();
-        final hasInputConflict = isCommandWrite && inputState.hasPendingInput;
-        final desc = _describeTerminalWrite(
-          text: text,
-          pressEnter: pressEnter,
-          controlKey: controlKey,
-        );
-        final fullWriteDetail = _formatTerminalWriteDetail(
-          text: text,
-          pressEnter: pressEnter,
-          controlKey: controlKey,
-        );
-        final auth = await _authorizeWriteDetailed(
-          toolName: toolName,
-          sessionId: sid,
-          title: hasInputConflict ? '终端有未提交输入，等待确认' : '允许向终端写入输入？',
-          summary: desc,
-          detail: text.isNotEmpty ? text : desc,
-          risk: risk,
-          requireConfirmation: hasInputConflict,
-          pendingUserInput: hasInputConflict ? inputState.pendingInput : null,
-          canClearInput: isCommandWrite && !inputState.isAltBuffer,
-        );
-        if (auth.denial != null) {
+          final risk = McpRiskAnalyzer.assessCommand(text);
+          final isCommandWrite = text.isNotEmpty && controlKey == null;
+          final revision = gateway.findSession(sid)!.inputRevision;
+          final inputState = gateway.inspectTerminalInput(sid);
+          final hasInputConflict = inputState.hasPendingInput;
+          final desc = _describeTerminalWrite(
+            text: text,
+            pressEnter: pressEnter,
+            controlKey: controlKey,
+          );
+          final fullWriteDetail = _formatTerminalWriteDetail(
+            text: text,
+            pressEnter: pressEnter,
+            controlKey: controlKey,
+          );
+          final auth = await _authorizeWriteDetailed(
+            call: call,
+            toolName: toolName,
+            sessionId: sid,
+            title: hasInputConflict ? '终端有未提交输入，等待确认' : '允许向终端写入输入？',
+            summary: desc,
+            detail: fullWriteDetail,
+            risk: risk,
+            requireConfirmation: hasInputConflict,
+            pendingUserInput: hasInputConflict ? inputState.pendingInput : null,
+            canClearInput:
+                isCommandWrite && hasInputConflict && !inputState.isAltBuffer,
+          );
+          if (auth.denial != null) {
+            return (
+              McpToolResult.error(auth.denial!),
+              '已拒绝终端写入: $desc',
+              fullWriteDetail,
+            );
+          }
+
+          _requireAccess(call);
+          final latest = gateway.inspectTerminalInput(sid);
+          if (gateway.findSession(sid)!.inputRevision != revision ||
+              latest.pendingInput != inputState.pendingInput ||
+              latest.isAltBuffer != inputState.isAltBuffer) {
+            throw StateError('审批时终端输入已经改变，操作已取消');
+          }
+          var clearedExistingInput = false;
+          if (hasInputConflict) {
+            if (!auth.clearInput ||
+                !isCommandWrite ||
+                latest.clearLineSequence.isEmpty) {
+              throw StateError('请先处理未提交的输入，再发起请求');
+            }
+            gateway.writeTerminal(sid, latest.clearLineSequence);
+            final afterClear = gateway.findSession(sid)!.inputRevision;
+            for (var i = 0; i < 15; i++) {
+              await Future<void>.delayed(const Duration(milliseconds: 40));
+              _requireAccess(call);
+              final state = gateway.inspectTerminalInput(sid);
+              if (gateway.findSession(sid)!.inputRevision != afterClear ||
+                  state.isAltBuffer) {
+                break;
+              }
+              if (!state.hasPendingInput && state.atPrompt) {
+                clearedExistingInput = true;
+                break;
+              }
+              if (state.pendingInput != latest.pendingInput) break;
+            }
+            if (!clearedExistingInput) throw StateError('无法确认输入行已清空，已取消写入');
+          }
+          gateway.writeTerminal(sid, payload);
+          Map<String, dynamic>? snapshot;
+          if (waitMs > 0) {
+            await Future<void>.delayed(Duration(milliseconds: waitMs));
+            _requireAccess(call);
+            try {
+              snapshot = gateway
+                  .readTerminal(sid, mode: 'tail', maxLines: readLines)
+                  .toJson();
+            } catch (_) {}
+          }
           return (
-            McpToolResult.error(auth.denial!),
-            '已拒绝终端写入: $desc',
+            McpToolResult.ok({
+              'ok': true,
+              'session_id': sid,
+              'bytes_sent': utf8.encode(payload).length,
+              if (clearedExistingInput) 'cleared_existing_input': true,
+              'terminal': ?snapshot,
+            }),
+            clearedExistingInput ? '清空当前行并写入终端: $desc' : '写入终端: $desc',
             fullWriteDetail,
           );
+        } finally {
+          _writing.remove(sid);
         }
-
-        _requireUnlocked();
-        var clearedExistingInput = false;
-        if (auth.clearInput) {
-          final latestInput = gateway.inspectTerminalInput(sid);
-          if (!latestInput.isAltBuffer &&
-              latestInput.clearLineSequence.isNotEmpty) {
-            gateway.writeTerminal(sid, latestInput.clearLineSequence);
-            clearedExistingInput = true;
-            await Future<void>.delayed(const Duration(milliseconds: 40));
-            _requireUnlocked();
-          }
-        }
-        gateway.writeTerminal(sid, payload);
-        Map<String, dynamic>? snapshot;
-        if (waitMs > 0) {
-          await Future<void>.delayed(Duration(milliseconds: waitMs));
-          _requireUnlocked();
-          try {
-            snapshot = gateway
-                .readTerminal(sid, mode: 'tail', maxLines: readLines)
-                .toJson();
-          } catch (_) {}
-        }
-        return (
-          McpToolResult.ok({
-            'ok': true,
-            'session_id': sid,
-            'bytes_sent': utf8.encode(payload).length,
-            if (clearedExistingInput) 'cleared_existing_input': true,
-            'terminal': ?snapshot,
-          }),
-          clearedExistingInput ? '清空当前行并写入终端: $desc' : '写入终端: $desc',
-          fullWriteDetail,
-        );
-
       case 'exec_command':
         final sid = _requireString(args, 'session_id');
         final command = _requireString(args, 'command');
@@ -513,6 +935,7 @@ class McpService extends ChangeNotifier {
 
         final risk = McpRiskAnalyzer.assessCommand(command);
         final denial = await _authorizeWrite(
+          call: call,
           toolName: toolName,
           sessionId: sid,
           title: '允许在远程 SSH 执行命令？',
@@ -528,7 +951,7 @@ class McpService extends ChangeNotifier {
           );
         }
 
-        _requireUnlocked();
+        _requireAccess(call);
         final execRes = await gateway.execCommand(
           sid,
           command,
@@ -549,8 +972,12 @@ class McpService extends ChangeNotifier {
         );
 
       case 'list_hosts':
+        final allowedHosts = _visibleSessions(call)
+            .map((s) => s.hostId)
+            .toSet();
         final hosts = gateway
             .listHosts()
+            .where((h) => call.access.hosts || allowedHosts.contains(h.id))
             .map((h) => h.toJson())
             .toList(growable: false);
         return (
@@ -560,18 +987,21 @@ class McpService extends ChangeNotifier {
         );
 
       case 'connect_host':
+        if (!call.access.hosts) throw StateError('请先在设置中允许查询和连接已保存主机');
         final hostId = _requireString(args, 'host_id');
         final waitTimeout = (_optInt(args, 'wait_timeout_secs') ?? 15).clamp(
           2,
           60,
         );
-        final host = gateway.listHosts().where(
-          (h) => h.id == hostId || h.name == hostId,
-        ).firstOrNull;
+        final host = gateway
+            .listHosts()
+            .where((h) => h.id == hostId || h.name == hostId)
+            .firstOrNull;
         final hostDesc = host != null
             ? '${host.name} (${host.username}@${host.host}:${host.port})'
             : hostId;
         final denial = await _authorizeWrite(
+          call: call,
           toolName: toolName,
           sessionId: null,
           title: '允许连接已保存主机？',
@@ -586,15 +1016,25 @@ class McpService extends ChangeNotifier {
             '目标主机: $hostDesc',
           );
         }
-        _requireUnlocked();
+        _requireAccess(call);
+        if (host == null ||
+            !gateway.listHosts().any(
+              (h) =>
+                  h.id == host.id &&
+                  h.host == host.host &&
+                  h.port == host.port &&
+                  h.username == host.username,
+            )) {
+          throw StateError('目标主机已变更，取消连接');
+        }
         final session = await gateway.connectHost(
-          hostId,
+          host.id,
           waitTimeoutSecs: waitTimeout,
         );
         return (
           McpToolResult.ok(
             session.toJson(
-              trustedForAutoApprove: _trustedSessionIds.contains(session.id),
+              trustedForAutoApprove: _trusted(call.client, session.id),
             ),
           ),
           '连接主机 $hostDesc -> ${session.phase}',
@@ -602,6 +1042,7 @@ class McpService extends ChangeNotifier {
         );
 
       case 'list_local_shells':
+        if (!call.access.local) throw StateError('本地终端请求已禁用');
         final shells = gateway
             .listLocalShells()
             .map(
@@ -620,6 +1061,7 @@ class McpService extends ChangeNotifier {
         );
 
       case 'open_local_terminal':
+        if (!call.access.local) throw StateError('请先在设置中开启本地终端请求');
         final shellId = _optString(args, 'shell_id');
         final cwd = _optString(args, 'cwd') ?? '';
         final label = (shellId != null && shellId.isNotEmpty)
@@ -627,6 +1069,7 @@ class McpService extends ChangeNotifier {
             : '默认本地终端';
         final localDetail = 'Shell: $label\n目录: ${cwd.isEmpty ? "默认" : cwd}';
         final denial = await _authorizeWrite(
+          call: call,
           toolName: toolName,
           sessionId: null,
           title: '允许打开本地终端？',
@@ -641,7 +1084,7 @@ class McpService extends ChangeNotifier {
             localDetail,
           );
         }
-        _requireUnlocked();
+        _requireAccess(call);
         final session = await gateway.openLocalTerminal(
           shellId: shellId,
           cwd: cwd,
@@ -649,7 +1092,7 @@ class McpService extends ChangeNotifier {
         return (
           McpToolResult.ok(
             session.toJson(
-              trustedForAutoApprove: _trustedSessionIds.contains(session.id),
+              trustedForAutoApprove: _trusted(call.client, session.id),
             ),
           ),
           '打开本地终端: ${session.title}',
@@ -658,8 +1101,9 @@ class McpService extends ChangeNotifier {
 
       case 'sftp_list_dir':
         final sid = _requireString(args, 'session_id');
-        final path = _optString(args, 'path') ?? '';
+        final path = _sharedPath(call, _optString(args, 'path') ?? '');
         final listing = await gateway.sftpListDir(sid, path: path);
+        if (listing.currentPath != path) throw StateError('实际目录与申请路径不符');
         return (
           McpToolResult.ok({
             'session_id': sid,
@@ -683,10 +1127,11 @@ class McpService extends ChangeNotifier {
 
       case 'sftp_read_file':
         final sid = _requireString(args, 'session_id');
-        final path = _requireString(args, 'path');
+        final path = _sharedPath(call, _requireString(args, 'path'));
         final maxBytes = (_optInt(args, 'max_bytes') ?? _config.maxOutputBytes)
             .clamp(1024, 2 * 1024 * 1024);
         final file = await gateway.sftpReadFile(sid, path, maxBytes: maxBytes);
+        if (file.path != path) throw StateError('实际文件与申请路径不符');
         return (
           McpToolResult.ok({
             'session_id': sid,
@@ -702,7 +1147,7 @@ class McpService extends ChangeNotifier {
 
       case 'sftp_write_file':
         final sid = _requireString(args, 'session_id');
-        final path = _requireString(args, 'path');
+        final path = _sharedPath(call, _requireString(args, 'path'));
         final content = args['content'];
         if (content is! String) {
           return (
@@ -714,15 +1159,21 @@ class McpService extends ChangeNotifier {
         final createParents = args['create_parents'] == true;
         final risk = McpRiskAnalyzer.assessWritePath(path);
         final byteCount = utf8.encode(content).length;
-        final auditWriteDetail =
-            '目标路径: $path\n大小: $byteCount 字节${createParents ? "\n自动创建父目录: 是" : ""}\n--- 写入内容 ---\n${_truncate(content, 8000)}';
+        if (byteCount > 256 * 1024) throw StateError('MCP 文件写入超过 256 KiB 审批上限');
+        if (_config.policy == McpAccessPolicy.readOnly) {
+          throw StateError('仅只读模式已禁止写入');
+        }
+        final previous = await _originalText(call, path, createParents);
+        _requireAccess(call);
+        final auditWriteDetail = 'SFTP 写入 $byteCount 字节';
         final denial = await _authorizeWrite(
+          call: call,
           toolName: toolName,
           sessionId: sid,
           title: '允许通过 SFTP 写入远程文件？',
           summary: '写入 $path ($byteCount 字节)',
           detail:
-              '目标路径: $path\n大小: $byteCount 字节\n--- 内容预览 ---\n${_truncate(content, 400)}',
+              '目标路径: $path\n大小: $byteCount 字节\n创建父目录: $createParents\n--- 变更预览 ---\n${_fileChanges(previous, content)}',
           risk: risk,
         );
         if (denial != null) {
@@ -732,7 +1183,11 @@ class McpService extends ChangeNotifier {
             auditWriteDetail,
           );
         }
-        _requireUnlocked();
+        _requireAccess(call);
+        if (await _originalText(call, path, createParents) != previous) {
+          throw StateError('审批期间远端文件已改变，已取消写入');
+        }
+        _requireAccess(call);
         final written = await gateway.sftpWriteFile(
           sid,
           path,
@@ -761,8 +1216,22 @@ class McpService extends ChangeNotifier {
 
   static const _lockedError = 'Nexus SSH 当前处于锁定状态，请先在应用内解锁后再调用 MCP 工具。';
 
-  void _requireUnlocked() {
+  void _requireAccess(_McpCall call) {
     if (gateway.isAppLocked) throw StateError(_lockedError);
+    if (_disposed ||
+        call.source.name == _revoking ||
+        _clients[call.source.name] != call.access ||
+        call.epoch != _epoch ||
+        (call.client != null && !_httpServer.hasClient(call.client!)) ||
+        (_dataDir.isNotEmpty && !isRunning)) {
+      throw StateError('MCP 授权已失效，请重新申请');
+    }
+    if (call.sid case final sid?) {
+      final session = gateway.findSession(sid);
+      if (!call.access.sharesSession(session) || session!.sensitive) {
+        throw StateError('此连接未共享或正在验证身份');
+      }
+    }
   }
 
   void rejectPendingApprovals() {
@@ -774,6 +1243,7 @@ class McpService extends ChangeNotifier {
   /// Enforces [McpAccessPolicy] and [McpRiskAnalyzer].
   /// Returns `null` when allowed, or a user-facing denial reason string.
   Future<String?> _authorizeWrite({
+    required _McpCall call,
     required String toolName,
     required String? sessionId,
     required String title,
@@ -782,6 +1252,7 @@ class McpService extends ChangeNotifier {
     required McpRiskAssessment risk,
   }) async {
     final res = await _authorizeWriteDetailed(
+      call: call,
       toolName: toolName,
       sessionId: sessionId,
       title: title,
@@ -795,6 +1266,7 @@ class McpService extends ChangeNotifier {
   /// Extended authorization flow supporting non-blocking input-conflict pauses
   /// and optional shell line-clearing before writing MCP input.
   Future<({String? denial, bool clearInput})> _authorizeWriteDetailed({
+    required _McpCall call,
     required String toolName,
     required String? sessionId,
     required String title,
@@ -813,20 +1285,19 @@ class McpService extends ChangeNotifier {
       );
     }
 
-    // High-risk actions and active user input conflicts ALWAYS require explicit confirmation!
-    final autoApprovedByPolicy =
-        _config.policy == McpAccessPolicy.sessionAutoApprove &&
-        !risk.isHighRisk;
-    final autoApprovedBySession =
+    final canTrustExec =
+        toolName == 'exec_command' &&
         sessionId != null &&
-        _trustedSessionIds.contains(sessionId) &&
-        !risk.isHighRisk;
-    final alreadyAutoApproved = autoApprovedByPolicy || autoApprovedBySession;
-
+        call.client != null &&
+        !risk.isHighRisk &&
+        _config.policy == McpAccessPolicy.sessionAutoApprove;
+    final alreadyAutoApproved =
+        canTrustExec && _trusted(call.client, sessionId);
     if (alreadyAutoApproved && !requireConfirmation) {
+      call.authorization = '限时授权';
       return (denial: null, clearInput: false);
     }
-
+    call.authorization = '逐次确认';
     final sessionInfo = sessionId != null
         ? gateway.findSession(sessionId)
         : null;
@@ -835,10 +1306,13 @@ class McpService extends ChangeNotifier {
     _approvalSeq += 1;
     final req = McpApprovalRequest(
       id: 'mcp_req_${now.millisecondsSinceEpoch}_$_approvalSeq',
+      clientName: call.source.name,
       toolName: toolName,
       title: title,
       summary: summary,
-      detail: detail,
+      detail:
+          '${call.label} · ${sessionInfo?.addressLabel ?? toolName}\n$detail',
+      canTrustExec: canTrustExec,
       sessionId: sessionId,
       sessionTitle: sessionInfo?.title,
       isHighRisk: risk.isHighRisk,
@@ -896,6 +1370,19 @@ class McpService extends ChangeNotifier {
         case McpApprovalDecision.allowOnceAndClearInput:
         case McpApprovalDecision.allowSession:
           break;
+      }
+      _requireAccess(call);
+      if (decision == McpApprovalDecision.allowSession && canTrustExec) {
+        _grants[(client: call.client!, sid: sessionId)] = DateTime.now().add(
+          const Duration(minutes: 5),
+        );
+        if (_expiryTimer?.isActive != true) {
+          _expiryTimer = Timer.periodic(
+            const Duration(seconds: 10),
+            (_) => _expireGrants(),
+          );
+        }
+        _safeNotify();
       }
       return (
         denial: null,
@@ -963,6 +1450,7 @@ class McpService extends ChangeNotifier {
     required bool pressEnter,
     String? controlKey,
   }) {
+    if (text.isNotEmpty) text = jsonEncode(text);
     if (text.isNotEmpty && controlKey == null) {
       return pressEnter ? '$text\n[Enter]' : text;
     }
@@ -1002,17 +1490,8 @@ class McpService extends ChangeNotifier {
     return '${value.substring(0, maxLen)}…';
   }
 
-  void _pruneClosedTrustedSessions() {
-    if (_trustedSessionIds.isEmpty) return;
-    final openIds = gateway.listSessions().map((s) => s.id).toSet();
-    final before = _trustedSessionIds.length;
-    _trustedSessionIds.removeWhere((id) => !openIds.contains(id));
-    if (_trustedSessionIds.length != before) {
-      _safeNotify();
-    }
-  }
-
   void _appendAudit({
+    required _McpCall call,
     required String toolName,
     required String summary,
     required bool ok,
@@ -1031,11 +1510,11 @@ class McpService extends ChangeNotifier {
         toolName: toolName,
         sessionId: sessionId,
         sessionTitle: sessionTitle,
-        summary: summary,
-        detail: detail,
+        summary: '${call.label} · ${call.authorization}',
+        detail: '工具 $toolName · 耗时 ${durationMs}ms · 已隐藏请求内容',
         ok: ok,
         durationMs: durationMs,
-        errorMessage: errorMessage,
+        errorMessage: ok ? null : '请求未完成',
       ),
     );
     if (_auditLog.length > 100) {
@@ -1074,7 +1553,7 @@ class McpService extends ChangeNotifier {
     }
   }
 
-  void _saveConfig() {
+  void _saveConfig({bool requireSuccess = false}) {
     final file = _configFile;
     if (file == null) return;
     try {
@@ -1082,7 +1561,9 @@ class McpService extends ChangeNotifier {
         file.parent.createSync(recursive: true);
       }
       file.writeAsStringSync(jsonEncode(_config.toJson()));
-    } catch (_) {}
+    } catch (_) {
+      if (requireSuccess) rethrow;
+    }
   }
 
   void _safeNotify() {
@@ -1094,7 +1575,9 @@ class McpService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _rejectAllPendingApprovals();
+    _lifecycle++;
+    _invalidate(dropShares: true);
+    _expiryTimer?.cancel();
     _approvalNotifier.dispose();
     unawaited(_httpServer.stop());
     super.dispose();

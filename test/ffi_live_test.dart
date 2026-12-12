@@ -1,12 +1,14 @@
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/rust/ssh_bridge.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 
 void main() {
+  FlutterSecureStorage.setMockInitialValues({});
   test(
     'AppController + Rust FFI roundtrips encrypted host store, snippets, and quick-connect parser',
     () async {

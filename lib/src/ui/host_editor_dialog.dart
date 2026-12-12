@@ -100,8 +100,19 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
   bool get _isEditingExisting =>
       widget.initialProfile != null && widget.initialProfile!.id.isNotEmpty;
 
+  bool get _sameTarget {
+    final old = widget.initialProfile;
+    return old != null &&
+        old.host.toLowerCase() == _hostCtrl.text.trim().toLowerCase() &&
+        old.port == int.tryParse(_portCtrl.text.trim()) &&
+        old.username == _userCtrl.text.trim() &&
+        old.authMethod == _authMethod;
+  }
+
   bool get _hasSavedPassword =>
-      _isEditingExisting && (widget.initialProfile?.hasStoredPassword ?? false);
+      _isEditingExisting &&
+      _sameTarget &&
+      (widget.initialProfile?.hasStoredPassword ?? false);
 
   @override
   void initState() {
@@ -136,6 +147,9 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     _keepSavedPassphrase =
         _isEditingExisting && (prof?.hasStoredPassphrase ?? false);
 
+    for (final field in [_hostCtrl, _portCtrl, _userCtrl]) {
+      field.addListener(_targetChanged);
+    }
     _loadLocalSshKeys();
     if (!_keepSavedPrivateKey && _hasAnyKeySource) {
       _refreshKeyInspection();
@@ -265,6 +279,19 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
     super.dispose();
   }
 
+  void _targetChanged() {
+    if (!_isEditingExisting) return;
+    setState(() {
+      _testResult = null;
+      if (!_sameTarget && _keepSavedPrivateKey) {
+        _privateKeyPath = '';
+        _privateKeyLabel = '';
+        _keepSavedPrivateKey = false;
+      }
+      if (!_sameTarget) _keepSavedPassphrase = false;
+    });
+  }
+
   HostProfile _buildDraftProfile() {
     final port = int.tryParse(_portCtrl.text.trim()) ?? 22;
     final host = _hostCtrl.text.trim();
@@ -352,17 +379,15 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
         draft = await widget.controller.saveHost(draft);
       } catch (e) {
         if (!mounted) return;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('保存失败: $e')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存失败: $e')));
         return;
       }
     }
 
     if (!mounted) return;
-    Navigator.of(
-      context,
-    ).pop(HostEditorResult(profile: draft, connectNow: connectNow));
+    Navigator.of(context)
+        .pop(HostEditorResult(profile: draft, connectNow: connectNow));
   }
 
   @override
@@ -503,6 +528,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                     value: _authMethod,
                     onChanged: (m) => setState(() {
                       _authMethod = m;
+                      _targetChanged();
                       _keySelectError = null;
                     }),
                   ),
@@ -555,6 +581,13 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                       showDivider: false,
                       child: TextFormField(
                         controller: _passwordCtrl,
+                        validator: (value) =>
+                            _isEditingExisting &&
+                                !_sameTarget &&
+                                widget.initialProfile!.hasStoredPassword &&
+                                (value ?? '').isEmpty
+                            ? '连接目标已更改，请重新输入密码'
+                            : null,
                         obscureText: _obscurePassword,
                         autofocus: widget.isQuickConnect,
                         onChanged: (_) => setState(() {}),
@@ -750,10 +783,11 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
                     vertical: 10,
                   ),
                   decoration: BoxDecoration(
-                    color: (_testResult!.ok
-                            ? NexusColors.emerald
-                            : NexusColors.rose)
-                        .withValues(alpha: 0.12),
+                    color:
+                        (_testResult!.ok
+                                ? NexusColors.emerald
+                                : NexusColors.rose)
+                            .withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Row(

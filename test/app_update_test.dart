@@ -72,6 +72,18 @@ class _MirrorHttpClient implements HttpClient {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+// This loopback fixture uses an ephemeral port, so its unsigned JSON only
+// exercises transport. The mirror fixture below uses a real Ed25519 signature.
+class _LoopbackUpdateService extends AppUpdateService {
+  _LoopbackUpdateService({
+    required super.manifestUrl,
+    required super.tempDirProvider,
+  });
+  @override
+  UpdateManifest verifyManifest(Map<String, dynamic> envelope) =>
+      UpdateManifest.fromJson(envelope);
+}
+
 class _FakeUpdateService extends AppUpdateService {
   _FakeUpdateService(this.manifest);
 
@@ -186,7 +198,12 @@ void main() {
       final tempDir = Directory.systemTemp.createTempSync('nexus_ps_parse_');
       try {
         final psFile = File('${tempDir.path}\\test_updater.ps1');
-        psFile.writeAsBytesSync(<int>[0xEF, 0xBB, 0xBF, ...utf8.encode(script)]);
+        psFile.writeAsBytesSync(<int>[
+          0xEF,
+          0xBB,
+          0xBF,
+          ...utf8.encode(script),
+        ]);
         final result = Process.runSync('powershell.exe', [
           '-NoProfile',
           '-NonInteractive',
@@ -215,7 +232,8 @@ void main() {
       await AppUpdateService.ensureInstallDirWritable(tempDir.path);
       expect(tempDir.listSync(), isEmpty);
 
-      final missingDir = '${tempDir.path}${Platform.pathSeparator}nonexistent_dir';
+      final missingDir =
+          '${tempDir.path}${Platform.pathSeparator}nonexistent_dir';
       await expectLater(
         AppUpdateService.ensureInstallDirWritable(missingDir),
         throwsA(
@@ -233,121 +251,134 @@ void main() {
     }
   });
 
-  test(
-    'AppUpdateService fetches manifest, verifies SHA-256, and rejects tampered downloads',
-    () async {
-      await HttpOverrides.runWithHttpOverrides(() async {
-        final tempDir = await Directory.systemTemp.createTemp('nexus_upd_test_');
-        final payloadBytes = utf8.encode(
-          'nexus-ssh-release-binary-payload-v1.2.0',
-        );
-        final validSha = sha256.convert(payloadBytes).toString();
-        var tamperDownload = false;
+  test('AppUpdateService fetches manifest, verifies SHA-256, and rejects tampered downloads', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final tempDir = await Directory.systemTemp.createTemp('nexus_upd_test_');
+      final payloadBytes = utf8.encode(
+        'nexus-ssh-release-binary-payload-v1.2.0',
+      );
+      final validSha = sha256.convert(payloadBytes).toString();
+      var tamperDownload = false;
 
-        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-        final baseUrl = 'http://127.0.0.1:${server.port}';
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
 
-        server.listen((HttpRequest req) async {
-          if (req.uri.path == '/latest.json') {
-            req.response.headers.contentType = ContentType.json;
-            req.response.write(
-              jsonEncode({
-                'schemaVersion': 1,
-                'version': '1.2.0',
-                'buildNumber': 5,
-                'tag': 'v1.2.0',
-                'publishedAt': '2026-11-26T12:00:00Z',
-                'releaseUrl':
-                    'https://github.com/mox1206/NexusSSH/releases/tag/v1.2.0',
-                'notes': '- Auto update support\n- Faster SFTP',
-                'platforms': {
-                  'windows-x64': {
-                    'fileName': 'nexus_ssh-1.2.0-windows-x64.zip',
-                    'url': '$baseUrl/nexus_ssh-1.2.0-windows-x64.zip',
-                    'sha256': validSha,
-                    'size': payloadBytes.length,
-                    'kind': 'zip',
-                  },
-                  'linux-x64': {
-                    'fileName': 'nexus_ssh-1.2.0-linux-x64.tar.gz',
-                    'url': '$baseUrl/nexus_ssh-1.2.0-linux-x64.tar.gz',
-                    'sha256': validSha,
-                    'size': payloadBytes.length,
-                    'kind': 'tar.gz',
-                  },
-                  'macos-universal': {
-                    'fileName': 'nexus_ssh-1.2.0-macos-universal.zip',
-                    'url': '$baseUrl/nexus_ssh-1.2.0-macos-universal.zip',
-                    'sha256': validSha,
-                    'size': payloadBytes.length,
-                    'kind': 'zip',
-                  },
+      server.listen((HttpRequest req) async {
+        if (req.uri.path == '/latest.json') {
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            jsonEncode({
+              'schemaVersion': 1,
+              'version': '1.2.0',
+              'buildNumber': 5,
+              'tag': 'v1.2.0',
+              'publishedAt': '2026-11-26T12:00:00Z',
+              'releaseUrl':
+                  'https://github.com/mox1206/NexusSSH/releases/tag/v1.2.0',
+              'notes': '- Auto update support\n- Faster SFTP',
+              'platforms': {
+                'windows-x64': {
+                  'fileName': 'nexus_ssh-1.2.0-windows-x64.zip',
+                  'url': '$baseUrl/nexus_ssh-1.2.0-windows-x64.zip',
+                  'sha256': validSha,
+                  'size': payloadBytes.length,
+                  'kind': 'zip',
                 },
-              }),
-            );
-            await req.response.close();
-            return;
-          }
-          if (req.uri.path.endsWith('.zip') ||
-              req.uri.path.endsWith('.tar.gz')) {
-            final body = tamperDownload
-                ? (List<int>.of(payloadBytes)..[0] = 0)
-                : payloadBytes;
-            req.response.headers.contentLength = body.length;
-            req.response.add(body);
-            await req.response.close();
-            return;
-          }
-          req.response.statusCode = HttpStatus.notFound;
+                'linux-x64': {
+                  'fileName': 'nexus_ssh-1.2.0-linux-x64.tar.gz',
+                  'url': '$baseUrl/nexus_ssh-1.2.0-linux-x64.tar.gz',
+                  'sha256': validSha,
+                  'size': payloadBytes.length,
+                  'kind': 'tar.gz',
+                },
+                'macos-universal': {
+                  'fileName': 'nexus_ssh-1.2.0-macos-universal.zip',
+                  'url': '$baseUrl/nexus_ssh-1.2.0-macos-universal.zip',
+                  'sha256': validSha,
+                  'size': payloadBytes.length,
+                  'kind': 'zip',
+                },
+              },
+            }),
+          );
           await req.response.close();
-        });
-
-        try {
-          final service = AppUpdateService(
-            manifestUrl: '$baseUrl/latest.json',
-            tempDirProvider: () async => tempDir,
-          );
-
-          final manifest = await service.fetchLatestManifest();
-          expect(manifest.version, equals('1.2.0'));
-          expect(manifest.buildNumber, equals(5));
-          expect(manifest.platforms.length, equals(3));
-
-          final asset = await service.selectAssetForCurrentPlatform(manifest);
-          expect(asset, isNotNull);
-
-          // 1. Tampered payload must be rejected and cleaned up
-          tamperDownload = true;
-          await expectLater(
-            service.downloadAndVerifyAsset(asset!),
-            throwsA(isA<StateError>()),
-          );
-
-          // 2. Valid payload downloads, verifies SHA-256, and persists in cache dir
-          tamperDownload = false;
-          var verifiedCalled = false;
-          final savedPath = await service.downloadAndVerifyAsset(
-            asset,
-            onVerifying: () => verifiedCalled = true,
-          );
-          expect(verifiedCalled, isTrue);
-          expect(File(savedPath).existsSync(), isTrue);
-          expect(await File(savedPath).readAsBytes(), equals(payloadBytes));
-          await service.verifyDownloadedAsset(savedPath, asset);
-          await File(savedPath).writeAsString('changed');
-          await expectLater(
-            service.verifyDownloadedAsset(savedPath, asset),
-            throwsStateError,
-          );
-        } finally {
-          await server.close(force: true);
-          if (tempDir.existsSync()) {
-            await tempDir.delete(recursive: true);
-          }
+          return;
         }
-      }, _DirectHttpOverrides());
-    },
-  );
+        if (req.uri.path.endsWith('.zip') || req.uri.path.endsWith('.tar.gz')) {
+          final body = tamperDownload
+              ? (List<int>.of(payloadBytes)..[0] = 0)
+              : payloadBytes;
+          req.response.headers.contentLength = body.length;
+          req.response.add(body);
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      try {
+        final service = _LoopbackUpdateService(
+          manifestUrl: '$baseUrl/latest.json',
+          tempDirProvider: () async => tempDir,
+        );
+
+        final manifest = await service.fetchLatestManifest();
+        expect(manifest.version, equals('1.2.0'));
+        expect(manifest.buildNumber, equals(5));
+        expect(manifest.platforms.length, equals(3));
+
+        final asset = await service.selectAssetForCurrentPlatform(manifest);
+        expect(asset, isNotNull);
+
+        // 1. Tampered payload must be rejected and cleaned up
+        tamperDownload = true;
+        await expectLater(
+          service.downloadAndVerifyAsset(asset!),
+          throwsA(isA<StateError>()),
+        );
+
+        // 2. Valid payload downloads, verifies SHA-256, and persists in cache dir
+        tamperDownload = false;
+        var verifiedCalled = false;
+        final savedPath = await service.downloadAndVerifyAsset(
+          asset,
+          onVerifying: () => verifiedCalled = true,
+        );
+        expect(verifiedCalled, isTrue);
+        expect(File(savedPath).existsSync(), isTrue);
+        expect(await File(savedPath).readAsBytes(), equals(payloadBytes));
+        await service.verifyDownloadedAsset(savedPath, asset);
+        await File(savedPath).writeAsString('changed');
+        await expectLater(
+          service.verifyDownloadedAsset(savedPath, asset),
+          throwsStateError,
+        );
+      } finally {
+        await server.close(force: true);
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      }
+    }, _DirectHttpOverrides());
+  });
+
+  test('update verification rejects missing or modified signed data', () {
+    final service = AppUpdateService(
+      publicKey: 'PF4cX6KoRxup8MLgY16XeohJ4p0YUZ59bTkmQ8UtIyU=',
+    );
+    expect(
+      () => service.verifyManifest({'version': '2.0.0'}),
+      throwsFormatException,
+    );
+    expect(
+      () => service.verifyManifest({
+        'signedPayload': base64Encode(utf8.encode('{"version":"9.9.8"}')),
+        'signature': 'Fzx3m4QSrHjoUQ2AQOVq3YZON0AbfVqf5IhPBx3EDoLKHpAvH04dtteoeBSy+Jp/5s5N/mAIuF2r7BXvgKN3AQ==',
+      }),
+      throwsFormatException,
+    );
+  });
 
   test('Checks and downloads from the mirror with GitHub unreachable', () async {
     await HttpOverrides.runWithHttpOverrides(() async {
@@ -361,6 +392,7 @@ void main() {
       final tempDir = await Directory.systemTemp.createTemp('nexus_mirror_');
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final service = AppUpdateService(
+        publicKey: 'PF4cX6KoRxup8MLgY16XeohJ4p0YUZ59bTkmQ8UtIyU=', // ephemeral test key, public half only
         httpClientFactory: () => _MirrorHttpClient(
           Uri(scheme: 'http', host: '127.0.0.1', port: server.port),
           requests,
@@ -375,26 +407,29 @@ void main() {
         switch (request.uri.path) {
           case '/$manifestUrl':
             request.response.headers.contentType = ContentType.json;
-            request.response.write(
-              jsonEncode({
-                'version': '9.9.9',
-                'platforms': {
-                  for (final platform in [
-                    'windows-x64',
-                    'linux-x64',
-                    'macos-universal',
-                    'android-arm64-v8a',
-                  ])
-                    platform: {
-                      'fileName': fileName,
-                      'url': assetUrl,
-                      'size': payload.length,
-                      'sha256': sha256.convert(payload).toString(),
-                      'kind': 'zip',
-                    },
-                },
-              }),
-            );
+            final body = jsonEncode({
+              'version': '9.9.9',
+              'platforms': {
+                for (final platform in [
+                  'windows-x64',
+                  'linux-x64',
+                  'macos-universal',
+                  'android-arm64-v8a',
+                ])
+                  platform: {
+                    'fileName': fileName,
+                    'url': assetUrl,
+                    'size': payload.length,
+                    'sha256': sha256.convert(payload).toString(),
+                    'kind': 'zip',
+                  },
+              },
+            });
+            final envelope = {
+              'signedPayload': base64Encode(utf8.encode(body)),
+              'signature': 'Fzx3m4QSrHjoUQ2AQOVq3YZON0AbfVqf5IhPBx3EDoLKHpAvH04dtteoeBSy+Jp/5s5N/mAIuF2r7BXvgKN3AQ==',
+            };
+            request.response.write(jsonEncode(envelope));
           case '/$assetUrl':
             request.response.add(payload);
           default:

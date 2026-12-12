@@ -178,9 +178,7 @@ class DesktopMcpApprovalNotifier implements McpApprovalNotifier {
         request.sessionTitle!,
       if (pendingCount > 1) '共 $pendingCount 条待确认',
     ].join(' · ');
-    final summary = request.summary.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (summary.isEmpty) return header;
-    return '$header\n$summary';
+    return header;
   }
 
   @override

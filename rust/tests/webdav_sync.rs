@@ -225,7 +225,9 @@ fn webdav_encrypted_bidirectional_merge_and_tombstone_sync() {
 
     // 5. Weak/missing ETag servers still support bidirectional merge, and manual quick-sync
     // (config: None, background: false) works without encryption while background sync is blocked.
-    let weak_listener = ssh::runtime().block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let weak_listener = ssh::runtime()
+        .block_on(TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
     let weak_port = weak_listener.local_addr().unwrap().port();
     let weak_files: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let weak_files_srv = Arc::clone(&weak_files);
@@ -314,10 +316,17 @@ fn webdav_encrypted_bidirectional_merge_and_tombstone_sync() {
         auto_sync: true,
         ..Default::default()
     };
-    store::save_webdav_config(plain_cfg).unwrap();
+    store::save_webdav_config(plain_cfg.clone()).unwrap();
     // Background unencrypted upload is rejected
     assert!(webdav::sync_blocking_with_options(None, SyncMode::Merge, true).is_err());
-    // Manual quick-sync (config: None, background: false) succeeds, including second merge with weak ETag
+    assert!(webdav::sync_blocking_with_options(None, SyncMode::Merge, false).is_err());
+    // The same server can still merge encrypted snapshots with a weak ETag.
+    store::save_webdav_config(WebDavConfig {
+        encryption_password: "test-only-encryption".into(),
+        clear_encryption_password: false,
+        ..plain_cfg
+    })
+    .unwrap();
     webdav::sync_blocking_with_options(None, SyncMode::Merge, false).unwrap();
     webdav::sync_blocking_with_options(None, SyncMode::Merge, false).unwrap();
 

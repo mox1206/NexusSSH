@@ -4,12 +4,36 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import os
 import datetime as dt
 import hashlib
 import json
 import pathlib
 import re
 import sys
+
+
+def sign_manifest(manifest: dict) -> dict:
+    """Keep the original fields for older clients. New clients only trust the signed bytes."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    try:
+        key = Ed25519PrivateKey.from_private_bytes(
+            base64.b64decode(os.environ["NEXUS_UPDATE_SIGNING_KEY"], validate=True)
+        )
+        pinned = base64.b64decode(os.environ["NEXUS_UPDATE_PUBLIC_KEY"], validate=True)
+    except (KeyError, ValueError) as error:
+        raise SystemExit("Missing or invalid Ed25519 release signing configuration") from error
+    if key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw) != pinned:
+        raise SystemExit("Release signing key does not match the pinned public key")
+    payload = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return {
+        **manifest,
+        "signedPayload": base64.b64encode(payload).decode("ascii"),
+        "signature": base64.b64encode(key.sign(payload)).decode("ascii"),
+    }
 
 
 PUBSPEC_VERSION_RE = re.compile(
@@ -144,7 +168,7 @@ def main() -> int:
     checksums_path = args.output_dir / "SHA256SUMS.txt"
 
     manifest_path.write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(sign_manifest(manifest), indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     checksums_path.write_text(

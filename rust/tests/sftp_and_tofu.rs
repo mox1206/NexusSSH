@@ -230,6 +230,9 @@ impl russh_sftp::server::Handler for LoopbackSftpHandler {
         let from = MemFs::norm(&oldpath);
         let to = MemFs::norm(&newpath);
         let mut guard = self.fs.lock().unwrap();
+        if to == "/readme.txt" && guard.nodes.contains_key(&to) {
+            return Err(StatusCode::Failure);
+        }
         let node = guard.nodes.remove(&from).ok_or(StatusCode::NoSuchFile)?;
         guard.nodes.insert(to, node);
         Ok(Self::ok_status(id))
@@ -627,14 +630,13 @@ fn interactive_tofu_sftp_operations_and_server_telemetry() {
     assert!(!readme.truncated);
     assert!(!readme.is_binary);
 
-    // Overwriting an existing file must succeed even on SFTP v3 servers without posix-rename
-    let overwritten =
-        sftp::write_file_text_blocking("sftp_sess", "/readme.txt", "updated text", false)
-            .expect("overwrite /readme.txt");
-    assert_eq!(overwritten, "updated text".len() as u64);
-    let updated =
-        sftp::read_file_text_blocking("sftp_sess", "/readme.txt", 4096).expect("read updated");
-    assert_eq!(updated.content, "updated text");
+    // A strict v3 server refusing replacement must leave the original intact.
+    let before = sftp::read_file_text_blocking("sftp_sess", "/readme.txt", 4096).unwrap();
+    assert!(
+        sftp::write_file_text_blocking("sftp_sess", "/readme.txt", "updated text", false).is_err()
+    );
+    let after = sftp::read_file_text_blocking("sftp_sess", "/readme.txt", 4096).unwrap();
+    assert_eq!(after.content, before.content);
 
     let written = sftp::write_file_text_blocking(
         "sftp_sess",

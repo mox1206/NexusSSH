@@ -128,13 +128,13 @@ pub fn respond_host_key_prompt(
         return Ok(false);
     };
     if accept && persist {
-        let _ = store::trust_known_host(
+        store::trust_known_host(
             &decision.host,
             decision.port,
             &decision.algorithm,
             &decision.fingerprint,
             &decision.public_key_openssh,
-        );
+        )?;
     }
     let _ = decision.responder.send(accept);
     Ok(true)
@@ -827,6 +827,118 @@ async fn establish_authenticated_chain(
     })
 }
 
+type AuthReplies = Option<Vec<String>>;
+type PendingAuth = Mutex<HashMap<String, oneshot::Sender<AuthReplies>>>;
+
+fn pending_auth() -> &'static PendingAuth {
+    static REQUESTS: OnceLock<PendingAuth> = OnceLock::new();
+    REQUESTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Also runs when the connect future is dropped by disconnect or reconnect.
+struct AuthRequest(String);
+impl Drop for AuthRequest {
+    fn drop(&mut self) {
+        if let Ok(mut requests) = pending_auth().lock() {
+            requests.remove(&self.0);
+        }
+    }
+}
+
+pub fn answer_auth_request(id: &str, replies: AuthReplies) -> bool {
+    pending_auth()
+        .lock()
+        .ok()
+        .and_then(|mut requests| requests.remove(id))
+        .is_some_and(|tx| tx.send(replies).is_ok())
+}
+
+fn password_only(prompts: &[client::Prompt]) -> bool {
+    matches!(prompts, [p] if !p.echo && matches!(
+        p.prompt.trim().trim_end_matches([':', '：']).trim().to_ascii_lowercase().as_str(),
+        "password" | "密码" | "登录密码"))
+}
+
+async fn keyboard_auth(
+    handle: &mut client::Handle<ClientHandler>,
+    profile: &HostProfile,
+    session_id: Option<&str>,
+    allow_password: bool,
+) -> Result<String, String> {
+    let mut reply = handle
+        .authenticate_keyboard_interactive_start(&profile.username, None::<String>)
+        .await
+        .map_err(|_| "服务器未接受交互认证")?;
+    for round in 0..=8 {
+        match reply {
+            KeyboardInteractiveAuthResponse::Success => return Ok("keyboard-interactive".into()),
+            KeyboardInteractiveAuthResponse::Failure { .. } => break,
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                instructions,
+                prompts,
+                ..
+            } => {
+                if round == 8 || prompts.len() > 12 {
+                    return Err("SSH 交互认证请求超出限制".into());
+                }
+                let answers = if prompts.is_empty() {
+                    if let Some(sid) = session_id {
+                        let message: String = instructions
+                            .chars()
+                            .filter(|c| !c.is_control() || *c == '\n')
+                            .take(2048)
+                            .collect();
+                        if !message.is_empty() {
+                            emit_output(sid, format!("{message}\r\n").as_bytes());
+                        }
+                    }
+                    Vec::new()
+                } else if round == 0
+                    && allow_password
+                    && !profile.password.is_empty()
+                    && instructions.trim().is_empty()
+                    && password_only(&prompts)
+                {
+                    vec![profile.password.clone()]
+                } else {
+                    let sid = session_id
+                        .filter(|_| INTERACTIVE_TOFU_ENABLED.load(Ordering::Acquire))
+                        .ok_or("需要交互认证，请使用「保存并连接」完成验证")?;
+                    let request = AuthRequest(Uuid::new_v4().to_string());
+                    let (tx, rx) = oneshot::channel();
+                    pending_auth()
+                        .lock()
+                        .map_err(|_| "认证队列不可用")?
+                        .insert(request.0.clone(), tx);
+                    let count = prompts.len();
+                    emit_status(SessionStatusEvent::AuthPrompt {
+                        session_id: sid.into(),
+                        request_id: request.0.clone(),
+                        target: format!("{}@{}:{}", profile.username, profile.host, profile.port),
+                        instructions: instructions.chars().take(2048).collect(),
+                        prompts: prompts
+                            .into_iter()
+                            .map(|p| (p.prompt.chars().take(512).collect(), p.echo))
+                            .collect(),
+                    });
+                    tokio::time::timeout(Duration::from_secs(120), rx)
+                        .await
+                        .map_err(|_| "交互认证超时")?
+                        .ok()
+                        .flatten()
+                        .filter(|a| a.len() == count)
+                        .ok_or("交互认证已取消")?
+                };
+                reply = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .map_err(|_| "交互认证失败")?;
+            }
+        }
+    }
+    Err("SSH 认证被服务器拒绝".into())
+}
+
 async fn authenticate_session(
     handle: &mut client::Handle<ClientHandler>,
     profile: &HostProfile,
@@ -856,97 +968,26 @@ async fn authenticate_session(
     }
 
     match profile.auth_method {
-        AuthMethod::None => {
-            // Some gateways use 0-prompt keyboard-interactive to print an auth URL / instructions
-            if let Ok(mut resp) = handle
-                .authenticate_keyboard_interactive_start(&profile.username, None::<String>)
-                .await
-            {
-                for _ in 0..4 {
-                    match resp {
-                        KeyboardInteractiveAuthResponse::Success => {
-                            return Ok("keyboard-interactive".to_string());
-                        }
-                        KeyboardInteractiveAuthResponse::Failure { .. } => break,
-                        KeyboardInteractiveAuthResponse::InfoRequest {
-                            instructions,
-                            prompts,
-                            ..
-                        } => {
-                            if let Some(sid) = session_id {
-                                if !instructions.trim().is_empty() {
-                                    let normalized =
-                                        instructions.replace("\r\n", "\n").replace('\n', "\r\n");
-                                    emit_output(sid, format!("{normalized}\r\n").as_bytes());
-                                }
-                            }
-                            if !prompts.is_empty() {
-                                break;
-                            }
-                            match handle
-                                .authenticate_keyboard_interactive_respond(Vec::new())
-                                .await
-                            {
-                                Ok(next) => resp = next,
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                }
-            }
-            Err("服务器不支持免密 (none) 认证，请切换为密码或私钥认证".to_string())
-        }
+        AuthMethod::None => keyboard_auth(handle, profile, session_id, false).await,
         AuthMethod::Password => {
-            let pw_ok = handle
+            let result = handle
                 .authenticate_password(&profile.username, &profile.password)
                 .await
                 .map_err(|e| format!("密码认证请求失败: {e}"))?;
-            if pw_ok.success() {
-                return Ok("password".to_string());
+            if result.success() {
+                return Ok("password".into());
             }
-
-            if !handle.is_closed() {
-                if let Ok(mut resp) = handle
-                    .authenticate_keyboard_interactive_start(&profile.username, None::<String>)
-                    .await
-                {
-                    for _ in 0..4 {
-                        match resp {
-                            KeyboardInteractiveAuthResponse::Success => {
-                                return Ok("keyboard-interactive".to_string());
-                            }
-                            KeyboardInteractiveAuthResponse::Failure { .. } => break,
-                            KeyboardInteractiveAuthResponse::InfoRequest {
-                                instructions,
-                                prompts,
-                                ..
-                            } => {
-                                if let Some(sid) = session_id {
-                                    if !instructions.trim().is_empty() {
-                                        let normalized = instructions
-                                            .replace("\r\n", "\n")
-                                            .replace('\n', "\r\n");
-                                        emit_output(sid, format!("{normalized}\r\n").as_bytes());
-                                    }
-                                }
-                                let answers = prompts
-                                    .iter()
-                                    .map(|_| profile.password.clone())
-                                    .collect::<Vec<_>>();
-                                match handle
-                                    .authenticate_keyboard_interactive_respond(answers)
-                                    .await
-                                {
-                                    Ok(next) => resp = next,
-                                    Err(_) => break,
-                                }
-                            }
-                        }
-                    }
+            let partial = matches!(
+                result,
+                client::AuthResult::Failure {
+                    partial_success: true,
+                    ..
                 }
+            );
+            if handle.is_closed() {
+                return Err("认证被拒绝：用户名或密码错误".into());
             }
-
-            Err("认证被拒绝：用户名或密码错误".to_string())
+            keyboard_auth(handle, profile, session_id, !partial).await
         }
         AuthMethod::PrivateKey => {
             let pem_text = profile.resolve_private_key_pem()?;
@@ -978,6 +1019,12 @@ async fn authenticate_session(
                         let alg_label = key_arc.algorithm().to_string();
                         return Ok(format!("publickey ({alg_label})"));
                     }
+                    Ok(client::AuthResult::Failure {
+                        partial_success: true,
+                        ..
+                    }) => {
+                        return keyboard_auth(handle, profile, session_id, false).await;
+                    }
                     Ok(_) => continue,
                     Err(e) => return Err(format!("公钥认证异常: {e}")),
                 }
@@ -986,6 +1033,22 @@ async fn authenticate_session(
             Err("私钥认证被服务器拒绝（请确认公钥已写入 ~/.ssh/authorized_keys）".to_string())
         }
     }
+}
+
+#[test]
+fn only_unambiguous_hidden_password_can_use_saved_secret() {
+    let prompt = |label: &str, echo| client::Prompt {
+        prompt: label.into(),
+        echo,
+    };
+    assert!(password_only(&[prompt("Password: ", false)]));
+    assert!(!password_only(&[prompt("Password:", true)]));
+    assert!(!password_only(&[prompt("New password:", false)]));
+    assert!(!password_only(&[prompt("Verification code:", false)]));
+    assert!(!password_only(&[
+        prompt("Password:", false),
+        prompt("OTP:", false)
+    ]));
 }
 
 pub fn test_connection_blocking(
@@ -2033,8 +2096,8 @@ pub fn discover_local_ssh_keys() -> Vec<DiscoveredSshKey> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_stdio_forward_command, coalesce_pending_resize, format_tofu_rejection,
-        PtyWindowSize, SessionCommand, TofuRejection,
+        build_stdio_forward_command, coalesce_pending_resize, format_tofu_rejection, PtyWindowSize,
+        SessionCommand, TofuRejection,
     };
     use crate::models::HostProfile;
     use tokio::sync::mpsc;

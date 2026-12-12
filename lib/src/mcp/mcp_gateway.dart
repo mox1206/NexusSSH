@@ -16,6 +16,9 @@ class McpSessionSummary {
     required this.isActive,
     required this.cols,
     required this.rows,
+    this.connectionRevision = 0,
+    this.inputRevision = 0,
+    this.sensitive = false,
     this.hostId,
     this.currentSftpPath = '',
     this.browserAuthUrl,
@@ -31,6 +34,9 @@ class McpSessionSummary {
   final bool isActive;
   final int cols;
   final int rows;
+  final int connectionRevision;
+  final int inputRevision;
+  final bool sensitive;
   final String? hostId;
   final String currentSftpPath;
   final String? browserAuthUrl;
@@ -42,14 +48,12 @@ class McpSessionSummary {
       'title': title,
       'type': isLocal ? 'local' : 'ssh',
       'phase': phase,
-      'status_message': statusMessage,
+      'status_message': phase,
       'address': addressLabel,
       'is_active': isActive,
       'cols': cols,
       'rows': rows,
       if (hostId != null && hostId!.isNotEmpty) 'host_id': hostId,
-      if (currentSftpPath.isNotEmpty) 'current_sftp_path': currentSftpPath,
-      if (browserAuthUrl != null) 'browser_auth_url': browserAuthUrl,
       if (hasPendingHostKeyPrompt) 'waiting_host_key_confirmation': true,
       'trusted_for_auto_approve': trustedForAutoApprove,
     };
@@ -138,11 +142,13 @@ class McpHostSummary {
 /// user input, along with the shell-appropriate sequence to clear that line.
 class McpTerminalInputState {
   const McpTerminalInputState({
+    this.atPrompt = false,
     this.pendingInput = '',
     this.isAltBuffer = false,
     this.clearLineSequence = '\x05\x15',
   });
 
+  final bool atPrompt;
   final String pendingInput;
   final bool isAltBuffer;
 
@@ -254,9 +260,7 @@ McpTerminalSnapshot extractTerminalSnapshot(
   );
 }
 
-final RegExp _mcpPosixPromptRegex = RegExp(
-  r'^.*?(?:(?<!\d)[#%]|\$|[❯λ➜])\s+',
-);
+final RegExp _mcpPosixPromptRegex = RegExp(r'^.*?(?:(?<!\d)[#%]|\$|[❯λ➜])\s+');
 final RegExp _mcpPsPromptRegex = RegExp(r'^PS\s+[^>]*>\s+');
 final RegExp _mcpCmdPromptRegex = RegExp(r'^[A-Za-z]:\\[^>]*>\s*');
 final RegExp _mcpAnglePromptRegex = RegExp(r'^[^|&;]*?>\s+');
@@ -269,9 +273,9 @@ McpTerminalInputState inspectTerminalPendingInput(
 }) {
   final clearSeq =
       (shellKind == AutocompleteShellKind.powershell ||
-              shellKind == AutocompleteShellKind.cmd)
-          ? '\x1b'
-          : '\x05\x15';
+          shellKind == AutocompleteShellKind.cmd)
+      ? '\x1b'
+      : '\x05\x15';
   final buf = terminal.buffer;
   if (buf.isAltBuffer) {
     return McpTerminalInputState(
@@ -286,6 +290,10 @@ McpTerminalInputState inspectTerminalPendingInput(
   }
 
   final fullLine = buf.lines[absY].getText().trimRight();
+  final visible = buf.lines[absY].getText(0, cursorX);
+  final promptOnly =
+      RegExp(r'[#%$❯λ➜>]\s*$').hasMatch(visible) &&
+      fullLine == visible.trimRight();
   if (fullLine.isEmpty) {
     return McpTerminalInputState(clearLineSequence: clearSeq);
   }
@@ -306,7 +314,10 @@ McpTerminalInputState inspectTerminalPendingInput(
   }
 
   if (match == null || cursorX < match.end || match.end >= fullLine.length) {
-    return McpTerminalInputState(clearLineSequence: clearSeq);
+    return McpTerminalInputState(
+      atPrompt: promptOnly,
+      clearLineSequence: clearSeq,
+    );
   }
 
   final pending = fullLine.substring(match.end).trimRight();
@@ -323,7 +334,10 @@ class AppControllerMcpGateway implements McpTerminalGateway {
   final AppController _controller;
 
   @override
-  bool get isAppLocked => _controller.isAppLocked;
+  bool get isAppLocked =>
+      _controller.isAppLocked ||
+      !_controller.initialized ||
+      _controller.initError != null;
 
   McpSessionSummary _toSummary(TerminalSessionItem s) {
     final pendingTofu = _controller.nextHostKeyPrompt?.sessionId == s.id;
@@ -339,7 +353,13 @@ class AppControllerMcpGateway implements McpTerminalGateway {
       rows: s.lastRows,
       hostId: s.isLocal ? null : s.profile.id,
       currentSftpPath: s.currentSftpPath,
-      browserAuthUrl: s.browserAuthUrl,
+      connectionRevision: s.connectionRevision,
+      inputRevision: s.inputRevision,
+      sensitive:
+          s.sudoPromptLabel != null ||
+          s.browserAuthUrl != null ||
+          pendingTofu ||
+          _controller.authChallenge?.sessionId == s.id,
       hasPendingHostKeyPrompt: pendingTofu,
     );
   }
@@ -451,7 +471,7 @@ class AppControllerMcpGateway implements McpTerminalGateway {
     final trimmed = hostId.trim();
     HostProfile? target;
     for (final h in _controller.allHosts) {
-      if (h.id == trimmed || h.name == trimmed) {
+      if (h.id == trimmed) {
         target = h;
         break;
       }
@@ -541,7 +561,7 @@ class AppControllerMcpGateway implements McpTerminalGateway {
     if (item.isLocal) {
       throw StateError('本地终端不支持 SFTP 操作');
     }
-    return _controller.sftpListDir(sessionId, path: path);
+    return _controller.backend.sftpListDir(sessionId, path: path);
   }
 
   @override

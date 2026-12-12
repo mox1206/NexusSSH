@@ -24,6 +24,8 @@ import 'package:xterm3/xterm.dart';
 enum SessionDrawerTab { sftp, monitor, snippets }
 
 class TerminalSessionItem {
+  int connectionRevision = 0;
+  int inputRevision = 0;
   TerminalSessionItem({
     required this.id,
     required this.profile,
@@ -196,6 +198,81 @@ class AppController extends ChangeNotifier {
   String? _activeSessionId;
 
   final List<HostKeyPromptEvent> _pendingHostKeyPrompts = [];
+  final List<AuthChallenge> _challenges = [];
+  AuthChallenge? get authChallenge => _challenges.firstOrNull;
+  bool _foreground = true;
+  ({String sessionId, String value, bool link})? remoteAction;
+
+  void answerChallenge(AuthChallenge challenge, List<String>? answers) {
+    if (!_challenges.remove(challenge)) return;
+    final responder = backend;
+    if (responder is InteractiveAuthBackend) {
+      (responder as InteractiveAuthBackend).answerAuth(
+        challenge.id,
+        isAppLocked ? null : answers,
+      );
+    }
+    notifyListeners();
+  }
+
+  void _requestRemoteAction(String id, String value, {required bool link}) {
+    if (!_foreground ||
+        isAppLocked ||
+        privacyShieldActive ||
+        id != activeSessionId ||
+        remoteAction != null ||
+        value.isEmpty ||
+        value.length > (link ? 2048 : 65536)) {
+      return;
+    }
+    final uri = link ? Uri.tryParse(value) : null;
+    if (link &&
+        (uri == null ||
+            !['http', 'https'].contains(uri.scheme) ||
+            uri.host.isEmpty ||
+            uri.userInfo.isNotEmpty)) {
+      return;
+    }
+    remoteAction = (sessionId: id, value: value, link: link);
+    notifyListeners();
+  }
+
+  void resolveRemoteAction(bool allow) {
+    final request = remoteAction;
+    remoteAction = null;
+    notifyListeners();
+    if (!allow ||
+        request == null ||
+        !_foreground ||
+        isAppLocked ||
+        privacyShieldActive ||
+        request.sessionId != activeSessionId) {
+      return;
+    }
+    if (request.link) {
+      unawaited(openExternalUrl(request.value));
+    } else {
+      unawaited(copySensitiveText(request.value));
+    }
+  }
+
+  @override
+  void notifyListeners() {
+    if (isAppLocked || remoteAction?.sessionId != _activeSessionId) {
+      remoteAction = null;
+    }
+    if (isAppLocked && _challenges.isNotEmpty) {
+      final responder = backend;
+      if (responder is InteractiveAuthBackend) {
+        for (final c in _challenges) {
+          (responder as InteractiveAuthBackend).answerAuth(c.id, null);
+        }
+      }
+      _challenges.clear();
+    }
+    super.notifyListeners();
+  }
+
   final Map<String, SftpTransferProgress> _sftpTransfers = {};
   final Map<String, Map<String, String>> _lastSnippetVariables = {};
 
@@ -264,6 +341,7 @@ class AppController extends ChangeNotifier {
     }
     return _localShells.firstOrNull;
   }
+
   String get searchQuery => _searchQuery;
   String get selectedGroup => _selectedGroup;
   List<TerminalSessionItem> get sessions => List.unmodifiable(_sessions);
@@ -343,7 +421,9 @@ class AppController extends ChangeNotifier {
           _explorerContextMenuEnabled = await _contextMenuService.isEnabled();
           if (_explorerContextMenuEnabled) {
             // Keep registered executable path fresh if the portable app folder was moved
-            unawaited(_contextMenuService.setEnabled(true).catchError((_) => true));
+            unawaited(
+              _contextMenuService.setEnabled(true).catchError((_) => true),
+            );
           }
         } catch (_) {
           _explorerContextMenuEnabled = false;
@@ -380,7 +460,12 @@ class AppController extends ChangeNotifier {
   /// Handles an external desktop launch request (e.g. File Explorer right-click
   /// menu) to open a local terminal tab directly in [rawCwd].
   void handleExternalOpenLocalTerminal(String rawCwd) {
-    if (_disposed || !isLocalTerminalSupported) return;
+    if (_disposed ||
+        !_initialized ||
+        _initError != null ||
+        !isLocalTerminalSupported) {
+      return;
+    }
     final cleaned = DesktopContextMenuService.sanitizeLaunchDirectory(rawCwd);
     if (cleaned == null || cleaned.isEmpty) return;
     _checkAutoLockOnResume();
@@ -428,6 +513,8 @@ class AppController extends ChangeNotifier {
   // --- App Lock, Biometrics & Privacy Shield ---
 
   void onAppLifecycleChanged(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (!_foreground && remoteAction != null) resolveRemoteAction(false);
     if (!_appLockConfig.enabled) {
       if (_privacyShieldActive) {
         _privacyShieldActive = false;
@@ -748,6 +835,8 @@ class AppController extends ChangeNotifier {
   }
 
   void minimizeToTray() {
+    _foreground = false;
+    if (remoteAction != null) resolveRemoteAction(false);
     _enterBackground();
     _desktopAdapter.hideToTray();
   }
@@ -970,8 +1059,8 @@ class AppController extends ChangeNotifier {
         }
         if (raw['preferred_local_shell_id'] is String &&
             (raw['preferred_local_shell_id'] as String).trim().isNotEmpty) {
-          _preferredLocalShellId =
-              (raw['preferred_local_shell_id'] as String).trim();
+          _preferredLocalShellId = (raw['preferred_local_shell_id'] as String)
+              .trim();
         }
         final savedIgnoredVersion = raw['ignored_update_version'] is String
             ? (raw['ignored_update_version'] as String).trim()
@@ -1191,7 +1280,11 @@ class AppController extends ChangeNotifier {
 
   Future<void> downloadAvailableUpdate() async {
     final asset = _updateState.matchedAsset;
-    if (asset == null || _updateState.isBusy) return;
+    if (asset == null ||
+        _updateState.isBusy ||
+        !_updateState.hasAvailableUpdate) {
+      return;
+    }
 
     _updateState = _updateState.copyWith(
       phase: UpdatePhase.downloading,
@@ -1368,7 +1461,9 @@ class AppController extends ChangeNotifier {
   List<HostProfile> resolveProxyJumpChain(HostProfile profile) {
     final first = profile.jumpHostId?.trim();
     if (first == null || first.isEmpty) return const [];
-    final visited = <String>{if (profile.id.trim().isNotEmpty) profile.id.trim()};
+    final visited = <String>{
+      if (profile.id.trim().isNotEmpty) profile.id.trim(),
+    };
     final reversed = <HostProfile>[];
     String? cursor = first;
     while (cursor != null && cursor.isNotEmpty && reversed.length < 5) {
@@ -1550,11 +1645,15 @@ class AppController extends ChangeNotifier {
     bool autoEnter = true,
   }) {
     final payload = autoEnter ? '$command\r' : command;
+    final receiver = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    if (receiver != null) receiver.inputRevision++;
     backend.writeSession(sessionId, Uint8List.fromList(utf8.encode(payload)));
   }
 
   Map<String, String> getLastSnippetVariables(String snippetId) {
-    return Map<String, String>.from(_lastSnippetVariables[snippetId] ?? const {});
+    return Map<String, String>.from(
+      _lastSnippetVariables[snippetId] ?? const {},
+    );
   }
 
   void rememberSnippetVariables(String snippetId, Map<String, String> values) {
@@ -1571,11 +1670,18 @@ class AppController extends ChangeNotifier {
   }) async {
     _pendingHostKeyPrompts.removeWhere((p) => p.requestId == requestId);
     notifyListeners();
-    await backend.respondHostKey(
-      requestId: requestId,
-      accept: accept,
-      persist: persist,
-    );
+    try {
+      await backend.respondHostKey(
+        requestId: requestId,
+        accept: accept,
+        persist: persist,
+      );
+    } catch (error) {
+      final item = activeSession;
+      if (item != null) {
+        _writeBannerLine(item.terminal, '无法保存主机指纹，已取消连接：$error');
+      }
+    }
   }
 
   Future<List<KnownHostEntry>> listKnownHosts() => backend.listKnownHosts();
@@ -1595,7 +1701,10 @@ class AppController extends ChangeNotifier {
         '';
   }
 
-  Future<SftpDirListing> sftpListDir(String sessionId, {String path = ''}) async {
+  Future<SftpDirListing> sftpListDir(
+    String sessionId, {
+    String path = '',
+  }) async {
     final listing = await backend.sftpListDir(sessionId, path: path);
     final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
     if (item != null) {
@@ -1834,12 +1943,9 @@ class AppController extends ChangeNotifier {
         }
         notifyListeners();
       },
-      onClipboardStore: (_, text) {
-        copySensitiveText(text);
-      },
-      onOpenUrl: (url) {
-        unawaited(openExternalUrl(url));
-      },
+      onClipboardStore: (_, text) =>
+          _requestRemoteAction(sessionId, text, link: false),
+      onOpenUrl: (url) => _requestRemoteAction(sessionId, url, link: true),
       onOutput: (String data) {
         _sendTerminalInput(sessionId, data);
       },
@@ -2213,9 +2319,7 @@ class AppController extends ChangeNotifier {
       item._resizeDebounceTimer?.cancel();
       item._resizeDebounceTimer = null;
       item._pendingResize = null;
-      if (!force &&
-          cols == item._lastSentCols &&
-          rows == item._lastSentRows) {
+      if (!force && cols == item._lastSentCols && rows == item._lastSentRows) {
         return;
       }
       item._lastSentCols = cols;
@@ -2358,6 +2462,9 @@ class AppController extends ChangeNotifier {
     item.sudoPromptIgnoredMonotonicY = null;
     item.pendingRestoreCwd = null;
     item.phase = SessionPhase.connecting;
+    item.connectionRevision++;
+    _challenges.removeWhere((c) => c.sessionId == sessionId);
+    remoteAction = null;
     item.statusMessage = item.isLocal ? '正在重新启动本地终端...' : '正在重新连接...';
     notifyListeners();
 
@@ -2472,6 +2579,7 @@ class AppController extends ChangeNotifier {
     for (final sid in toClose) {
       backend.disconnectSession(sid);
       _pendingHostKeyPrompts.removeWhere((p) => p.sessionId == sid);
+      _challenges.removeWhere((c) => c.sessionId == sid);
       _sftpTransfers.removeWhere((_, t) => t.sessionId == sid);
     }
     _sessions.removeWhere((s) {
@@ -2491,6 +2599,7 @@ class AppController extends ChangeNotifier {
 
     backend.disconnectSession(sessionId);
     _pendingHostKeyPrompts.removeWhere((p) => p.sessionId == sessionId);
+    _challenges.removeWhere((c) => c.sessionId == sessionId);
     _sftpTransfers.removeWhere((_, t) => t.sessionId == sessionId);
     final removed = _sessions.removeAt(idx);
     removed.dispose();
@@ -2528,8 +2637,7 @@ class AppController extends ChangeNotifier {
         item.autocompleteSuggestions.isNotEmpty;
 
     if (popupVisible) {
-      if (alt &&
-          (key == TerminalKey.arrowDown || key == TerminalKey.arrowUp)) {
+      if (alt && (key == TerminalKey.arrowDown || key == TerminalKey.arrowUp)) {
         moveAutocompleteSelection(
           sessionId,
           key == TerminalKey.arrowDown ? 1 : -1,
@@ -2611,6 +2719,8 @@ class AppController extends ChangeNotifier {
         _clearAutocompleteForSession(item);
       }
     }
+    final receiver = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    if (receiver != null) receiver.inputRevision++;
     backend.writeSession(sessionId, Uint8List.fromList(bytes));
   }
 
@@ -2900,6 +3010,7 @@ class AppController extends ChangeNotifier {
             item.phase == SessionPhase.error)) {
       return;
     }
+    if (item != null) item.inputRevision++;
     if (item != null && item.pendingRestoreCwd != null) {
       item.pendingRestoreCwd = null;
     }
@@ -2962,10 +3073,14 @@ class AppController extends ChangeNotifier {
   }
 
   static final RegExp _tailscaleUrlRegex = RegExp(
-    r'https://login\.tailscale\.com/[^\s\r\n"<>' "'" r'\)]+',
+    r'https://login\.tailscale\.com/[^\s\r\n"<>'
+    "'"
+    r'\)]+',
   );
   static final RegExp _genericAuthUrlRegex = RegExp(
-    r'(?:To authenticate|authenticate|verify)[^\r\n]{0,80}?(https://[^\s\r\n"<>' "'" r'\)]+)',
+    r'(?:To authenticate|authenticate|verify)[^\r\n]{0,80}?(https://[^\s\r\n"<>'
+    "'"
+    r'\)]+)',
     caseSensitive: false,
   );
 
@@ -3095,7 +3210,10 @@ class AppController extends ChangeNotifier {
             i++;
           }
           if (i < bytes.length) i++;
-        } else if (next == 0x5D || next == 0x50 || next == 0x5E || next == 0x5F) {
+        } else if (next == 0x5D ||
+            next == 0x50 ||
+            next == 0x5E ||
+            next == 0x5F) {
           // OSC / DCS / PM / APC: terminated by BEL (0x07) or ST (ESC \)
           i++;
           while (i < bytes.length) {
@@ -3103,7 +3221,9 @@ class AppController extends ChangeNotifier {
               i++;
               break;
             }
-            if (bytes[i] == 0x1B && i + 1 < bytes.length && bytes[i + 1] == 0x5C) {
+            if (bytes[i] == 0x1B &&
+                i + 1 < bytes.length &&
+                bytes[i + 1] == 0x5C) {
               i += 2;
               break;
             }
@@ -3181,6 +3301,16 @@ class AppController extends ChangeNotifier {
     final item = _sessions.where((s) => s.id == event.sessionId).firstOrNull;
     if (item == null) return;
 
+    if (event.authChallenge case final challenge?) {
+      _challenges.add(challenge);
+    } else if (event.phase != SessionPhase.connecting) {
+      _challenges.removeWhere((c) => c.sessionId == item.id);
+    }
+    if (event.phase == SessionPhase.disconnected ||
+        event.phase == SessionPhase.error) {
+      item.connectionRevision++;
+      if (remoteAction?.sessionId == item.id) remoteAction = null;
+    }
     item.phase = event.phase;
     item.statusMessage = event.message;
     if (event.serverFingerprint != null) {

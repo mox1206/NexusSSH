@@ -49,8 +49,22 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
 
   late bool _autoSync;
   late SyncMode _defaultSyncMode;
-  late bool _hasSavedPass;
-  late bool _hasSavedEncPass;
+  bool get _sameTarget {
+    final saved = widget.controller.webDavConfig;
+    final url = Uri.tryParse(_urlCtrl.text.trim());
+    final old = Uri.tryParse(saved.url.trim());
+    return url != null &&
+        old != null &&
+        url.scheme == old.scheme &&
+        url.host == old.host &&
+        url.port == old.port &&
+        _userCtrl.text.trim() == saved.username;
+  }
+
+  bool get _hasSavedPass =>
+      _sameTarget && widget.controller.webDavConfig.hasStoredPassword;
+  bool get _hasSavedEncPass =>
+      _sameTarget && widget.controller.webDavConfig.hasStoredEncryptionPassword;
   bool _clearEncPass = false;
   bool _obscurePass = true;
   bool _obscureEncPass = true;
@@ -68,11 +82,14 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
     // Write-only security: never pre-populate stored WebDAV/E2E passwords in UI.
     _passCtrl = TextEditingController();
     _pathCtrl = TextEditingController(
-      text: cfg.remotePath.isEmpty ? 'NexusSSH/hosts_sync.json' : cfg.remotePath,
+      text: cfg.remotePath.isEmpty
+          ? 'NexusSSH/hosts_sync.json'
+          : cfg.remotePath,
     );
     _encPassCtrl = TextEditingController();
-    _hasSavedPass = cfg.hasStoredPassword;
-    _hasSavedEncPass = cfg.hasStoredEncryptionPassword;
+    for (final field in [_urlCtrl, _userCtrl]) {
+      field.addListener(() => setState(() => _feedbackMessage = null));
+    }
     _autoSync = cfg.autoSync;
     _defaultSyncMode = cfg.defaultSyncMode;
   }
@@ -161,41 +178,11 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
     if (!(_formKey.currentState?.validate() ?? false)) return;
 
     if (!_willBeEncrypted && mode != SyncMode.pullOverwrite) {
-      final proceedUnencrypted = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Row(
-            children: [
-              Icon(
-                Icons.warning_amber_rounded,
-                color: NexusColors.amber,
-                size: 22,
-              ),
-              SizedBox(width: 8),
-              Expanded(child: Text('未开启端到端加密')),
-            ],
-          ),
-          content: const Text(
-            '当前尚未设置 AES-256 端到端加密口令。\n\n继续同步将以明文 JSON 格式将服务器地址、账号、密码和私钥上传到 WebDAV 网盘，强烈建议先设置加密口令！',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('返回设置加密'),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                backgroundColor: NexusColors.amber,
-                foregroundColor: const Color(0xFF1F1600),
-              ),
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('了解风险，仍要同步'),
-            ),
-          ],
-        ),
-      );
-      if (proceedUnencrypted != true) return;
-      if (!mounted) return;
+      setState(() {
+        _feedbackOk = false;
+        _feedbackMessage = '上传或合并前请先设置同步加密口令';
+      });
+      return;
     }
 
     if (mode == SyncMode.pullOverwrite || mode == SyncMode.pushOverwrite) {
@@ -366,9 +353,13 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
                       validator: (v) {
                         final s = v?.trim() ?? '';
                         if (s.isEmpty) return '请输入 WebDAV 地址';
-                        if (!s.startsWith('http://') &&
-                            !s.startsWith('https://')) {
-                          return '需以 https:// 或 http:// 开头';
+                        final uri = Uri.tryParse(s);
+                        if (uri == null ||
+                            uri.host.isEmpty ||
+                            (uri.scheme != 'https' &&
+                                !(uri.scheme == 'http' &&
+                                    ['127.0.0.1', '::1'].contains(uri.host)))) {
+                          return '请使用 HTTPS，仅本机回环地址允许 HTTP';
                         }
                         return null;
                       },
@@ -385,6 +376,15 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
                     label: '密码',
                     child: TextFormField(
                       controller: _passCtrl,
+                      validator: (value) =>
+                          !_sameTarget &&
+                              widget
+                                  .controller
+                                  .webDavConfig
+                                  .hasStoredPassword &&
+                              (value ?? '').isEmpty
+                          ? '服务或账号已更改，请重新输入密码'
+                          : null,
                       obscureText: _obscurePass,
                       onChanged: (_) => setState(() {}),
                       decoration:
@@ -460,7 +460,7 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
                                 ? '保存后将关闭端到端加密'
                                 : (_hasSavedEncPass
                                       ? '已启用 AES-256 加密（留空保持不变，输入则覆盖）'
-                                      : '可选：设置端到端加密口令 (AES-256)'),
+                                      : '上传和合并时必填 (AES-256)'),
                           ).copyWith(
                             suffixIcon: _encPassCtrl.text.isNotEmpty
                                 ? IconButton(
@@ -528,7 +528,7 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
                           SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              '安全提示：未设置加密口令时，网盘备份将以明文存储服务器凭据，强烈建议开启 AES-256 端到端加密。',
+                              '未设置加密口令时，禁止上传、合并和后台同步。原有明文备份仍可手动拉取。',
                               style: TextStyle(
                                 fontSize: 11.4,
                                 height: 1.4,
@@ -561,9 +561,8 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
                                 child: _SyncModeChip(
                                   label: mode.label,
                                   selected: _defaultSyncMode == mode,
-                                  onTap: () => setState(
-                                    () => _defaultSyncMode = mode,
-                                  ),
+                                  onTap: () =>
+                                      setState(() => _defaultSyncMode = mode),
                                 ),
                               ),
                             ],
@@ -646,10 +645,11 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
                     vertical: 10,
                   ),
                   decoration: BoxDecoration(
-                    color: (_feedbackOk == true
-                            ? NexusColors.emerald
-                            : NexusColors.rose)
-                        .withValues(alpha: 0.12),
+                    color:
+                        (_feedbackOk == true
+                                ? NexusColors.emerald
+                                : NexusColors.rose)
+                            .withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Row(
@@ -907,9 +907,7 @@ class _SyncModeChip extends StatelessWidget {
             style: TextStyle(
               fontSize: 12,
               fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-              color: selected
-                  ? NexusColors.emerald
-                  : NexusColors.textSecondary,
+              color: selected ? NexusColors.emerald : NexusColors.textSecondary,
             ),
           ),
         ),

@@ -58,6 +58,33 @@ impl server::Handler for EchoSshHandler {
         }
     }
 
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        if user != "interactive" {
+            return Ok(Auth::reject());
+        }
+        if let Some(mut values) = response {
+            return Ok(
+                if values.next().as_deref() == Some(&b"demo"[..])
+                    && values.next().as_deref() == Some(&b"one-time-test"[..])
+                {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                },
+            );
+        }
+        Ok(Auth::Partial {
+            name: "Verification".into(),
+            instructions: "Complete verification".into(),
+            prompts: vec![("Account".into(), true), ("One-time code".into(), false)].into(),
+        })
+    }
+
     async fn auth_publickey(
         &mut self,
         user: &str,
@@ -254,6 +281,55 @@ fn end_to_end_ssh_handshake_pty_echo_and_resize() {
     );
 
     ssh::disconnect_session("loopback_sess").expect("disconnect");
+
+    let interactive = HostProfile {
+        host: "127.0.0.1".into(),
+        port,
+        username: "interactive".into(),
+        password: "mock-stored-value".into(),
+        ..Default::default()
+    };
+    // Noninteractive tests must never invent an answer to a second factor.
+    assert!(!ssh::test_connection_blocking(interactive.clone(), 5).ok);
+    ssh::register_sinks(on_test_output, on_test_status, true);
+    let sid = "interactive-test";
+    ssh::start_session(sid.into(), interactive, 80, 24).unwrap();
+    let mut answered = false;
+    let mut connected = false;
+    for _ in 0..120 {
+        let events = CAPTURED_EVENTS.get().unwrap().lock().unwrap().clone();
+        for event in events {
+            match event {
+                SessionStatusEvent::AuthPrompt {
+                    session_id,
+                    request_id,
+                    prompts,
+                    ..
+                } if session_id == sid && !answered => {
+                    assert_eq!(
+                        prompts,
+                        vec![("Account".into(), true), ("One-time code".into(), false)]
+                    );
+                    answered = ssh::answer_auth_request(
+                        &request_id,
+                        Some(vec!["demo".into(), "one-time-test".into()]),
+                    );
+                    assert!(!ssh::answer_auth_request(&request_id, None));
+                }
+                SessionStatusEvent::Connected { session_id, .. } if session_id == sid => {
+                    connected = true
+                }
+                _ => {}
+            }
+        }
+        if connected {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(answered && connected);
+    ssh::disconnect_session(sid).unwrap();
+    ssh::register_sinks(on_test_output, on_test_status, false);
 
     // 3. Verify file-based SSH PrivateKey authentication (private_key_path on disk, empty private_key text)
     let client_key =

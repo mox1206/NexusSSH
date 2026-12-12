@@ -96,6 +96,7 @@ fn resolve_endpoints(config: &WebDavConfig) -> Result<WebDavEndpoints, String> {
 fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
     ensure_tls_provider();
     Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 60)))
         .user_agent("NexusSSH-WebDAV/0.1")
         .build()
@@ -117,8 +118,18 @@ fn derive_aes_key(password: &str, salt: &[u8]) -> [u8; 32] {
 }
 
 fn encode_envelope(snapshot: &SyncSnapshot, encryption_password: &str) -> Result<String, String> {
+    let mut portable = snapshot.clone();
+    for host in &mut portable.hosts {
+        host.private_key_path.clear();
+    }
+    let snapshot = &portable;
     let updated_at_ms = store::now_ms();
     if encryption_password.is_empty() {
+        if snapshot.hosts.iter().any(|h| {
+            !h.password.is_empty() || !h.private_key.is_empty() || !h.passphrase.is_empty()
+        }) {
+            return Err("同步主机凭据前必须设置同步加密口令".into());
+        }
         let env = CloudSyncEnvelope {
             version: 1,
             encrypted: false,
@@ -206,6 +217,14 @@ fn decode_envelope(raw: &str, encryption_password: &str) -> Result<SyncSnapshot,
 
 pub fn test_connection_blocking(mut config: WebDavConfig) -> ConnectionTestResult {
     store::hydrate_webdav_secrets(&mut config);
+    if config.has_password && config.password.is_empty() {
+        return ConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            server_fingerprint: None,
+            message: "WebDAV 服务或账号已更改，请重新输入密码".into(),
+        };
+    }
     ssh::runtime().block_on(async move {
         let endpoints = match resolve_endpoints(&config) {
             Ok(ep) => ep,
@@ -306,11 +325,10 @@ pub fn sync_blocking_with_options(
             None => store::get_webdav_config()?,
         };
         active_cfg.validate()?;
-        if background
-            && mode != SyncMode::PullOverwrite
-            && active_cfg.encryption_password.is_empty()
+        if (background || mode != SyncMode::PullOverwrite)
+            && active_cfg.encryption_password.trim().is_empty()
         {
-            return Err("后台上传需要设置同步加密口令".to_string());
+            return Err("上传、合并或后台同步需要设置同步加密口令".to_string());
         }
         let endpoints = resolve_endpoints(&active_cfg)?;
         let client = build_http_client(20)?;
@@ -510,7 +528,10 @@ async fn download_snapshot(
         .text()
         .await
         .map_err(|e| format!("读取响应内容失败: {e}"))?;
-    let data = decode_envelope(&body, &config.encryption_password)?;
+    let mut data = decode_envelope(&body, &config.encryption_password)?;
+    for host in &mut data.hosts {
+        host.private_key_path.clear();
+    }
     Ok(Some(RemoteSnapshot { data, etag }))
 }
 

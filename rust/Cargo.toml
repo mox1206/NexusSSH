@@ -13,6 +13,7 @@ anyhow = "1.0"
 base64 = "0.22"
 pbkdf2 = "0.12"
 rand = "0.8"
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "charset", "http2"] }
 russh = { version = "0.65.1", default-features = false, features = ["ring", "rsa", "flate2"] }
 russh-sftp = "4.0"

@@ -3,9 +3,7 @@ import 'dart:convert';
 
 class McpToolResult {
   const McpToolResult.ok(this.data) : isError = false;
-  const McpToolResult.error(String message)
-    : data = message,
-      isError = true;
+  const McpToolResult.error(String message) : data = message, isError = true;
 
   final Object data;
   final bool isError;
@@ -23,8 +21,14 @@ class McpToolResult {
   }
 }
 
-typedef McpToolExecutor =
-    Future<McpToolResult> Function(String toolName, Map<String, dynamic> args);
+/// Identity is assigned by the HTTP transport after authenticating the Bearer token.
+typedef McpClient = ({String name, String? sessionId});
+
+typedef McpToolExecutor = Future<McpToolResult> Function(
+  String toolName,
+  Map<String, dynamic> args,
+  McpClient? client,
+);
 
 /// Pure MCP JSON-RPC 2.0 protocol handler supporting Streamable HTTP
 /// (`2025-03-26`, backward-compatible with `2024-11-05`).
@@ -48,18 +52,17 @@ class McpProtocolHandler {
 
   static const String serverInstructions =
       'Nexus SSH local MCP server. '
-      'Call list_sessions first to inspect already-open SSH and local/WSL terminals, '
-      'or list_hosts to inspect saved SSH hosts (credentials are never exposed). '
+      'Call list_sessions first. Only explicitly shared terminals are visible. '
+      'SFTP requires a separately shared absolute directory. Do not request credentials. '
       'For connected SSH sessions, prefer exec_command to run non-interactive commands '
       'with exact stdout, stderr, and exit_code without disturbing the visible terminal. '
-      'Use write_terminal + read_terminal for interactive TUIs, sudo prompts, or local/WSL terminals. '
+      'Use write_terminal only with user approval. Authentication prompts are private. '
       'Use sftp_list_dir, sftp_read_file, and sftp_write_file to inspect or edit remote files reliably.';
 
   static final List<Map<String, dynamic>> toolDefinitions = [
     {
       'name': 'list_sessions',
-      'description':
-          'List all currently open SSH and local/WSL terminal sessions in Nexus SSH, including session_id, title, phase, and whether auto-approve is granted.',
+      'description': 'List explicitly shared terminals, including session_id, phase, any shared_sftp_root and the command approval state.',
       'inputSchema': {
         'type': 'object',
         'properties': <String, dynamic>{},
@@ -69,8 +72,7 @@ class McpProtocolHandler {
     },
     {
       'name': 'read_terminal',
-      'description':
-          'Read clean plain-text content from a terminal session screen/scrollback buffer (ANSI sequences already rendered by xterm3).',
+      'description': 'Read clean plain-text content from a terminal session screen/scrollback buffer (ANSI sequences already rendered by xterm3).',
       'inputSchema': {
         'type': 'object',
         'properties': {
@@ -81,14 +83,14 @@ class McpProtocolHandler {
           'mode': {
             'type': 'string',
             'enum': ['tail', 'viewport'],
-            'description':
-                'tail reads the latest N non-empty lines from scrollback (default); viewport reads the current visible screen (ideal for top/vim/TUI).',
+            'description': 'tail reads the latest N non-empty lines from scrollback (default); viewport reads the current visible screen (ideal for top/vim/TUI).',
           },
           'lines': {
             'type': 'integer',
             'minimum': 1,
             'maximum': 1000,
-            'description': 'Number of lines to return in tail mode (default 120).',
+            'description':
+                'Number of lines to return in tail mode (default 120).',
           },
         },
         'required': ['session_id'],
@@ -98,8 +100,7 @@ class McpProtocolHandler {
     },
     {
       'name': 'write_terminal',
-      'description':
-          'Write text, a command, or a control key to an open visible terminal PTY (works for both SSH and local/WSL terminals). Optionally waits briefly and returns the updated terminal output.',
+      'description': 'Write text, a command, or a control key to an open visible terminal PTY (works for both SSH and local/WSL terminals). Optionally waits briefly and returns the updated terminal output.',
       'inputSchema': {
         'type': 'object',
         'properties': {
@@ -113,27 +114,33 @@ class McpProtocolHandler {
           },
           'press_enter': {
             'type': 'boolean',
-            'description':
-                'Whether to append Enter (CR) after text (default true when text is non-empty and control_key is omitted).',
+            'description': 'Whether to append Enter (CR) after text (default true when text is non-empty and control_key is omitted).',
           },
           'control_key': {
             'type': 'string',
-            'enum': ['ctrl_c', 'ctrl_d', 'ctrl_z', 'ctrl_l', 'tab', 'esc', 'enter'],
-            'description': 'Optional control key to send instead of or after text.',
+            'enum': [
+              'ctrl_c',
+              'ctrl_d',
+              'ctrl_z',
+              'ctrl_l',
+              'tab',
+              'esc',
+              'enter',
+            ],
+            'description':
+                'Optional control key to send instead of or after text.',
           },
           'wait_ms': {
             'type': 'integer',
             'minimum': 0,
             'maximum': 5000,
-            'description':
-                'Optional milliseconds to wait after writing before returning a terminal tail snapshot (default 300, set 0 to skip snapshot).',
+            'description': 'Optional milliseconds to wait after writing before returning a terminal tail snapshot (default 300, set 0 to skip snapshot).',
           },
           'read_lines': {
             'type': 'integer',
             'minimum': 1,
             'maximum': 400,
-            'description':
-                'Number of tail lines to include when wait_ms > 0 (default 60).',
+            'description': 'Number of tail lines to include when wait_ms > 0 (default 60).',
           },
         },
         'required': ['session_id'],
@@ -143,8 +150,7 @@ class McpProtocolHandler {
     },
     {
       'name': 'exec_command',
-      'description':
-          'Execute a command on a connected SSH session over an independent SSH exec channel, returning exact stdout, stderr, exit_code, timed_out, and truncated flags without disturbing the interactive terminal UI.',
+      'description': 'Execute a command on a connected SSH session over an independent SSH exec channel, returning exact stdout, stderr, exit_code, timed_out, and truncated flags without disturbing the interactive terminal UI.',
       'inputSchema': {
         'type': 'object',
         'properties': {
@@ -170,8 +176,7 @@ class McpProtocolHandler {
     },
     {
       'name': 'list_hosts',
-      'description':
-          'List saved SSH hosts in Nexus SSH vault. Credentials (passwords, private keys, passphrases) are strictly redacted and never returned.',
+      'description': 'List saved SSH hosts in Nexus SSH vault. Credentials (passwords, private keys, passphrases) are strictly redacted and never returned.',
       'inputSchema': {
         'type': 'object',
         'properties': <String, dynamic>{},
@@ -181,20 +186,21 @@ class McpProtocolHandler {
     },
     {
       'name': 'connect_host',
-      'description':
-          'Open a new SSH terminal session tab for a saved host_id (or host name) from list_hosts. If host key verification (TOFU) or browser SSO auth is needed, returns the status so the user can approve in Nexus SSH.',
+      'description': 'Open a new SSH terminal session tab for a saved host_id (or host name) from list_hosts. If host key verification (TOFU) or browser SSO auth is needed, returns the status so the user can approve in Nexus SSH.',
       'inputSchema': {
         'type': 'object',
         'properties': {
           'host_id': {
             'type': 'string',
-            'description': 'Saved host_id (or exact host name) from list_hosts.',
+            'description':
+                'Saved host_id (or exact host name) from list_hosts.',
           },
           'wait_timeout_secs': {
             'type': 'integer',
             'minimum': 2,
             'maximum': 60,
-            'description': 'How long to wait for connection handshake (default 15).',
+            'description':
+                'How long to wait for connection handshake (default 15).',
           },
         },
         'required': ['host_id'],
@@ -204,8 +210,7 @@ class McpProtocolHandler {
     },
     {
       'name': 'list_local_shells',
-      'description':
-          'List available local shells and WSL distributions detected by Nexus SSH on this machine.',
+      'description': 'List available local shells and WSL distributions detected by Nexus SSH on this machine.',
       'inputSchema': {
         'type': 'object',
         'properties': <String, dynamic>{},
@@ -215,15 +220,13 @@ class McpProtocolHandler {
     },
     {
       'name': 'open_local_terminal',
-      'description':
-          'Open a new local terminal or WSL tab in Nexus SSH and return its session_id.',
+      'description': 'Open a new local terminal or WSL tab in Nexus SSH and return its session_id.',
       'inputSchema': {
         'type': 'object',
         'properties': {
           'shell_id': {
             'type': 'string',
-            'description':
-                'Optional shell_id or name from list_local_shells (defaults to preferred local shell).',
+            'description': 'Optional shell_id or name from list_local_shells (defaults to preferred local shell).',
           },
           'cwd': {
             'type': 'string',
@@ -247,7 +250,7 @@ class McpProtocolHandler {
           },
           'path': {
             'type': 'string',
-            'description': 'Remote directory path (empty or "." for home/default directory).',
+            'description': 'Absolute directory within shared_sftp_root. Omit to list the shared directory.',
           },
         },
         'required': ['session_id'],
@@ -257,8 +260,7 @@ class McpProtocolHandler {
     },
     {
       'name': 'sftp_read_file',
-      'description':
-          'Read a remote text file over SFTP (with size limit and binary detection). Ideal for inspecting configs and logs.',
+      'description': 'Read a remote text file over SFTP (with size limit and binary detection). Ideal for inspecting configs and logs.',
       'inputSchema': {
         'type': 'object',
         'properties': {
@@ -268,7 +270,7 @@ class McpProtocolHandler {
           },
           'path': {
             'type': 'string',
-            'description': 'Remote file path.',
+            'description': 'Absolute file path within shared_sftp_root.',
           },
           'max_bytes': {
             'type': 'integer',
@@ -284,8 +286,7 @@ class McpProtocolHandler {
     },
     {
       'name': 'sftp_write_file',
-      'description':
-          'Create or overwrite a remote UTF-8 text file over SFTP.',
+      'description': 'Create or overwrite a remote UTF-8 text file over SFTP.',
       'inputSchema': {
         'type': 'object',
         'properties': {
@@ -295,7 +296,7 @@ class McpProtocolHandler {
           },
           'path': {
             'type': 'string',
-            'description': 'Remote destination file path.',
+            'description': 'Absolute destination within shared_sftp_root.',
           },
           'content': {
             'type': 'string',
@@ -316,8 +317,9 @@ class McpProtocolHandler {
   /// Handles a single JSON-RPC 2.0 message object.
   /// Returns `null` for notifications (requests without an `id`).
   Future<Map<String, dynamic>?> handleMessage(
-    Map<String, dynamic> message,
-  ) async {
+    Map<String, dynamic> message, {
+    McpClient? client,
+  }) async {
     final hasId = message.containsKey('id');
     final id = message['id'];
     final method = message['method'];
@@ -353,10 +355,7 @@ class McpProtocolHandler {
             'capabilities': {
               'tools': {'listChanged': false},
             },
-            'serverInfo': {
-              'name': serverName,
-              'version': serverVersion,
-            },
+            'serverInfo': {'name': serverName, 'version': serverVersion},
             'instructions': serverInstructions,
           });
 
@@ -377,7 +376,7 @@ class McpProtocolHandler {
               : rawArgs is Map
               ? rawArgs.cast<String, dynamic>()
               : const <String, dynamic>{};
-          final result = await onToolCall(toolName.trim(), args);
+          final result = await onToolCall(toolName.trim(), args, client);
           return _okResponse(id, result.toRpcResult());
 
         case 'resources/list':

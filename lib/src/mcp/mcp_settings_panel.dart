@@ -43,6 +43,13 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
 
   Future<void> _copyText(String label, String text) async {
     await Clipboard.setData(ClipboardData(text: text));
+    Future<void>.delayed(const Duration(seconds: 30), () async {
+      try {
+        if ((await Clipboard.getData(Clipboard.kTextPlain))?.text == text) {
+          await Clipboard.setData(const ClipboardData(text: ''));
+        }
+      } catch (_) {}
+    });
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -51,6 +58,118 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
         duration: const Duration(seconds: 2),
       ),
     );
+  }
+
+  Future<void> _addClient() async {
+    var name = '';
+    final value = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('添加 MCP 客户端'),
+        content: TextFormField(
+          autofocus: true,
+          maxLength: 32,
+          onChanged: (v) => name = v,
+          onFieldSubmitted: (v) => Navigator.pop(ctx, v),
+          decoration: const InputDecoration(
+            labelText: '客户端名称',
+            hintText: '例如 Claude Code',
+            helperText: '为该客户端生成独立令牌，默认不共享任何终端。',
+            helperMaxLines: 2,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, name),
+            child: const Text('添加'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || value == null) return;
+    setState(() => _revealToken = false);
+    final ok = await service.addClient(value);
+    if (!mounted || ok) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(service.lastError ?? '请使用唯一的客户端名称，最多可添加 16 个客户端')),
+    );
+  }
+
+  Future<void> _removeClient() async {
+    final name = service.selectedClient;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('撤销客户端令牌？'),
+        content: Text('将删除「$name」及其共享权限，现有配置将无法再连接。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('撤销'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirm != true || name != service.selectedClient) return;
+    setState(() => _revealToken = false);
+    await service.removeClient();
+  }
+
+  Future<void> _chooseRoot(String sid) async {
+    final name = service.selectedClient;
+    var path = service.sharedRoot(sid) ?? '';
+    final revision = service.gateway.findSession(sid)?.connectionRevision;
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('共享远程目录'),
+        content: TextFormField(
+          autofocus: true,
+          initialValue: path,
+          onChanged: (v) => path = v.trim(),
+          decoration: const InputDecoration(
+            hintText: '/app',
+            helperText: '授权后可直接读取此目录及子目录，写入仍需确认。',
+            helperMaxLines: 2,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ''),
+            child: const Text('取消共享'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, path),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        result == null ||
+        name != service.selectedClient ||
+        !service.isShared(sid) ||
+        revision != service.gateway.findSession(sid)?.connectionRevision) {
+      return;
+    }
+    if (result.isNotEmpty && !McpService.validPath(result)) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('请输入规范的绝对路径，例如 /app')));
+      return;
+    }
+    service.shareSession(sid, true, sftpRoot: result.isEmpty ? null : result);
   }
 
   Future<void> _applyPort() async {
@@ -227,10 +346,8 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                                 const SizedBox(width: 4),
                                 InkWell(
                                   borderRadius: BorderRadius.circular(5),
-                                  onTap: () => _copyText(
-                                    '端点地址',
-                                    service.endpointUrl,
-                                  ),
+                                  onTap: () =>
+                                      _copyText('端点地址', service.endpointUrl),
                                   child: const Padding(
                                     padding: EdgeInsets.all(2),
                                     child: Icon(
@@ -281,6 +398,120 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                       ),
                     ),
                   ],
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      const Text('客户端  ', style: TextStyle(fontSize: 12)),
+                      Expanded(
+                        child: DropdownButton<String>(
+                          isDense: true,
+                          isExpanded: true,
+                          value: service.selectedClient,
+                          items: [
+                            for (final name in service.clientNames)
+                              DropdownMenuItem(
+                                value: name,
+                                child: Text(
+                                  name,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: service.editingClients
+                              ? null
+                              : (name) {
+                                  if (name == null) return;
+                                  setState(() => _revealToken = false);
+                                  service.selectClient(name);
+                                },
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '添加独立客户端',
+                        onPressed: service.editingClients || cfg.token.isEmpty
+                            ? null
+                            : _addClient,
+                        icon: const Icon(
+                          Icons.person_add_alt_outlined,
+                          size: 18,
+                        ),
+                      ),
+                      if (service.selectedClient != McpService.defaultClient)
+                        IconButton(
+                          tooltip: '撤销此客户端令牌',
+                          onPressed: service.editingClients
+                              ? null
+                              : _removeClient,
+                          icon: const Icon(
+                            Icons.person_remove_outlined,
+                            size: 18,
+                          ),
+                        ),
+                    ],
+                  ),
+                  const Text(
+                    '请为每个客户端单独生成令牌。共享范围按客户端设置，审批策略对所有客户端生效。',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  if (service.isRunning) ...[
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        onPressed: () =>
+                            service.emergencyRevokeAll(stopServer: true),
+                        icon: const Icon(Icons.stop_circle_outlined),
+                        label: const Text('立即停止 MCP 并撤销全部授权'),
+                      ),
+                    ),
+                    const Text(
+                      '已送达远端的操作可能继续执行。锁屏、重连或停服后需要重新共享。',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    SwitchListTile.adaptive(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('允许查询已保存主机并申请连接'),
+                      value: service.allowHostList,
+                      onChanged: (v) => service.setDiscovery(hosts: v),
+                    ),
+                    SwitchListTile.adaptive(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('允许申请打开本地终端'),
+                      value: service.allowLocal,
+                      onChanged: (v) => service.setDiscovery(local: v),
+                    ),
+                    const Text(
+                      '共享终端',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    Text(
+                      '选中后，「${service.selectedClient}」可读取该终端历史和屏幕。',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    if (service.availableSessions.isEmpty)
+                      const Text('当前没有已连接的终端'),
+                    for (final s in service.availableSessions)
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        value: service.isShared(s.id),
+                        onChanged: (v) =>
+                            service.shareSession(s.id, v ?? false),
+                        title: Text(s.title, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(
+                          '${s.addressLabel}\n${s.isLocal ? '本地终端' : 'SFTP · ${service.sharedRoot(s.id) ?? "未共享"}'}${service.grantStatus(s.id)}',
+                        ),
+                        secondary: !s.isLocal && service.isShared(s.id)
+                            ? IconButton(
+                                tooltip: '共享远程目录',
+                                onPressed: () => _chooseRoot(s.id),
+                                icon: const Icon(Icons.folder_open_outlined),
+                              )
+                            : null,
+                      ),
+                  ],
                   if (service.trustedSessionIds.isNotEmpty) ...[
                     const SizedBox(height: 10),
                     Container(
@@ -305,7 +536,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                           const SizedBox(width: 7),
                           Expanded(
                             child: Text(
-                              '当前已有 ${service.trustedSessionIds.length} 个会话处于 AI 自动放行状态',
+                              '「${service.selectedClient}」有 ${service.trustedSessionIds.length} 个会话处于限时授权中',
                               style: const TextStyle(
                                 fontSize: 11.5,
                                 color: NexusColors.amber,
@@ -314,7 +545,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                             ),
                           ),
                           TextButton(
-                            onPressed: () => service.emergencyRevokeAll(),
+                            onPressed: service.revokeClientTrust,
                             style: TextButton.styleFrom(
                               foregroundColor: NexusColors.rose,
                               visualDensity: VisualDensity.compact,
@@ -323,7 +554,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                               ),
                             ),
                             child: const Text(
-                              '全部撤销',
+                              '撤销限时授权',
                               style: TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w600,
@@ -401,7 +632,10 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                             color: NexusColors.borderActive,
                           ),
                         ),
-                        child: const Text('应用', style: TextStyle(fontSize: 11.8)),
+                        child: const Text(
+                          '应用',
+                          style: TextStyle(fontSize: 11.8),
+                        ),
                       ),
                     ],
                   ),
@@ -429,9 +663,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                             border: Border.all(color: NexusColors.borderSubtle),
                           ),
                           child: Text(
-                            _revealToken
-                                ? cfg.token
-                                : _maskedToken(cfg.token),
+                            _revealToken ? cfg.token : _maskedToken(cfg.token),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -459,7 +691,9 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                       IconButton(
                         tooltip: '复制令牌',
                         visualDensity: VisualDensity.compact,
-                        onPressed: () => _copyText('Bearer Token', cfg.token),
+                        onPressed: cfg.token.isEmpty
+                            ? null
+                            : () => _copyText('Bearer Token', cfg.token),
                         icon: const Icon(
                           Icons.copy_rounded,
                           size: 15.5,
@@ -467,17 +701,21 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                         ),
                       ),
                       IconButton(
-                        tooltip: '重新生成令牌（旧客户端将立即失效）',
+                        tooltip: '重新生成此客户端的令牌，旧令牌立即失效',
                         visualDensity: VisualDensity.compact,
-                        onPressed: () {
-                          service.regenerateToken();
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('已重新生成访问令牌，请更新客户端配置'),
-                              backgroundColor: NexusColors.bgElevated,
-                            ),
-                          );
-                        },
+                        onPressed: service.editingClients || cfg.token.isEmpty
+                            ? null
+                            : () async {
+                                setState(() => _revealToken = false);
+                                final ok = await service.regenerateToken();
+                                if (!context.mounted || !ok) return;
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('已重新生成访问令牌，请更新客户端配置'),
+                                    backgroundColor: NexusColors.bgElevated,
+                                  ),
+                                );
+                              },
                         icon: const Icon(
                           Icons.refresh_rounded,
                           size: 15.5,
@@ -527,7 +765,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
             _CollapsibleSectionCard(
               icon: Icons.integration_instructions_outlined,
               title: '客户端接入配置',
-              subtitle: 'Antigravity · Claude Code',
+              subtitle: '${service.selectedClient} · Antigravity / Claude Code',
               expanded: _showClientConfig,
               onToggle: () =>
                   setState(() => _showClientConfig = !_showClientConfig),
@@ -552,10 +790,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                         visualDensity: VisualDensity.compact,
                         padding: const EdgeInsets.symmetric(horizontal: 8),
                       ),
-                      child: const Text(
-                        '清空',
-                        style: TextStyle(fontSize: 11.2),
-                      ),
+                      child: const Text('清空', style: TextStyle(fontSize: 11.2)),
                     )
                   : null,
               child: _buildAuditLogList(),
@@ -732,11 +967,11 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
         copyLabel = 'Antigravity MCP 配置';
       case _ClientConfigTab.claudeCli:
         snippet = service.buildClaudeCodeCliCommand();
-        hint = '在终端执行此命令即可一键注册到 Claude Code';
+        hint = '命令包含访问令牌，注意终端历史记录。优先使用个人配置文件。';
         copyLabel = 'Claude Code CLI 命令';
       case _ClientConfigTab.claudeJson:
         snippet = service.buildClaudeCodeJsonConfig();
-        hint = '粘贴到项目根目录 .mcp.json 或 ~/.claude.json 中';
+        hint = '粘贴到个人 ~/.claude.json，避免把令牌提交到项目仓库。';
         copyLabel = 'Claude Code JSON 配置';
     }
 
@@ -767,7 +1002,9 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                   setState(() => _clientTab = _ClientConfigTab.claudeJson),
             ),
             FilledButton.tonalIcon(
-              onPressed: () => _copyText(copyLabel, snippet),
+              onPressed: service.config.token.isEmpty
+                  ? null
+                  : () => _copyText(copyLabel, snippet),
               style: FilledButton.styleFrom(
                 visualDensity: VisualDensity.compact,
                 padding: const EdgeInsets.symmetric(
@@ -798,7 +1035,12 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
             border: Border.all(color: NexusColors.borderSubtle),
           ),
           child: SelectableText(
-            snippet,
+            _revealToken
+                ? snippet
+                : snippet.replaceFirst(
+                    'Bearer ${service.config.token}',
+                    'Bearer ••••••••',
+                  ),
             style: TextStyle(
               fontFamily: NexusTheme.monospaceFontFamily,
               fontSize: 11.2,
@@ -1108,9 +1350,7 @@ class _CollapsibleSectionCard extends StatelessWidget {
       shape: RoundedRectangleBorder(
         borderRadius: radius,
         side: BorderSide(
-          color: expanded
-              ? NexusColors.borderActive
-              : NexusColors.borderSubtle,
+          color: expanded ? NexusColors.borderActive : NexusColors.borderSubtle,
         ),
       ),
       clipBehavior: Clip.antiAlias,

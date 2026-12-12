@@ -3,20 +3,20 @@ import 'dart:async';
 /// Permission policy controlling what MCP clients are allowed to do.
 enum McpAccessPolicy {
   /// Only read-only tools are permitted (list sessions/hosts, read terminal, SFTP list/read).
-  readOnly('read_only', '仅只读（最安全）', '只允许查询会话、读取终端屏幕和读取 SFTP 文件，禁止执行命令或修改文件'),
+  readOnly('read_only', '仅只读', '只允许查看手动共享的终端和已授权的 SFTP 目录，禁止执行命令或修改文件'),
 
   /// Every write/exec/connect action requires an explicit in-app confirmation prompt.
   confirmWrites(
     'confirm_writes',
     '写入与执行需确认（推荐）',
-    '只读操作直接放行；执行命令、终端输入、建连与写入文件会弹出确认卡片（可临时授权单个会话）',
+    '仅开放手动共享的内容，所有执行、交互、建连与文件写入均逐次确认',
   ),
 
   /// Normal writes proceed automatically on user-trusted sessions; untrusted sessions & high-risk commands still prompt.
   sessionAutoApprove(
     'session_auto_approve',
-    '高危拦截（非高危自动放行）',
-    '普通命令与写入自动执行；高危命令（rm -rf / reboot / sudo / 写系统敏感路径等）仍会强制弹窗确认',
+    '限时授权 SSH 命令',
+    '可对当前客户端和连接授权 5 分钟的独立 SSH 命令。高危命令、终端输入、建连和文件写入仍逐次确认',
   );
 
   const McpAccessPolicy(this.storageValue, this.label, this.description);
@@ -169,7 +169,6 @@ class McpConfig {
     return {
       'enabled': enabled,
       'port': port,
-      'token': token,
       'policy': policy.storageValue,
       'default_exec_timeout_sec': defaultExecTimeoutSec,
       'max_output_bytes': maxOutputBytes,
@@ -180,7 +179,8 @@ class McpConfig {
 
   factory McpConfig.fromJson(Map<String, dynamic> json) {
     final rawPort = (json['port'] as num?)?.toInt() ?? 47321;
-    final rawTimeout = (json['default_exec_timeout_sec'] as num?)?.toInt() ?? 30;
+    final rawTimeout =
+        (json['default_exec_timeout_sec'] as num?)?.toInt() ?? 30;
     final rawMaxBytes = (json['max_output_bytes'] as num?)?.toInt() ?? 262144;
     final rawApprovalTimeout =
         (json['approval_timeout_sec'] as num?)?.toInt() ?? 90;
@@ -212,6 +212,7 @@ enum McpApprovalDecision {
 
 class McpApprovalRequest {
   McpApprovalRequest({
+    this.clientName,
     required this.id,
     required this.toolName,
     required this.title,
@@ -224,6 +225,7 @@ class McpApprovalRequest {
     this.pendingUserInput,
     this.canClearInput = false,
     this.alreadyAutoApproved = false,
+    this.canTrustExec = false,
     DateTime? createdAt,
     DateTime? expiresAt,
   }) : createdAt = createdAt ?? DateTime.now(),
@@ -233,6 +235,7 @@ class McpApprovalRequest {
        completer = Completer<McpApprovalDecision>();
 
   final String id;
+  final String? clientName;
   final String toolName;
   final String title;
   final String summary;
@@ -253,6 +256,7 @@ class McpApprovalRequest {
   /// True when the request would normally have been auto-approved by policy or
   /// session trust, and was paused specifically to avoid colliding with user input.
   final bool alreadyAutoApproved;
+  final bool canTrustExec;
 
   final DateTime createdAt;
   final DateTime expiresAt;
@@ -316,38 +320,23 @@ class McpRiskAnalyzer {
       RegExp(r'\b(?:mkfs(?:\.\w+)?|fdisk|parted|wipefs|shred)\b'),
       '包含磁盘格式化或分区破坏命令',
     ),
-    (
-      RegExp(r'\bdd\s+[^\n]*\bof\s*=\s*/dev/'),
-      '直接向块设备写入数据 (dd of=/dev/...)',
-    ),
+    (RegExp(r'\bdd\s+[^\n]*\bof\s*=\s*/dev/'), '直接向块设备写入数据 (dd of=/dev/...)'),
     (
       RegExp(r'\b(?:shutdown|reboot|poweroff|halt|init\s+[06])\b'),
       '包含系统关机或重启指令',
     ),
-    (
-      RegExp(r'\b(?:chmod|chown)\s+[^\n]*-R\b'),
-      '包含递归权限/属主变更',
-    ),
+    (RegExp(r'\b(?:chmod|chown)\s+[^\n]*-R\b'), '包含递归权限/属主变更'),
     (
       RegExp(r'\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b'),
       '包含从网络直接管道执行脚本',
     ),
-    (
-      RegExp(r'\bsudo\b'),
-      '包含提权操作 (sudo)',
-    ),
+    (RegExp(r'\bsudo\b'), '包含提权操作 (sudo)'),
     (
       RegExp(r'\b(?:passwd|userdel|visudo|iptables\s+-F|ufw\s+disable)\b'),
       '包含账户/防火墙敏感变更',
     ),
-    (
-      RegExp(r'>\s*/dev/(?:sd|nvme|vd|hd|xvd)'),
-      '直接重定向写入物理设备节点',
-    ),
-    (
-      RegExp(r':\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:'),
-      '检测到 Fork 炸弹特征',
-    ),
+    (RegExp(r'>\s*/dev/(?:sd|nvme|vd|hd|xvd)'), '直接重定向写入物理设备节点'),
+    (RegExp(r':\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:'), '检测到 Fork 炸弹特征'),
   ];
 
   static final List<(RegExp, String)> _sensitiveWritePathRules = [

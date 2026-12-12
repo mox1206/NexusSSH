@@ -10,6 +10,7 @@ import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_lock_settings_dialog.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/ssh_auth_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_editor_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_key_dialog.dart';
 import 'package:nexus_ssh/src/ui/hosts_view.dart';
@@ -24,8 +25,10 @@ class WorkspaceScreen extends StatefulWidget {
 
   static Color _phaseDotColor(SessionPhase phase) {
     return switch (phase) {
-      SessionPhase.connecting || SessionPhase.verifyHostKey => NexusColors.amber,
-      SessionPhase.connected || SessionPhase.sftpProgress => NexusColors.emerald,
+      SessionPhase.connecting ||
+      SessionPhase.verifyHostKey => NexusColors.amber,
+      SessionPhase.connected ||
+      SessionPhase.sftpProgress => NexusColors.emerald,
       SessionPhase.disconnected => NexusColors.textMuted,
       SessionPhase.error => NexusColors.rose,
     };
@@ -73,6 +76,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     if (!controller.initialized ||
         controller.isAppLocked ||
         controller.privacyShieldActive ||
+        controller.authChallenge != null ||
+        controller.initError != null ||
         controller.closePromptPending ||
         controller.shortcutRecordingActive) {
       return false;
@@ -319,6 +324,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           );
         }
 
+        if (controller.initError case final error?) {
+          return Scaffold(
+            body: Center(child: Text('安全存储初始化失败，工作区和 MCP 已停用。请检查后重启。\n$error')),
+          );
+        }
         final width = MediaQuery.sizeOf(context).width;
         final isDesktop = width >= 780;
         final activeSession = controller.activeSession;
@@ -366,22 +376,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                   children: [
                     if (controller.sessions.isNotEmpty)
                       _DesktopSessionTabBar(controller: controller),
-                    if (controller.initError != null)
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 8,
-                        ),
-                        color: NexusColors.rose.withValues(alpha: 0.15),
-                        child: Text(
-                          '存储初始化提示: ${controller.initError}',
-                          style: const TextStyle(
-                            color: NexusColors.rose,
-                            fontSize: 12.5,
-                          ),
-                        ),
-                      ),
                     Expanded(
                       child: activeSession == null
                           ? HostsVaultView(controller: controller)
@@ -409,13 +403,47 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 onPointerCancel: (e) => _activePointers.remove(e.pointer),
                 child: ExcludeFocus(
                   excluding:
-                      controller.isAppLocked || controller.privacyShieldActive,
+                      controller.authChallenge != null ||
+                      controller.isAppLocked ||
+                      controller.privacyShieldActive,
                   child: AbsorbPointer(
                     absorbing: _suppressResizePointers,
                     child: SafeArea(child: mainLayout),
                   ),
                 ),
               ),
+              if (controller.remoteAction case final action?)
+                Positioned(
+                  left: 12,
+                  right: 12,
+                  bottom: 12,
+                  child: Material(
+                    elevation: 8,
+                    borderRadius: BorderRadius.circular(12),
+                    child: ListTile(
+                      title: Text(action.link ? '远端请求打开网页' : '远端请求写入剪贴板'),
+                      subtitle: Text(
+                        action.value,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: Wrap(
+                        children: [
+                          TextButton(
+                            onPressed: () =>
+                                controller.resolveRemoteAction(false),
+                            child: const Text('拒绝'),
+                          ),
+                          TextButton(
+                            onPressed: () =>
+                                controller.resolveRemoteAction(true),
+                            child: const Text('允许本次'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               if (pendingPrompt != null)
                 Positioned.fill(
                   child: HostKeyVerificationOverlay(
@@ -424,7 +452,16 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                     prompt: pendingPrompt,
                   ),
                 ),
-              if (mcpService != null)
+              if (controller.authChallenge case final challenge?)
+                Positioned.fill(
+                  child: SshAuthDialog(
+                    key: ValueKey(challenge.id),
+                    challenge: challenge,
+                    onSubmit: (answers) =>
+                        controller.answerChallenge(challenge, answers),
+                  ),
+                )
+              else if (mcpService != null)
                 Positioned.fill(
                   child: McpWorkspaceOverlay(
                     service: mcpService,
@@ -540,10 +577,7 @@ class _MobileActiveSessionsFloatingBar extends StatelessWidget {
 }
 
 class _DesktopSidebar extends StatelessWidget {
-  const _DesktopSidebar({
-    required this.controller,
-    required this.onNewHost,
-  });
+  const _DesktopSidebar({required this.controller, required this.onNewHost});
 
   static const double _expandedWidth = 216;
   static const double _collapsedWidth = 58;
@@ -555,14 +589,12 @@ class _DesktopSidebar extends StatelessWidget {
     try {
       final res = await controller.syncWebDav();
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(res.message)));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(res.message)));
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('同步失败: $e')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('同步失败: $e')));
     }
   }
 
@@ -858,7 +890,11 @@ class _ExpandedSidebarContent extends StatelessWidget {
         ),
 
         // 5. Equal-width Icon Utility Dock Footer
-        const Divider(height: 1, thickness: 0.8, color: NexusColors.borderSubtle),
+        const Divider(
+          height: 1,
+          thickness: 0.8,
+          color: NexusColors.borderSubtle,
+        ),
         _SidebarFooterDock(
           controller: controller,
           onQuickWebDavSync: onQuickWebDavSync,
@@ -1106,11 +1142,7 @@ class _CollapsedSidebarContent extends StatelessWidget {
           const Spacer(),
 
         // Compact vertical utility dock
-        Container(
-          width: 28,
-          height: 0.8,
-          color: NexusColors.borderSubtle,
-        ),
+        Container(width: 28, height: 0.8, color: NexusColors.borderSubtle),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 8),
           child: Column(
@@ -1128,7 +1160,9 @@ class _CollapsedSidebarContent extends StatelessWidget {
                           child: CircularProgressIndicator(strokeWidth: 1.8),
                         )
                       : Icon(
-                          _syncModeIcon(controller.webDavConfig.defaultSyncMode),
+                          _syncModeIcon(
+                            controller.webDavConfig.defaultSyncMode,
+                          ),
                           size: 16,
                           color: NexusColors.emerald,
                         ),
@@ -1714,9 +1748,10 @@ class _CrispContextMenuRoute<T> extends PopupRoute<T> {
   ) {
     final fade = animation.drive(CurveTween(curve: Curves.easeOut));
     final scale = animation.drive(
-      Tween<double>(begin: 0.96, end: 1.0).chain(
-        CurveTween(curve: Curves.easeOutCubic),
-      ),
+      Tween<double>(
+        begin: 0.96,
+        end: 1.0,
+      ).chain(CurveTween(curve: Curves.easeOutCubic)),
     );
     return MediaQuery.removePadding(
       context: context,

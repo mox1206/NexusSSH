@@ -74,14 +74,32 @@ pub extern "C" fn nexus_register_callbacks(
     status_cb: Option<DartStatusCallback>,
 ) {
     let has_status = status_cb.is_some();
-    OUTPUT_CB_ADDR.store(output_cb.map(|f| f as usize).unwrap_or(0), Ordering::Release);
-    STATUS_CB_ADDR.store(status_cb.map(|f| f as usize).unwrap_or(0), Ordering::Release);
+    OUTPUT_CB_ADDR.store(
+        output_cb.map(|f| f as usize).unwrap_or(0),
+        Ordering::Release,
+    );
+    STATUS_CB_ADDR.store(
+        status_cb.map(|f| f as usize).unwrap_or(0),
+        Ordering::Release,
+    );
     ssh::register_sinks(forward_output_to_dart, forward_status_to_dart, has_status);
 }
 
 #[no_mangle]
 pub extern "C" fn nexus_init_core(data_dir: *const c_char) -> *mut c_char {
-    let resp = match cstr_to_str(data_dir).and_then(store::init_store) {
+    initialize_core(data_dir, None)
+}
+
+#[no_mangle]
+pub extern "C" fn nexus_init_secure(data_dir: *const c_char, key: *const u8) -> *mut c_char {
+    if key.is_null() || cfg!(windows) {
+        return into_c_string(ApiResponse::<Vec<HostProfile>>::err("无效的系统密钥"));
+    }
+    initialize_core(data_dir, Some(unsafe { &*key.cast::<[u8; 32]>() }))
+}
+
+fn initialize_core(data_dir: *const c_char, key: Option<&[u8; 32]>) -> *mut c_char {
+    let resp = match cstr_to_str(data_dir).and_then(|dir| store::init_store_with_key(dir, key)) {
         Ok(hosts) => {
             let _ = ssh::runtime();
             let redacted: Vec<HostProfile> =
@@ -159,6 +177,59 @@ pub extern "C" fn nexus_delete_snippet(snippet_id: *const c_char) -> *mut c_char
         Err(e) => ApiResponse::<bool>::err(e),
     };
     into_c_string(resp)
+}
+
+#[no_mangle]
+pub extern "C" fn nexus_answer_auth(request_id: *const c_char, answers: *const c_char) -> u8 {
+    let Ok(id) = cstr_to_str(request_id) else {
+        return 0;
+    };
+    let Ok(raw) = cstr_to_str(answers) else {
+        return 0;
+    };
+    let Ok(values) = serde_json::from_str::<Option<Vec<String>>>(raw) else {
+        return 0;
+    };
+    ssh::answer_auth_request(id, values) as u8
+}
+
+#[no_mangle]
+pub extern "C" fn nexus_verify_manifest(
+    public_key: *const c_char,
+    payload: *const c_char,
+    signature: *const c_char,
+) -> u8 {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let decode = |p| STANDARD.decode(cstr_to_str(p).ok()?).ok();
+    let (Some(key), Some(message), Some(sig)) =
+        (decode(public_key), decode(payload), decode(signature))
+    else {
+        return 0;
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(&message, &sig)
+        .is_ok() as u8
+}
+
+#[test]
+fn manifest_requires_signed_content() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+    let keys = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(keys.as_ref()).unwrap();
+    let encode = |x: &[u8]| CString::new(STANDARD.encode(x)).unwrap();
+    let public = encode(pair.public_key().as_ref());
+    let sig = encode(pair.sign(b"release").as_ref());
+    for (message, expected) in [("release", 1), ("changed", 0)] {
+        let payload = encode(message.as_bytes());
+        assert_eq!(
+            nexus_verify_manifest(public.as_ptr(), payload.as_ptr(), sig.as_ptr()),
+            expected
+        );
+    }
 }
 
 // --- Known Hosts (TOFU) FFI ---
@@ -290,10 +361,7 @@ pub extern "C" fn nexus_sftp_list_dir(
 }
 
 #[no_mangle]
-pub extern "C" fn nexus_sftp_mkdir(
-    session_id: *const c_char,
-    path: *const c_char,
-) -> *mut c_char {
+pub extern "C" fn nexus_sftp_mkdir(session_id: *const c_char, path: *const c_char) -> *mut c_char {
     let result = (|| {
         let sid = cstr_to_str(session_id)?;
         let p = cstr_to_str(path)?;

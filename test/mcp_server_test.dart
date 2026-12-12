@@ -1,3 +1,5 @@
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
 import 'dart:convert';
 import 'dart:io';
 
@@ -159,6 +161,10 @@ class _FakeMcpGateway implements McpTerminalGateway {
       throw StateError('未找到会话: $sessionId');
     }
     writtenPayloads.add(rawData);
+    if (rawData == '\x05\x15') {
+      terminal.write('\r\x1b[2Kuser@demo:~\$ ');
+      return;
+    }
     terminal.write(rawData.replaceAll('\r', '\r\n'));
   }
 
@@ -173,11 +179,7 @@ class _FakeMcpGateway implements McpTerminalGateway {
       throw StateError('simulated rust transport crash');
     }
     executedCommands.add(command);
-    return SshExecResult(
-      stdout: 'ok:$command\n',
-      stderr: '',
-      exitCode: 0,
-    );
+    return SshExecResult(stdout: 'ok:$command\n', stderr: '', exitCode: 0);
   }
 
   @override
@@ -330,6 +332,7 @@ Future<int> _pickFreeLoopbackPort() async {
 }
 
 void main() {
+  setUp(() => FlutterSecureStorage.setMockInitialValues({}));
   group('McpService & Streamable HTTP integration', () {
     late Directory tempDir;
     late _FakeMcpGateway gateway;
@@ -354,6 +357,7 @@ void main() {
       await service.initialize(tempDir.path);
       await service.updatePort(port);
       await service.setEnabled(true);
+      service.shareSession('sess-ssh-1', true);
     });
 
     tearDown(() async {
@@ -361,6 +365,122 @@ void main() {
       HttpOverrides.global = previousHttpOverrides;
       if (tempDir.existsSync()) {
         await tempDir.delete(recursive: true);
+      }
+    });
+
+    test('independent credentials isolate visibility, HTTP sessions and revocation', () async {
+      const sid = 'sess-ssh-1';
+      final first = service.config.token;
+      const initialize = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize'};
+      final session = (await _rawPost(
+        port,
+        '/mcp',
+        token: first,
+        body: initialize,
+      )).headers['mcp-session-id']!;
+      service.setDiscovery(hosts: true, local: true);
+      service.shareSession(sid, true, sftpRoot: '/app');
+      expect(await service.addClient('Editor'), isTrue);
+      expect(await service.addClient('Editor'), isFalse);
+      final second = service.config.token;
+      expect(second, isNot(first));
+      expect(service.allowHostList, isFalse);
+      expect(service.allowLocal, isFalse);
+      expect(service.isShared(sid), isFalse);
+      expect(service.buildClaudeCodeJsonConfig(), contains(second));
+
+      const list = {
+        'jsonrpc': '2.0',
+        'id': 2,
+        'method': 'tools/call',
+        'params': {'name': 'list_sessions', 'arguments': {}},
+      };
+      Future<int> visibleCount(String token) async {
+        final response = await _rawPost(port, '/mcp', token: token, body: list);
+        final rpc = jsonDecode(response.body);
+        return jsonDecode(rpc['result']['content'].first['text'])['count']
+            as int;
+      }
+
+      expect(await visibleCount(first), 1);
+      expect(await visibleCount(second), 0);
+      expect(
+        (await _rawPost(
+          port,
+          '/mcp',
+          token: second,
+          sessionId: session,
+          body: list,
+        )).status,
+        HttpStatus.notFound,
+      );
+      service.shareSession(sid, true);
+      expect(service.sharedRoot(sid), isNull);
+      const read = {
+        'jsonrpc': '2.0',
+        'id': 3,
+        'method': 'tools/call',
+        'params': {
+          'name': 'sftp_read_file',
+          'arguments': {'session_id': sid, 'path': '/app/config.yaml'},
+        },
+      };
+      final denied = await _rawPost(port, '/mcp', token: second, body: read);
+      expect(jsonDecode(denied.body)['result']['isError'], isTrue);
+      final allowed = await _rawPost(port, '/mcp', token: first, body: read);
+      expect(jsonDecode(allowed.body)['result']['isError'], isFalse);
+      final pending = service.callToolForTesting('exec_command', {
+        'session_id': sid,
+        'command': 'pwd',
+      });
+      expect(service.nextApproval!.clientName, 'Editor');
+      expect(await service.removeClient(), isTrue);
+      expect((await pending).isError, isTrue);
+      expect(
+        (await _rawPost(port, '/mcp', token: second, body: list)).status,
+        HttpStatus.unauthorized,
+      );
+      expect(
+        (await _rawPost(
+          port,
+          '/mcp',
+          token: first,
+          sessionId: session,
+          body: list,
+        )).status,
+        HttpStatus.ok,
+      );
+      expect(service.sharedRoot(sid), '/app');
+      expect(service.allowHostList, isTrue);
+      expect(service.config.token, first);
+      expect(gateway.executedCommands, isEmpty);
+    });
+
+    test('old token migrates to secure storage and revoked credentials stay revoked', () async {
+      await service.setEnabled(false);
+      FlutterSecureStorage.setMockInitialValues({});
+      final legacy = McpService.generateSecureToken();
+      final file = File('${tempDir.path}/mcp_config_v1.json');
+      await file.writeAsString(jsonEncode({'token': legacy}));
+      final migrated = McpService(gateway: gateway);
+      addTearDown(migrated.dispose);
+      await migrated.initialize(tempDir.path);
+      expect(migrated.config.token, legacy);
+      expect(await migrated.addClient('Editor'), isTrue);
+      final second = migrated.config.token;
+      expect(await migrated.regenerateToken(), isTrue);
+      final renewed = migrated.config.token;
+      expect(renewed, isNot(second));
+      final reloaded = McpService(gateway: gateway);
+      addTearDown(reloaded.dispose);
+      await reloaded.initialize(tempDir.path);
+      expect(reloaded.config.token, legacy);
+      reloaded.selectClient('Editor');
+      expect(reloaded.config.token, renewed);
+      expect(reloaded.isShared('sess-ssh-1'), isFalse);
+      final plain = await file.readAsString();
+      for (final value in [legacy, second, renewed]) {
+        expect(plain.contains(value), isFalse);
       }
     });
 
@@ -468,6 +588,112 @@ void main() {
       expect(tools.length, 11);
     });
 
+    test('shared terminal and SFTP roots are opt-in, separate, and revoked on lock', () async {
+      const sid = 'sess-ssh-1';
+      Future<McpToolResult> read(String path) => service.callToolForTesting(
+        'sftp_read_file',
+        {'session_id': sid, 'path': path},
+      );
+      service.setPolicy(McpAccessPolicy.readOnly);
+      service.shareSession(sid, false);
+      final list = await service.callToolForTesting('list_sessions', {});
+      expect((list.data as Map)['sessions'], isEmpty);
+      expect(
+        (await service.callToolForTesting('read_terminal', {
+          'session_id': sid,
+        })).isError,
+        isTrue,
+      );
+      service.shareSession(sid, true);
+      expect((await read('/app/config.yaml')).isError, isTrue);
+      service.shareSession(sid, true, sftpRoot: '/app');
+      final shared = await service.callToolForTesting('list_sessions', {});
+      expect(
+        ((shared.data as Map)['sessions'] as List).single['shared_sftp_root'],
+        '/app',
+      );
+      expect((await read('/app/config.yaml')).isError, isFalse);
+      expect((await read('/app2/config.yaml')).isError, isTrue);
+      expect((await read('/app/../config.yaml')).isError, isTrue);
+      gateway.locked = true;
+      service.onWorkspaceChanged();
+      gateway.locked = false;
+      expect(service.isShared(sid), isFalse);
+    });
+
+    test('rotation cancels pending requests and emergency revoke cannot auto-run anything', () async {
+      const sid = 'sess-ssh-1';
+      const args = {'session_id': sid, 'command': 'pwd'};
+      service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+      final pending = service.callToolForTesting('exec_command', args);
+      final request = service.nextApproval!;
+      expect(request.canTrustExec, isFalse);
+      final previous = service.config.token;
+      await service.regenerateToken();
+      expect(service.config.token, isNot(previous));
+      expect((await pending).isError, isTrue);
+      expect(service.nextApproval, isNull);
+      service.resolveApproval(request.id, McpApprovalDecision.allowSession);
+      service.shareSession(sid, true);
+      service.emergencyRevokeAll();
+      expect(
+        (await service.callToolForTesting('exec_command', args)).isError,
+        isTrue,
+      );
+      expect(gateway.executedCommands, isEmpty);
+      expect(
+        (await service.callToolForTesting('open_local_terminal', {})).isError,
+        isTrue,
+      );
+    });
+
+    test(
+      'Enter and new user input during approval never submit a draft',
+      () async {
+        const sid = 'sess-ssh-1';
+        gateway.terminal.write(r'user@demo:~$ ');
+        final pending = service.callToolForTesting('write_terminal', {
+          'session_id': sid,
+          'text': 'pwd',
+          'wait_ms': 0,
+        });
+        final request = service.nextApproval!;
+        gateway.terminal.write('echo');
+        service.resolveApproval(request.id, McpApprovalDecision.allowOnce);
+        expect((await pending).isError, isTrue);
+        final enter = service.callToolForTesting('write_terminal', {
+          'session_id': sid,
+          'control_key': 'enter',
+          'wait_ms': 0,
+        });
+        expect(service.nextApproval!.hasPendingUserInput, isTrue);
+        service.resolveApproval(
+          service.nextApproval!.id,
+          McpApprovalDecision.allowOnce,
+        );
+        expect((await enter).isError, isTrue);
+        expect(gateway.writtenPayloads, isEmpty);
+      },
+    );
+
+    test('SFTP approval previews changes and rejects a stale file', () async {
+      const sid = 'sess-ssh-1', path = '/app/config.yaml';
+      service.shareSession(sid, true, sftpRoot: '/app');
+      final write = service.callToolForTesting('sftp_write_file', {
+        'session_id': sid,
+        'path': path,
+        'content': 'port: 1234\nmode: prod\n',
+      });
+      await Future<void>.delayed(Duration.zero);
+      final request = service.nextApproval!;
+      expect(request.detail, contains('- port: 8080'));
+      expect(request.detail, contains('+ port: 1234'));
+      gateway.remoteFiles[path] = 'other change';
+      service.resolveApproval(request.id, McpApprovalDecision.allowOnce);
+      expect((await write).isError, isTrue);
+      expect(gateway.remoteFiles[path], 'other change');
+    });
+
     test('read-only tools work cleanly and redact host credentials', () async {
       final token = service.config.token;
       service.setPolicy(McpAccessPolicy.readOnly);
@@ -532,164 +758,242 @@ void main() {
       expect(gateway.executedCommands, isEmpty);
     });
 
-    test('approval queue, session trust, and high-risk interception work', () async {
-      final token = service.config.token;
-      service.setPolicy(McpAccessPolicy.confirmWrites);
+    test(
+      'approval queue, session trust, and high-risk interception work',
+      () async {
+        final token = service.config.token;
+        service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+        service.shareSession('sess-ssh-1', true, sftpRoot: '/app');
+        Future<String> initializeClient() async {
+          final response = await _rawPost(
+            port,
+            '/mcp',
+            token: token,
+            body: {
+              'jsonrpc': '2.0',
+              'id': 1,
+              'method': 'initialize',
+              'params': {},
+            },
+          );
+          return response.headers['mcp-session-id']!;
+        }
 
-      // 1. Trigger exec_command -> waits for approval
-      final firstFuture = _rawPost(
-        port,
-        '/mcp',
-        token: token,
-        body: {
-          'jsonrpc': '2.0',
-          'id': 20,
-          'method': 'tools/call',
-          'params': {
-            'name': 'exec_command',
-            'arguments': {'session_id': 'sess-ssh-1', 'command': 'uname -a'},
-          },
-        },
-      );
+        final firstClient = await initializeClient();
 
-      // Wait for approval request to appear
-      for (var i = 0; i < 30 && service.nextApproval == null; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
-      final req1 = service.nextApproval;
-      expect(req1, isNotNull);
-      expect(req1!.isHighRisk, isFalse);
-
-      // Approve for entire session
-      service.resolveApproval(req1.id, McpApprovalDecision.allowSession);
-      final firstRes = await firstFuture;
-      final firstJson = jsonDecode(firstRes.body) as Map<String, dynamic>;
-      expect((firstJson['result'] as Map)['isError'], isFalse);
-      expect(gateway.executedCommands, contains('uname -a'));
-      expect(service.trustedSessionIds, contains('sess-ssh-1'));
-
-      // 2. Subsequent safe command auto-approves without prompting!
-      final secondRes = await _rawPost(
-        port,
-        '/mcp',
-        token: token,
-        body: {
-          'jsonrpc': '2.0',
-          'id': 21,
-          'method': 'tools/call',
-          'params': {
-            'name': 'exec_command',
-            'arguments': {'session_id': 'sess-ssh-1', 'command': 'df -h'},
-          },
-        },
-      );
-      final secondJson = jsonDecode(secondRes.body) as Map<String, dynamic>;
-      expect((secondJson['result'] as Map)['isError'], isFalse);
-      expect(gateway.executedCommands, contains('df -h'));
-
-      // 3. High-risk command STILL prompts even on a trusted session!
-      final riskyFuture = _rawPost(
-        port,
-        '/mcp',
-        token: token,
-        body: {
-          'jsonrpc': '2.0',
-          'id': 22,
-          'method': 'tools/call',
-          'params': {
-            'name': 'exec_command',
-            'arguments': {
-              'session_id': 'sess-ssh-1',
-              'command': 'rm -rf /tmp/demo',
+        // 1. Trigger exec_command -> waits for approval
+        final firstFuture = _rawPost(
+          port,
+          '/mcp',
+          token: token,
+          sessionId: firstClient,
+          body: {
+            'jsonrpc': '2.0',
+            'id': 20,
+            'method': 'tools/call',
+            'params': {
+              'name': 'exec_command',
+              'arguments': {'session_id': 'sess-ssh-1', 'command': 'uname -a'},
             },
           },
-        },
-      );
-      for (var i = 0; i < 30 && service.nextApproval == null; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
-      final riskyReq = service.nextApproval;
-      expect(riskyReq, isNotNull);
-      expect(riskyReq!.isHighRisk, isTrue);
+        );
 
-      // Reject high-risk command
-      service.resolveApproval(riskyReq.id, McpApprovalDecision.deny);
-      final riskyRes = await riskyFuture;
-      final riskyJson = jsonDecode(riskyRes.body) as Map<String, dynamic>;
-      expect((riskyJson['result'] as Map)['isError'], isTrue);
-      final riskyText =
-          ((riskyJson['result'] as Map)['content'] as List).first['text']
-              as String;
-      expect(riskyText, contains('用户已拒绝'));
-      expect(riskyText, isNot(contains('超时')));
-      expect(gateway.executedCommands, isNot(contains('rm -rf /tmp/demo')));
-    });
+        // Wait for approval request to appear
+        for (var i = 0; i < 30 && service.nextApproval == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        final req1 = service.nextApproval;
+        expect(req1, isNotNull);
+        expect(req1!.isHighRisk, isFalse);
 
-    test('rejects all tool calls when app is locked & isolates crashes', () async {
-      final token = service.config.token;
-      service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+        // Approve for entire session
+        service.resolveApproval(req1.id, McpApprovalDecision.allowSession);
+        final firstRes = await firstFuture;
+        final firstJson = jsonDecode(firstRes.body) as Map<String, dynamic>;
+        expect((firstJson['result'] as Map)['isError'], isFalse);
+        expect(gateway.executedCommands, contains('uname -a'));
+        expect(service.trustedSessionIds, contains('sess-ssh-1'));
 
-      // App locked -> rejected
-      gateway.locked = true;
-      final lockedRes = await _rawPost(
-        port,
-        '/mcp',
-        token: token,
-        body: {
-          'jsonrpc': '2.0',
-          'id': 30,
-          'method': 'tools/call',
-          'params': {'name': 'list_sessions', 'arguments': <String, dynamic>{}},
-        },
-      );
-      final lockedJson = jsonDecode(lockedRes.body) as Map<String, dynamic>;
-      expect((lockedJson['result'] as Map)['isError'], isTrue);
-      gateway.locked = false;
-
-      // Crashing gateway call is isolated; subsequent requests still succeed
-      gateway.throwOnExec = true;
-      final crashRes = await _rawPost(
-        port,
-        '/mcp',
-        token: token,
-        body: {
-          'jsonrpc': '2.0',
-          'id': 31,
-          'method': 'tools/call',
-          'params': {
-            'name': 'exec_command',
-            'arguments': {'session_id': 'sess-ssh-1', 'command': 'boom'},
+        // 2. Subsequent safe command auto-approves without prompting!
+        final secondRes = await _rawPost(
+          port,
+          '/mcp',
+          token: token,
+          sessionId: firstClient,
+          body: {
+            'jsonrpc': '2.0',
+            'id': 21,
+            'method': 'tools/call',
+            'params': {
+              'name': 'exec_command',
+              'arguments': {'session_id': 'sess-ssh-1', 'command': 'df -h'},
+            },
           },
-        },
-      );
-      expect(crashRes.status, HttpStatus.ok);
-      final crashJson = jsonDecode(crashRes.body) as Map<String, dynamic>;
-      expect((crashJson['result'] as Map)['isError'], isTrue);
-      expect(service.isRunning, isTrue);
+        );
+        final secondJson = jsonDecode(secondRes.body) as Map<String, dynamic>;
+        expect((secondJson['result'] as Map)['isError'], isFalse);
+        final otherClient = await initializeClient();
+        Future<void> expectSeparateApproval(
+          String client,
+          String name,
+          Map<String, dynamic> arguments,
+        ) async {
+          final call = _rawPost(
+            port,
+            '/mcp',
+            token: token,
+            sessionId: client,
+            body: {
+              'jsonrpc': '2.0',
+              'id': 24,
+              'method': 'tools/call',
+              'params': {'name': name, 'arguments': arguments},
+            },
+          );
+          for (var i = 0; i < 40 && service.nextApproval == null; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          final req = service.nextApproval!;
+          expect(req.toolName, name);
+          service.resolveApproval(req.id, McpApprovalDecision.deny);
+          await call;
+        }
 
-      gateway.throwOnExec = false;
-      final healthRes = await _rawPost(
-        port,
-        '/mcp',
-        token: token,
-        body: {'jsonrpc': '2.0', 'id': 32, 'method': 'ping'},
-      );
-      expect(healthRes.status, HttpStatus.ok);
+        await expectSeparateApproval(otherClient, 'exec_command', {
+          'session_id': 'sess-ssh-1',
+          'command': 'pwd',
+        });
+        await expectSeparateApproval(firstClient, 'sftp_write_file', {
+          'session_id': 'sess-ssh-1',
+          'path': '/app/note',
+          'content': 'demo',
+        });
+        expect(gateway.remoteFiles.containsKey('/app/note'), isFalse);
+        expect(gateway.executedCommands, contains('df -h'));
 
-      // Port bind conflict is cleanly contained without throwing
-      final conflictService = McpService(gateway: gateway);
-      final started = await conflictService.updatePort(port);
-      expect(started, isTrue); // still disabled, hasn't bound yet
-      await conflictService.setEnabled(true);
-      expect(conflictService.status, McpServerStatus.error);
-      expect(conflictService.lastError, isNotNull);
-      conflictService.dispose();
-    });
+        // 3. High-risk command STILL prompts even on a trusted session!
+        final riskyFuture = _rawPost(
+          port,
+          '/mcp',
+          token: token,
+          sessionId: firstClient,
+          body: {
+            'jsonrpc': '2.0',
+            'id': 22,
+            'method': 'tools/call',
+            'params': {
+              'name': 'exec_command',
+              'arguments': {
+                'session_id': 'sess-ssh-1',
+                'command': 'rm -rf /tmp/demo',
+              },
+            },
+          },
+        );
+        for (var i = 0; i < 30 && service.nextApproval == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        final riskyReq = service.nextApproval;
+        expect(riskyReq, isNotNull);
+        expect(riskyReq!.isHighRisk, isTrue);
+
+        // Reject high-risk command
+        service.resolveApproval(riskyReq.id, McpApprovalDecision.deny);
+        final riskyRes = await riskyFuture;
+        final riskyJson = jsonDecode(riskyRes.body) as Map<String, dynamic>;
+        expect((riskyJson['result'] as Map)['isError'], isTrue);
+        final riskyText =
+            ((riskyJson['result'] as Map)['content'] as List).first['text']
+                as String;
+        expect(riskyText, contains('用户已拒绝'));
+        expect(riskyText, isNot(contains('超时')));
+        expect(gateway.executedCommands, isNot(contains('rm -rf /tmp/demo')));
+      },
+    );
+
+    test(
+      'rejects all tool calls when app is locked & isolates crashes',
+      () async {
+        final token = service.config.token;
+        service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+
+        // App locked -> rejected
+        gateway.locked = true;
+        final lockedRes = await _rawPost(
+          port,
+          '/mcp',
+          token: token,
+          body: {
+            'jsonrpc': '2.0',
+            'id': 30,
+            'method': 'tools/call',
+            'params': {
+              'name': 'list_sessions',
+              'arguments': <String, dynamic>{},
+            },
+          },
+        );
+        final lockedJson = jsonDecode(lockedRes.body) as Map<String, dynamic>;
+        expect((lockedJson['result'] as Map)['isError'], isTrue);
+        gateway.locked = false;
+        service.shareSession('sess-ssh-1', true);
+
+        // Crashing gateway call is isolated; subsequent requests still succeed
+        gateway.throwOnExec = true;
+        final crashFuture = _rawPost(
+          port,
+          '/mcp',
+          token: token,
+          body: {
+            'jsonrpc': '2.0',
+            'id': 31,
+            'method': 'tools/call',
+            'params': {
+              'name': 'exec_command',
+              'arguments': {'session_id': 'sess-ssh-1', 'command': 'boom'},
+            },
+          },
+        );
+        for (var i = 0; i < 40 && service.nextApproval == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        service.resolveApproval(
+          service.nextApproval!.id,
+          McpApprovalDecision.allowOnce,
+        );
+        final crashRes = await crashFuture;
+        expect(crashRes.status, HttpStatus.ok);
+        final crashJson = jsonDecode(crashRes.body) as Map<String, dynamic>;
+        expect((crashJson['result'] as Map)['isError'], isTrue);
+        expect(service.isRunning, isTrue);
+
+        gateway.throwOnExec = false;
+        final healthRes = await _rawPost(
+          port,
+          '/mcp',
+          token: token,
+          body: {'jsonrpc': '2.0', 'id': 32, 'method': 'ping'},
+        );
+        expect(healthRes.status, HttpStatus.ok);
+
+        // Port bind conflict is cleanly contained without throwing
+        final conflictService = McpService(gateway: gateway);
+        await conflictService.initialize(
+          '${tempDir.path}${Platform.pathSeparator}conflict',
+        );
+        final started = await conflictService.updatePort(port);
+        expect(started, isTrue); // still disabled, hasn't bound yet
+        await conflictService.setEnabled(true);
+        expect(conflictService.status, McpServerStatus.error);
+        expect(conflictService.lastError, isNotNull);
+        conflictService.dispose();
+      },
+    );
 
     test('generates valid Antigravity and Claude Code client configs', () {
-      final agy =
-          jsonDecode(service.buildAntigravityConfigJson())
-              as Map<String, dynamic>;
+      final agy = jsonDecode(
+        service.buildAntigravityConfigJson(),
+      ) as Map<String, dynamic>;
       final agyEntry =
           (agy['mcpServers'] as Map)['nexus-ssh'] as Map<String, dynamic>;
       expect(agyEntry['url'], 'http://127.0.0.1:$port/mcp');
@@ -703,9 +1007,9 @@ void main() {
       expect(claudeCli, contains('http://127.0.0.1:$port/mcp'));
       expect(claudeCli, contains(service.config.token));
 
-      final claudeJson =
-          jsonDecode(service.buildClaudeCodeJsonConfig())
-              as Map<String, dynamic>;
+      final claudeJson = jsonDecode(
+        service.buildClaudeCodeJsonConfig(),
+      ) as Map<String, dynamic>;
       final claudeEntry =
           (claudeJson['mcpServers'] as Map)['nexus-ssh']
               as Map<String, dynamic>;
@@ -713,7 +1017,7 @@ void main() {
       expect(claudeEntry['url'], 'http://127.0.0.1:$port/mcp');
     });
 
-    test('triggers gentle approval notifications by default, syncs cleanup, persists config, and stores full audit detail', () async {
+    test('triggers gentle approval notifications by default, syncs cleanup, persists config, and removes sensitive audit detail', () async {
       final token = service.config.token;
       expect(service.config.notification.desktopNotification, isTrue);
       expect(service.config.notification.taskbarFlash, isTrue);
@@ -756,12 +1060,12 @@ void main() {
       expect(execRes.status, HttpStatus.ok);
       expect(notifier.syncedPendingCounts, contains(0));
 
-      // Full command is preserved untruncated in audit log detail
+      // No command body is retained in audit history.
       expect(service.auditLog, isNotEmpty);
       final latestAudit = service.auditLog.first;
       expect(latestAudit.toolName, 'exec_command');
       expect(latestAudit.sessionTitle, 'Demo Node');
-      expect(latestAudit.detail, longCmd);
+      expect(latestAudit.detail, isNot(contains(longCmd)));
       expect(latestAudit.summary, isNot(contains('--verbose-end-marker')));
 
       // Test notification uses forceShowWhenFocused
@@ -787,6 +1091,7 @@ void main() {
       );
       final savedJson =
           jsonDecode(savedFile.readAsStringSync()) as Map<String, dynamic>;
+      expect(savedJson.containsKey('token'), isFalse);
       final parsed = McpConfig.fromJson(savedJson);
       expect(parsed.approvalTimeoutSec, 180);
       expect(parsed.notification.desktopNotification, isTrue);
@@ -809,50 +1114,17 @@ void main() {
         );
         addTearDown(service.dispose);
 
-        // Execute a long command in sessionAutoApprove mode inside runAsync
-        // because real loopback sockets cannot complete under FakeAsync.
-        service.setPolicy(McpAccessPolicy.sessionAutoApprove);
-        const longCommand =
-            'find /var/log/nginx -type f -name "*.log" -mtime -7 '
-            '-exec grep -H "502 Bad Gateway" {} + | sort -u --unique-tail-sentinel';
-        await tester.runAsync(() async {
-          final tempDir = await Directory.systemTemp.createTemp(
-            'nexus_mcp_ui_test_',
-          );
-          final prevOverrides = HttpOverrides.current;
-          HttpOverrides.global = null;
-          try {
-            final port = await _pickFreeLoopbackPort();
-            await service.initialize(tempDir.path);
-            await service.updatePort(port);
-            await service.setEnabled(true);
-
-            final res = await _rawPost(
-              port,
-              '/mcp',
-              token: service.config.token,
-              body: {
-                'jsonrpc': '2.0',
-                'id': 90,
-                'method': 'tools/call',
-                'params': {
-                  'name': 'exec_command',
-                  'arguments': {
-                    'session_id': 'sess-ssh-1',
-                    'command': longCommand,
-                  },
-                },
-              },
-            );
-            expect(res.status, HttpStatus.ok);
-            await service.stop();
-          } finally {
-            HttpOverrides.global = prevOverrides;
-            if (tempDir.existsSync()) {
-              await tempDir.delete(recursive: true);
-            }
-          }
+        const longCommand = 'find /app --unique-tail-sentinel';
+        service.shareSession('sess-ssh-1', true);
+        final call = service.callToolForTesting('exec_command', {
+          'session_id': 'sess-ssh-1',
+          'command': longCommand,
         });
+        service.resolveApproval(
+          service.nextApproval!.id,
+          McpApprovalDecision.allowOnce,
+        );
+        await call;
 
         await tester.pumpWidget(
           MaterialApp(
@@ -902,7 +1174,7 @@ void main() {
         expect(find.text('Antigravity'), findsOneWidget);
         expect(find.text('Claude Code CLI'), findsOneWidget);
 
-        // Expand audit log section and tap entry to view full untruncated command
+        // Expand a sanitized audit record.
         await tester.ensureVisible(find.text('调用审计日志'));
         await tester.tap(find.text('调用审计日志'));
         await tester.pumpAndSettle();
@@ -913,7 +1185,8 @@ void main() {
         await tester.ensureVisible(find.text('exec_command'));
         await tester.tap(find.text('exec_command'));
         await tester.pumpAndSettle();
-        expect(find.text(longCommand), findsOneWidget);
+        expect(find.text(longCommand), findsNothing);
+        expect(find.textContaining('已隐藏请求内容'), findsWidgets);
         expect(find.text('复制'), findsOneWidget);
 
         // Tap again to collapse
@@ -923,201 +1196,190 @@ void main() {
       },
     );
 
-    test(
-      'inspectTerminalPendingInput detects uncommitted user input across shells and ignores idle/alt-screen',
-      () {
-        final posixIdle = Terminal(maxLines: 100);
-        posixIdle.write('user@ubuntu:~\$ ');
-        final idleState = inspectTerminalPendingInput(
-          posixIdle,
-          shellKind: AutocompleteShellKind.linuxPosix,
-        );
-        expect(idleState.hasPendingInput, isFalse);
-        expect(idleState.clearLineSequence, equals('\x05\x15'));
+    test('inspectTerminalPendingInput detects uncommitted user input across shells and ignores idle/alt-screen', () {
+      final posixIdle = Terminal(maxLines: 100);
+      posixIdle.write('user@ubuntu:~\$ ');
+      final idleState = inspectTerminalPendingInput(
+        posixIdle,
+        shellKind: AutocompleteShellKind.linuxPosix,
+      );
+      expect(idleState.hasPendingInput, isFalse);
+      expect(idleState.atPrompt, isTrue);
+      expect(idleState.clearLineSequence, equals('\x05\x15'));
 
-        final posixTyping = Terminal(maxLines: 100);
-        posixTyping.write('user@ubuntu:~\$ git sta');
-        final typingState = inspectTerminalPendingInput(
-          posixTyping,
-          shellKind: AutocompleteShellKind.linuxPosix,
-        );
-        expect(typingState.hasPendingInput, isTrue);
-        expect(typingState.pendingInput, equals('git sta'));
+      final posixTyping = Terminal(maxLines: 100);
+      posixTyping.write('user@ubuntu:~\$ git sta');
+      final typingState = inspectTerminalPendingInput(
+        posixTyping,
+        shellKind: AutocompleteShellKind.linuxPosix,
+      );
+      expect(typingState.hasPendingInput, isTrue);
+      expect(typingState.atPrompt, isFalse);
+      expect(typingState.pendingInput, equals('git sta'));
 
-        final psTyping = Terminal(maxLines: 100);
-        psTyping.write(r'PS C:\work> dir /w');
-        final psState = inspectTerminalPendingInput(
-          psTyping,
-          shellKind: AutocompleteShellKind.powershell,
-        );
-        expect(psState.hasPendingInput, isTrue);
-        expect(psState.pendingInput, equals('dir /w'));
-        expect(psState.clearLineSequence, equals('\x1b'));
+      final psTyping = Terminal(maxLines: 100);
+      psTyping.write(r'PS C:\work> dir /w');
+      final psState = inspectTerminalPendingInput(
+        psTyping,
+        shellKind: AutocompleteShellKind.powershell,
+      );
+      expect(psState.hasPendingInput, isTrue);
+      expect(psState.pendingInput, equals('dir /w'));
+      expect(psState.clearLineSequence, equals('\x1b'));
 
-        final altScreen = Terminal(maxLines: 100);
-        altScreen.write('\x1b[?1049huser@ubuntu:~\$ vim');
-        final altState = inspectTerminalPendingInput(
-          altScreen,
-          shellKind: AutocompleteShellKind.linuxPosix,
-        );
-        expect(altState.isAltBuffer, isTrue);
-        expect(altState.hasPendingInput, isFalse);
-      },
-    );
+      final altScreen = Terminal(maxLines: 100);
+      altScreen.write('\x1b[?1049huser@ubuntu:~\$ vim');
+      final altState = inspectTerminalPendingInput(
+        altScreen,
+        shellKind: AutocompleteShellKind.linuxPosix,
+      );
+      expect(altState.isAltBuffer, isTrue);
+      expect(altState.hasPendingInput, isFalse);
+    });
 
-    test(
-      'auto-approved write_terminal pauses on user input conflict and clears line when requested',
-      () async {
-        final tempDir = await Directory.systemTemp.createTemp(
-          'nexus_mcp_input_conflict_',
-        );
-        final gateway = _FakeMcpGateway();
-        // Simulate the user typing a partial command at the prompt
-        gateway.terminal.write('user@demo:~\$ docker comp');
-        final service = McpService(
-          gateway: gateway,
-          approvalNotifier: _FakeMcpApprovalNotifier(),
-          approvalTimeout: const Duration(seconds: 5),
-        );
-        final prevOverrides = HttpOverrides.current;
-        HttpOverrides.global = null;
-        try {
-          final port = await _pickFreeLoopbackPort();
-          await service.initialize(tempDir.path);
-          await service.updatePort(port);
-          service.setPolicy(McpAccessPolicy.sessionAutoApprove);
-          await service.setEnabled(true);
+    test('interactive write_terminal pauses on user input conflict and clears line when requested', () async {
+      final tempDir = await Directory.systemTemp.createTemp(
+        'nexus_mcp_input_conflict_',
+      );
+      final gateway = _FakeMcpGateway();
+      // Simulate the user typing a partial command at the prompt
+      gateway.terminal.write('user@demo:~\$ docker comp');
+      final service = McpService(
+        gateway: gateway,
+        approvalNotifier: _FakeMcpApprovalNotifier(),
+        approvalTimeout: const Duration(seconds: 5),
+      );
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      try {
+        final port = await _pickFreeLoopbackPort();
+        await service.initialize(tempDir.path);
+        await service.updatePort(port);
+        service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+        await service.setEnabled(true);
+        service.shareSession('sess-ssh-1', true);
 
-          final writeFuture = _rawPost(
+        final writeFuture = _rawPost(
+          port,
+          '/mcp',
+          token: service.config.token,
+          body: {
+            'jsonrpc': '2.0',
+            'id': 91,
+            'method': 'tools/call',
+            'params': {
+              'name': 'write_terminal',
+              'arguments': {
+                'session_id': 'sess-ssh-1',
+                'text': 'uname -a',
+                'press_enter': true,
+                'wait_ms': 0,
+              },
+            },
+          },
+        );
+
+        // Even in sessionAutoApprove, uncommitted user input pauses with a weak-guidance approval
+        McpApprovalRequest? req;
+        for (var i = 0; i < 40 && req == null; i++) {
+          req = service.nextApproval;
+          if (req == null) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+        }
+        expect(req, isNotNull);
+        expect(req!.hasPendingUserInput, isTrue);
+        expect(req.pendingUserInput, equals('docker comp'));
+        expect(req.canClearInput, isTrue);
+        expect(req.alreadyAutoApproved, isFalse);
+
+        // User chooses to clear current input and run MCP's command
+        service.resolveApproval(
+          req.id,
+          McpApprovalDecision.allowOnceAndClearInput,
+        );
+        final res = await writeFuture;
+        expect(res.status, HttpStatus.ok);
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        final toolResult = jsonDecode(
+          ((body['result'] as Map)['content'] as List).first['text'] as String,
+        ) as Map<String, dynamic>;
+        expect(toolResult['cleared_existing_input'], isTrue);
+        expect(gateway.writtenPayloads, equals(['\x05\x15', 'uname -a\r']));
+      } finally {
+        service.dispose();
+        HttpOverrides.global = prevOverrides;
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      }
+    });
+
+    test('approval timeout and system cancellation return distinct messages from user denial', () async {
+      final tempDir = await Directory.systemTemp.createTemp(
+        'nexus_mcp_timeout_',
+      );
+      final gateway = _FakeMcpGateway();
+      final service = McpService(
+        gateway: gateway,
+        approvalNotifier: _FakeMcpApprovalNotifier(),
+        approvalTimeout: const Duration(milliseconds: 300),
+      );
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      try {
+        final port = await _pickFreeLoopbackPort();
+        await service.initialize(tempDir.path);
+        await service.updatePort(port);
+        service.setPolicy(McpAccessPolicy.confirmWrites);
+        await service.setEnabled(true);
+        service.shareSession('sess-ssh-1', true);
+
+        Future<String> callExec(int id, String command) async {
+          final res = await _rawPost(
             port,
             '/mcp',
             token: service.config.token,
             body: {
               'jsonrpc': '2.0',
-              'id': 91,
+              'id': id,
               'method': 'tools/call',
               'params': {
-                'name': 'write_terminal',
-                'arguments': {
-                  'session_id': 'sess-ssh-1',
-                  'text': 'uname -a',
-                  'press_enter': true,
-                  'wait_ms': 0,
-                },
+                'name': 'exec_command',
+                'arguments': {'session_id': 'sess-ssh-1', 'command': command},
               },
             },
           );
-
-          // Even in sessionAutoApprove, uncommitted user input pauses with a weak-guidance approval
-          McpApprovalRequest? req;
-          for (var i = 0; i < 40 && req == null; i++) {
-            req = service.nextApproval;
-            if (req == null) {
-              await Future<void>.delayed(const Duration(milliseconds: 20));
-            }
-          }
-          expect(req, isNotNull);
-          expect(req!.hasPendingUserInput, isTrue);
-          expect(req.pendingUserInput, equals('docker comp'));
-          expect(req.canClearInput, isTrue);
-          expect(req.alreadyAutoApproved, isTrue);
-
-          // User chooses to clear current input and run MCP's command
-          service.resolveApproval(
-            req.id,
-            McpApprovalDecision.allowOnceAndClearInput,
-          );
-          final res = await writeFuture;
-          expect(res.status, HttpStatus.ok);
-          final body = jsonDecode(res.body) as Map<String, dynamic>;
-          final toolResult =
-              jsonDecode(
-                    ((body['result'] as Map)['content'] as List).first['text']
-                        as String,
-                  )
-                  as Map<String, dynamic>;
-          expect(toolResult['cleared_existing_input'], isTrue);
-          expect(gateway.writtenPayloads, equals(['\x05\x15', 'uname -a\r']));
-        } finally {
-          service.dispose();
-          HttpOverrides.global = prevOverrides;
-          if (tempDir.existsSync()) {
-            await tempDir.delete(recursive: true);
-          }
+          final json = jsonDecode(res.body) as Map<String, dynamic>;
+          expect((json['result'] as Map)['isError'], isTrue);
+          return ((json['result'] as Map)['content'] as List).first['text']
+              as String;
         }
-      },
-    );
 
-    test(
-      'approval timeout and system cancellation return distinct messages from user denial',
-      () async {
-        final tempDir = await Directory.systemTemp.createTemp(
-          'nexus_mcp_timeout_',
-        );
-        final gateway = _FakeMcpGateway();
-        final service = McpService(
-          gateway: gateway,
-          approvalNotifier: _FakeMcpApprovalNotifier(),
-          approvalTimeout: const Duration(milliseconds: 300),
-        );
-        final prevOverrides = HttpOverrides.current;
-        HttpOverrides.global = null;
-        try {
-          final port = await _pickFreeLoopbackPort();
-          await service.initialize(tempDir.path);
-          await service.updatePort(port);
-          service.setPolicy(McpAccessPolicy.confirmWrites);
-          await service.setEnabled(true);
+        // Nobody answers -> timeout message
+        final timeoutText = await callExec(101, 'echo timeout-case');
+        expect(timeoutText, contains('确认超时'));
+        expect(timeoutText, isNot(contains('用户已拒绝')));
+        expect(service.pendingApprovals, isEmpty);
 
-          Future<String> callExec(int id, String command) async {
-            final res = await _rawPost(
-              port,
-              '/mcp',
-              token: service.config.token,
-              body: {
-                'jsonrpc': '2.0',
-                'id': id,
-                'method': 'tools/call',
-                'params': {
-                  'name': 'exec_command',
-                  'arguments': {
-                    'session_id': 'sess-ssh-1',
-                    'command': command,
-                  },
-                },
-              },
-            );
-            final json = jsonDecode(res.body) as Map<String, dynamic>;
-            expect((json['result'] as Map)['isError'], isTrue);
-            return ((json['result'] as Map)['content'] as List).first['text']
-                as String;
-          }
-
-          // Nobody answers -> timeout message
-          final timeoutText = await callExec(101, 'echo timeout-case');
-          expect(timeoutText, contains('确认超时'));
-          expect(timeoutText, isNot(contains('用户已拒绝')));
-          expect(service.pendingApprovals, isEmpty);
-
-          // Service stopped while pending -> cancellation message
-          final cancelFuture = callExec(102, 'echo cancel-case');
-          for (var i = 0; i < 40 && service.nextApproval == null; i++) {
-            await Future<void>.delayed(const Duration(milliseconds: 5));
-          }
-          expect(service.nextApproval, isNotNull);
-          service.setPolicy(McpAccessPolicy.readOnly);
-          final cancelText = await cancelFuture;
-          expect(cancelText, contains('已被取消'));
-          expect(gateway.executedCommands, isEmpty);
-        } finally {
-          service.dispose();
-          HttpOverrides.global = prevOverrides;
-          if (tempDir.existsSync()) {
-            await tempDir.delete(recursive: true);
-          }
+        // Service stopped while pending -> cancellation message
+        final cancelFuture = callExec(102, 'echo cancel-case');
+        for (var i = 0; i < 40 && service.nextApproval == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
         }
-      },
-    );
+        expect(service.nextApproval, isNotNull);
+        service.setPolicy(McpAccessPolicy.readOnly);
+        final cancelText = await cancelFuture;
+        expect(cancelText, contains('已被取消'));
+        expect(gateway.executedCommands, isEmpty);
+      } finally {
+        service.dispose();
+        HttpOverrides.global = prevOverrides;
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      }
+    });
 
     testWidgets(
       'McpWorkspaceOverlay weak-guidance card is non-blocking, collapsible, and supports clear-and-allow',
@@ -1131,6 +1393,7 @@ void main() {
         );
         addTearDown(service.dispose);
         service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+        service.shareSession('sess-ssh-1', true);
 
         int underlyingClicks = 0;
         final pendingCall = service.callToolForTesting('write_terminal', {

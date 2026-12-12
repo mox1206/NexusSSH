@@ -264,8 +264,18 @@ impl WebDavConfig {
         if u.is_empty() {
             return Err("请输入 WebDAV 服务器地址".to_string());
         }
-        if !u.starts_with("http://") && !u.starts_with("https://") {
-            return Err("WebDAV 地址需以 https:// 或 http:// 开头".to_string());
+        let url = reqwest::Url::parse(u).map_err(|_| "无效的 WebDAV 地址")?;
+        if !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("WebDAV 地址必须包含主机且不能内嵌凭据、查询参数或片段".into());
+        }
+        let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+        if url.scheme() != "https" && !(local && url.scheme() == "http") {
+            return Err("WebDAV 需使用 HTTPS，仅本机回环地址允许 HTTP".into());
         }
         Ok(())
     }
@@ -494,6 +504,13 @@ pub enum SessionStatusEvent {
         session_id: String,
         message: String,
     },
+    AuthPrompt {
+        request_id: String,
+        session_id: String,
+        target: String,
+        instructions: String,
+        prompts: Vec<(String, bool)>,
+    },
     VerifyHostKey {
         request_id: String,
         session_id: String,
@@ -668,9 +685,7 @@ fn split_host_and_port(input: &str) -> Result<(String, Option<u16>), String> {
     let colon_count = input.chars().filter(|&c| c == ':').count();
     if colon_count == 1 {
         if let Some((h, p)) = input.rsplit_once(':') {
-            let parsed = p
-                .parse::<u16>()
-                .map_err(|_| format!("无效端口号: {p}"))?;
+            let parsed = p.parse::<u16>().map_err(|_| format!("无效端口号: {p}"))?;
             if parsed == 0 {
                 return Err("端口号不能为 0".to_string());
             }

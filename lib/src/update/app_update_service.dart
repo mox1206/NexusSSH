@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:ffi/ffi.dart';
+import 'package:nexus_ssh/src/rust/nexus_ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:nexus_ssh/src/update/app_update_models.dart';
@@ -19,6 +21,7 @@ typedef UpdateDownloadProgressCallback = void Function(
 class AppUpdateService {
   AppUpdateService({
     this.manifestUrl = AppUpdateConfig.defaultManifestUrl,
+    this.publicKey = const String.fromEnvironment('NEXUS_UPDATE_PUBLIC_KEY'),
     HttpClient Function()? httpClientFactory,
     Future<Directory> Function()? tempDirProvider,
     MethodChannel? nativeChannel,
@@ -29,6 +32,39 @@ class AppUpdateService {
            const MethodChannel('dev.nexusssh.nexus_ssh/updater');
 
   final String manifestUrl;
+  final String publicKey;
+
+  UpdateManifest verifyManifest(Map<String, dynamic> envelope) {
+    final payload = envelope['signedPayload'];
+    final signature = envelope['signature'];
+    if (publicKey.isEmpty) throw const FormatException('当前构建未配置更新验签公钥，已暂停自动更新');
+    if (payload is! String ||
+        signature is! String ||
+        payload.isEmpty ||
+        signature.length != 88 ||
+        payload.contains('\u0000') ||
+        signature.contains('\u0000')) {
+      throw const FormatException('更新清单缺少有效签名');
+    }
+    final verified = using(
+      (arena) => nexus_verify_manifest(
+        publicKey.toNativeUtf8(allocator: arena),
+        payload.toNativeUtf8(allocator: arena),
+        signature.toNativeUtf8(allocator: arena),
+      ),
+    );
+    if (verified != 1) throw const FormatException('更新清单签名验证失败');
+    final signed = jsonDecode(utf8.decode(base64Decode(payload)));
+    if (signed is! Map<String, dynamic>) {
+      throw const FormatException('更新清单格式无效');
+    }
+    final manifest = UpdateManifest.fromJson(signed);
+    if (manifest.schemaVersion != 1 || manifest.tag != 'v${manifest.version}') {
+      throw const FormatException('更新清单版本不一致');
+    }
+    return manifest;
+  }
+
   final HttpClient Function() _httpClientFactory;
   final Future<Directory> Function() _tempDirProvider;
   final MethodChannel _nativeChannel;
@@ -154,15 +190,20 @@ class AppUpdateService {
         throw HttpException('检查更新失败（HTTP ${response.statusCode}）', uri: uri);
       }
 
-      final body = await response
-          .transform(utf8.decoder)
-          .join()
+      const maxLength = 2 * 1024 * 1024;
+      final bytes = await response
+          .fold<List<int>>(<int>[], (bytes, chunk) {
+            if (bytes.length + chunk.length > maxLength) {
+              throw const FormatException('更新清单过大');
+            }
+            return bytes..addAll(chunk);
+          })
           .timeout(_requestTimeout);
-      final decoded = jsonDecode(body);
+      final decoded = jsonDecode(utf8.decode(bytes));
       if (decoded is! Map<String, dynamic>) {
         throw const FormatException('更新清单格式无效');
       }
-      return UpdateManifest.fromJson(decoded);
+      return verifyManifest(decoded);
     } finally {
       client.close(force: true);
     }
@@ -450,10 +491,12 @@ class AppUpdateService {
       vbsPath: vbsFile.path,
       expectedSha256: expectedSha256,
     );
-    await scriptFile.writeAsBytes(
-      <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(scriptContent)],
-      flush: true,
-    );
+    await scriptFile.writeAsBytes(<int>[
+      0xEF,
+      0xBB,
+      0xBF,
+      ...utf8.encode(scriptContent),
+    ], flush: true);
 
     await vbsFile.writeAsString(buildWindowsVbsLauncher(), encoding: ascii);
 

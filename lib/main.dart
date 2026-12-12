@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/desktop/desktop_context_menu_service.dart';
@@ -35,14 +34,24 @@ Future<void> main(List<String> args) async {
     biometricService: LocalBiometricAuthService(),
   );
 
-  final supportDir = await _resolveAppDataDir();
+  final String supportDir;
+  try {
+    supportDir = await _resolveAppDataDir();
+  } catch (_) {
+    runApp(
+      const MaterialApp(
+        home: Scaffold(body: Center(child: Text('无法访问应用数据目录，请检查权限后重试'))),
+      ),
+    );
+    return;
+  }
   final initialLocalCwd = DesktopContextMenuService.parseOpenLocalCwdFromArgs(
     args,
   );
   await controller.initialize(supportDir, initialLocalCwd: initialLocalCwd);
 
   McpService? mcpService;
-  if (isDesktopHostPlatform) {
+  if (isDesktopHostPlatform && controller.initError == null) {
     try {
       final service = McpService(
         gateway: AppControllerMcpGateway(controller),
@@ -52,13 +61,9 @@ Future<void> main(List<String> args) async {
         serverVersion: AppUpdateConfig.fallbackVersion,
       );
       mcpService = service;
-      void rejectPendingApprovalsWhenLocked() {
-        if (controller.isAppLocked) service.rejectPendingApprovals();
-      }
-
-      controller.addListener(rejectPendingApprovalsWhenLocked);
+      controller.addListener(service.onWorkspaceChanged);
       controller.addShutdownHook(() {
-        controller.removeListener(rejectPendingApprovalsWhenLocked);
+        controller.removeListener(service.onWorkspaceChanged);
         service.dispose();
       });
     } catch (_) {
@@ -69,6 +74,7 @@ Future<void> main(List<String> args) async {
   runApp(NexusSshApp(controller: controller, mcpService: mcpService));
   WidgetsBinding.instance.addPostFrameCallback((_) {
     controller.initDesktopTray();
+    if (controller.initError != null) return;
     controller.scheduleStartupUpdateCheck();
     if (mcpService != null) {
       unawaited(mcpService.initialize(supportDir));
@@ -77,26 +83,11 @@ Future<void> main(List<String> args) async {
 }
 
 Future<String> _resolveAppDataDir() async {
-  try {
-    final dir = await getApplicationSupportDirectory();
-    return dir.path;
-  } catch (_) {
-    final fallback = Directory(
-      '${Directory.systemTemp.path}${Platform.pathSeparator}nexus_ssh',
-    );
-    if (!fallback.existsSync()) {
-      fallback.createSync(recursive: true);
-    }
-    return fallback.path;
-  }
+  return (await getApplicationSupportDirectory()).path;
 }
 
 class NexusSshApp extends StatelessWidget {
-  const NexusSshApp({
-    super.key,
-    required this.controller,
-    this.mcpService,
-  });
+  const NexusSshApp({super.key, required this.controller, this.mcpService});
 
   final AppController controller;
   final McpService? mcpService;

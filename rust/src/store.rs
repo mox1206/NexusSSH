@@ -115,6 +115,13 @@ fn seal_webdav_for_disk(key: &VaultKey, mut c: WebDavConfig) -> Result<WebDavCon
 }
 
 pub fn init_store(data_dir: &str) -> Result<Vec<HostProfile>, String> {
+    init_store_with_key(data_dir, None)
+}
+
+pub(crate) fn init_store_with_key(
+    data_dir: &str,
+    wrapping: Option<&[u8; 32]>,
+) -> Result<Vec<HostProfile>, String> {
     let dir = Path::new(data_dir);
     fs::create_dir_all(dir).map_err(|e| format!("无法创建数据目录: {e}"))?;
 
@@ -134,7 +141,13 @@ pub fn init_store(data_dir: &str) -> Result<Vec<HostProfile>, String> {
         .flat_map(|host| [&host.password, &host.private_key, &host.passphrase])
         .chain([&raw_webdav.password, &raw_webdav.encryption_password])
         .any(|value| vault_crypto::is_sealed(value));
-    let key = VaultKey::load(dir, has_encrypted_data)?;
+    let key = match wrapping {
+        Some(key) => VaultKey::load_wrapped(dir, has_encrypted_data, key)?,
+        None if cfg!(any(windows, debug_assertions, test)) => {
+            VaultKey::load(dir, has_encrypted_data)?
+        }
+        None => return Err("需要系统安全存储密钥".into()),
+    };
     let mut loaded_hosts: Vec<HostProfile> = raw_hosts
         .into_iter()
         .map(|host| unseal_host(&key, host))
@@ -289,6 +302,20 @@ pub fn hydrate_host_secrets(profile: &mut HostProfile) {
         return;
     };
 
+    // A record ID is editable metadata, never an authorization to reuse a secret.
+    if !profile
+        .host
+        .trim()
+        .eq_ignore_ascii_case(existing.host.trim())
+        || profile.port != existing.port
+        || profile.username.trim() != existing.username.trim()
+        || profile.auth_method != existing.auth_method
+    {
+        if profile.private_key_path.trim() == existing.private_key_path.trim() {
+            profile.private_key_path.clear();
+        }
+        return;
+    }
     if profile.password.is_empty() {
         profile.password = existing.password.clone();
     }
@@ -304,7 +331,11 @@ pub fn hydrate_host_secrets(profile: &mut HostProfile) {
         }
         profile.private_key = existing.private_key.clone();
     }
-    if profile.passphrase.is_empty() && !profile.clear_passphrase {
+    if profile.passphrase.is_empty()
+        && !profile.clear_passphrase
+        && profile.private_key == existing.private_key
+        && profile.private_key_path == existing.private_key_path
+    {
         profile.passphrase = existing.passphrase.clone();
     }
 }
@@ -449,6 +480,12 @@ pub fn upsert_host(mut profile: HostProfile) -> Result<HostProfile, String> {
         }
     }
 
+    if profile.auth_method == AuthMethod::Password
+        && profile.has_password
+        && profile.password.is_empty()
+    {
+        return Err("连接目标已更改，请重新输入密码".into());
+    }
     profile.sync_secret_flags();
     profile.validate()?;
 
@@ -614,8 +651,15 @@ pub fn trust_known_host(
     let mut guard = vault()
         .write()
         .map_err(|_| "known_hosts 锁异常".to_string())?;
-    guard.known_hosts.insert(host_key, entry.clone());
-    persist_known_hosts_locked(&guard)?;
+    let previous = guard.known_hosts.insert(host_key.clone(), entry.clone());
+    if let Err(error) = persist_known_hosts_locked(&guard) {
+        if let Some(old) = previous {
+            guard.known_hosts.insert(host_key, old);
+        } else {
+            guard.known_hosts.remove(&host_key);
+        }
+        return Err(error);
+    }
     Ok(entry)
 }
 
@@ -650,16 +694,29 @@ pub fn get_webdav_config_redacted() -> Result<WebDavConfig, String> {
     Ok(get_webdav_config()?.redacted_for_ui())
 }
 
+fn fill_webdav_credentials(config: &mut WebDavConfig, saved: &WebDavConfig) {
+    let (Ok(new), Ok(old)) = (
+        reqwest::Url::parse(config.url.trim()),
+        reqwest::Url::parse(saved.url.trim()),
+    ) else {
+        return;
+    };
+    if new.origin() != old.origin() || config.username.trim() != saved.username.trim() {
+        return;
+    }
+    if config.password.is_empty() {
+        config.password = saved.password.clone();
+    }
+    if config.encryption_password.is_empty() && !config.clear_encryption_password {
+        config.encryption_password = saved.encryption_password.clone();
+    }
+}
+
 pub fn hydrate_webdav_secrets(config: &mut WebDavConfig) {
     let Ok(guard) = vault().read() else {
         return;
     };
-    if config.password.is_empty() {
-        config.password = guard.webdav_config.password.clone();
-    }
-    if config.encryption_password.is_empty() && !config.clear_encryption_password {
-        config.encryption_password = guard.webdav_config.encryption_password.clone();
-    }
+    fill_webdav_credentials(config, &guard.webdav_config);
 }
 
 pub fn save_webdav_config(mut config: WebDavConfig) -> Result<WebDavConfig, String> {
@@ -675,11 +732,12 @@ pub fn save_webdav_config(mut config: WebDavConfig) -> Result<WebDavConfig, Stri
     }
 
     let mut guard = vault().write().map_err(|_| "主机配置锁异常".to_string())?;
-    if config.password.is_empty() {
-        config.password = guard.webdav_config.password.clone();
-    }
-    if config.encryption_password.is_empty() && !config.clear_encryption_password {
-        config.encryption_password = guard.webdav_config.encryption_password.clone();
+    fill_webdav_credentials(&mut config, &guard.webdav_config);
+    if !config.url.is_empty()
+        && config.password.is_empty()
+        && !guard.webdav_config.password.is_empty()
+    {
+        return Err("WebDAV 服务或账号已更改，请重新输入密码".into());
     }
     config.sync_secret_flags();
     if config.last_sync_ms.is_none() {
@@ -717,7 +775,22 @@ pub fn replace_with_snapshot(
     snapshot: SyncSnapshot,
 ) -> Result<(Vec<HostProfile>, Vec<SnippetItem>), String> {
     let mut guard = vault().write().map_err(|_| "主机配置锁异常".to_string())?;
-    guard.hosts = snapshot.hosts;
+    // Only retain paths established on this device for the very same identity and key.
+    let mut hosts = snapshot.hosts;
+    for host in &mut hosts {
+        host.private_key_path.clear();
+        if let Some(old) = guard.hosts.iter().find(|old| {
+            old.id == host.id
+                && old.host == host.host
+                && old.port == host.port
+                && old.username == host.username
+                && old.auth_method == host.auth_method
+                && old.private_key == host.private_key
+        }) {
+            host.private_key_path.clone_from(&old.private_key_path);
+        }
+    }
+    guard.hosts = hosts;
     guard
         .hosts
         .iter_mut()
@@ -1125,6 +1198,20 @@ mod tests {
         assert!(redacted_host.password.is_empty());
         assert!(redacted_host.has_password);
 
+        for mut changed in (0..4).map(|field| {
+            let mut h = redacted_host.clone();
+            match field {
+                0 => h.host = "10.0.1.9".into(),
+                1 => h.port += 1,
+                2 => h.username.push('2'),
+                _ => h.auth_method = AuthMethod::None,
+            }
+            h
+        }) {
+            hydrate_host_secrets(&mut changed);
+            assert!(changed.password.is_empty());
+        }
+
         // Verify editing the host with blank password preserves the stored secret!
         let mut renamed = redacted_host.clone();
         renamed.name = "Prod Gateway Renamed".to_string();
@@ -1166,6 +1253,21 @@ mod tests {
         assert!(redacted_dav.encryption_password.is_empty());
         assert!(redacted_dav.has_password);
         assert!(redacted_dav.has_encryption_password);
+
+        for change_origin in [true, false] {
+            let mut changed = redacted_dav.clone();
+            if change_origin {
+                changed.url = "https://other.example.com/".into();
+            } else {
+                changed.username.push('2');
+            }
+            hydrate_webdav_secrets(&mut changed);
+            assert!(changed.password.is_empty() && changed.encryption_password.is_empty());
+            assert!(save_webdav_config(changed).is_err());
+        }
+        let mut insecure = redacted_dav.clone();
+        insecure.url = "http://dav.example.com/".into();
+        assert!(insecure.validate().is_err());
 
         // Updating with blank password preserves stored password
         let mut dav_edit = redacted_dav;

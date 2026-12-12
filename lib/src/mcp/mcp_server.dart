@@ -24,15 +24,26 @@ class McpHttpServer {
   });
 
   final McpProtocolHandler protocolHandler;
-  final String Function() tokenProvider;
+  final Map<String, String> Function() tokenProvider;
   final McpServerErrorCallback? onError;
   final int maxBodyBytes;
   final int maxConcurrentRequests;
 
   HttpServer? _server;
   StreamSubscription<HttpRequest>? _sub;
-  final Set<String> _sessionIds = <String>{};
+  final _sessionOwners = <String, String>{};
   int _inFlight = 0;
+  int _generation = 0;
+  bool hasClient(String id) => _sessionOwners.containsKey(id);
+  String? sessionOwner(String id) => _sessionOwners[id];
+  void revokeClient(String name) {
+    _sessionOwners.removeWhere((_, owner) => owner == name);
+  }
+
+  void invalidateClients() {
+    _generation++;
+    _sessionOwners.clear();
+  }
 
   bool get isRunning => _server != null;
   int? get boundPort => _server?.port;
@@ -82,7 +93,7 @@ class McpHttpServer {
     final server = _server;
     _sub = null;
     _server = null;
-    _sessionIds.clear();
+    invalidateClients();
     try {
       await sub?.cancel();
     } catch (_) {}
@@ -96,11 +107,9 @@ class McpHttpServer {
       await _handleRequest(request);
     } catch (e) {
       onError?.call('处理 MCP 请求失败: $e');
-      await _writeJsonSafely(
-        request.response,
-        HttpStatus.internalServerError,
-        {'error': 'Internal MCP server error'},
-      );
+      await _writeJsonSafely(request.response, HttpStatus.internalServerError, {
+        'error': 'Internal MCP server error',
+      });
     }
   }
 
@@ -154,8 +163,10 @@ class McpHttpServer {
     }
 
     // 2. Bearer token authentication (constant-time comparison)
-    final expectedToken = tokenProvider().trim();
-    if (expectedToken.isEmpty || !_isAuthorized(request, expectedToken)) {
+    final generation = _generation;
+    final tokens = tokenProvider();
+    final owner = _identify(request, tokens);
+    if (owner == null) {
       res.headers.set(
         HttpHeaders.wwwAuthenticateHeader,
         'Bearer realm="nexus-ssh-mcp"',
@@ -179,8 +190,8 @@ class McpHttpServer {
 
     if (request.method == 'DELETE') {
       final sid = request.headers.value('mcp-session-id')?.trim();
-      if (sid != null && sid.isNotEmpty) {
-        _sessionIds.remove(sid);
+      if (sid != null && _sessionOwners[sid] == owner) {
+        _sessionOwners.remove(sid);
       }
       await _writeJsonSafely(res, HttpStatus.ok, {'ok': true});
       return;
@@ -224,13 +235,23 @@ class McpHttpServer {
         return;
       }
 
+      bool authorized() =>
+          generation == _generation &&
+          isRunning &&
+          tokenProvider()[owner] == tokens[owner];
+      if (!authorized()) {
+        await _writeJsonSafely(res, HttpStatus.unauthorized, {
+          'error': 'Authorization expired',
+        });
+        return;
+      }
       final incomingSessionId = request.headers.value('mcp-session-id')?.trim();
       final isInitialize = _containsInitialize(decoded);
 
       if (!isInitialize &&
           incomingSessionId != null &&
           incomingSessionId.isNotEmpty &&
-          !_sessionIds.contains(incomingSessionId)) {
+          _sessionOwners[incomingSessionId] != owner) {
         // Per MCP Streamable HTTP spec, 404 prompts clients to re-initialize.
         await _writeJsonSafely(res, HttpStatus.notFound, {
           'jsonrpc': '2.0',
@@ -243,17 +264,23 @@ class McpHttpServer {
         return;
       }
 
-      String? sessionIdForHeader = incomingSessionId;
+      String? sessionIdForHeader = incomingSessionId == ''
+          ? null
+          : incomingSessionId;
       if (isInitialize) {
         sessionIdForHeader = _generateSessionId();
-        if (_sessionIds.length >= 64) {
-          _sessionIds.remove(_sessionIds.first);
+        if (_sessionOwners.length >= 64) {
+          _sessionOwners.remove(_sessionOwners.keys.first);
         }
-        _sessionIds.add(sessionIdForHeader);
+        _sessionOwners[sessionIdForHeader] = owner;
       }
+      final client = (name: owner, sessionId: sessionIdForHeader);
 
       if (decoded is Map<String, dynamic>) {
-        final responseObj = await protocolHandler.handleMessage(decoded);
+        final responseObj = await protocolHandler.handleMessage(
+          decoded,
+          client: client,
+        );
         if (sessionIdForHeader != null && sessionIdForHeader.isNotEmpty) {
           res.headers.set('Mcp-Session-Id', sessionIdForHeader);
         }
@@ -277,8 +304,17 @@ class McpHttpServer {
         }
         final responses = <Map<String, dynamic>>[];
         for (final entry in decoded) {
+          if (!authorized()) {
+            await _writeJsonSafely(res, HttpStatus.unauthorized, {
+              'error': 'Authorization expired',
+            });
+            return;
+          }
           if (entry is Map<String, dynamic>) {
-            final r = await protocolHandler.handleMessage(entry);
+            final r = await protocolHandler.handleMessage(
+              entry,
+              client: client,
+            );
             if (r != null) responses.add(r);
           } else {
             responses.add({
@@ -345,19 +381,21 @@ class McpHttpServer {
     return host == '127.0.0.1' || host == 'localhost' || host == '::1';
   }
 
-  static bool _isAuthorized(HttpRequest request, String expectedToken) {
+  static String? _identify(HttpRequest request, Map<String, String> tokens) {
     final auth = request.headers.value(HttpHeaders.authorizationHeader)?.trim();
-    if (auth != null && auth.toLowerCase().startsWith('bearer ')) {
-      final candidate = auth.substring(7).trim();
-      if (_constantTimeEquals(candidate, expectedToken)) {
-        return true;
-      }
+    final candidate = auth == null
+        ? request.headers.value('x-mcp-token')?.trim()
+        : auth.toLowerCase().startsWith('bearer ')
+        ? auth.substring(7).trim()
+        : null;
+    if (candidate == null || candidate.isEmpty || candidate.length > 256) {
+      return null;
     }
-    final alt = request.headers.value('x-mcp-token')?.trim();
-    if (alt != null && _constantTimeEquals(alt, expectedToken)) {
-      return true;
+    String? owner;
+    for (final entry in tokens.entries) {
+      if (_constantTimeEquals(candidate, entry.value)) owner = entry.key;
     }
-    return false;
+    return owner;
   }
 
   static bool _constantTimeEquals(String a, String b) {

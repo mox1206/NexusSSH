@@ -29,13 +29,13 @@ class McpWorkspaceOverlay extends StatelessWidget {
       listenable: service,
       builder: (context, _) {
         final pending = service.nextApproval;
-        final trustedCount = service.trustedSessionIds.length;
-        if (pending == null && trustedCount == 0) {
+        final trustedCount = service.activeGrantCount;
+        if (pending == null && trustedCount == 0 && !service.isRunning) {
           return const SizedBox.shrink();
         }
         return Stack(
           children: [
-            if (trustedCount > 0 && pending == null)
+            if ((service.isRunning || trustedCount > 0) && pending == null)
               Positioned(
                 right: 16,
                 bottom: 16,
@@ -67,7 +67,7 @@ class McpWorkspaceOverlay extends StatelessWidget {
                         ),
                         const SizedBox(width: 7),
                         Text(
-                          'MCP 已授权 $trustedCount 个会话',
+                          'MCP · 共享 ${service.sharedTerminalCount} · 命令授权 $trustedCount',
                           style: const TextStyle(
                             fontSize: 11.8,
                             fontWeight: FontWeight.w600,
@@ -77,7 +77,8 @@ class McpWorkspaceOverlay extends StatelessWidget {
                         const SizedBox(width: 8),
                         InkWell(
                           borderRadius: BorderRadius.circular(99),
-                          onTap: () => service.emergencyRevokeAll(),
+                          onTap: () =>
+                              service.emergencyRevokeAll(stopServer: true),
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 8,
@@ -88,7 +89,7 @@ class McpWorkspaceOverlay extends StatelessWidget {
                               borderRadius: BorderRadius.circular(99),
                             ),
                             child: const Text(
-                              '撤销',
+                              '立即停止',
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.w600,
@@ -100,6 +101,15 @@ class McpWorkspaceOverlay extends StatelessWidget {
                       ],
                     ),
                   ),
+                ),
+              ),
+            if (pending != null && service.isRunning)
+              Positioned(
+                top: 12,
+                right: 16,
+                child: FilledButton.tonal(
+                  onPressed: () => service.emergencyRevokeAll(stopServer: true),
+                  child: const Text('立即停止 MCP'),
                 ),
               ),
             if (pending != null)
@@ -195,6 +205,7 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
               ? NexusColors.amber
               : NexusColors.emerald);
     final canTrustSession =
+        request.canTrustExec &&
         !request.isHighRisk &&
         !request.alreadyAutoApproved &&
         request.sessionId != null &&
@@ -331,9 +342,7 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          request.isHighRisk
-                              ? '高危操作确认（MCP）'
-                              : request.title,
+                          request.isHighRisk ? '高危操作确认（MCP）' : request.title,
                           style: TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w700,
@@ -345,6 +354,7 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
                         const SizedBox(height: 1),
                         Text(
                           [
+                            if (request.clientName != null) request.clientName!,
                             request.toolName,
                             if (request.sessionTitle != null)
                               request.sessionTitle!,
@@ -454,7 +464,7 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
                     ),
                   ),
                   child: Text(
-                    '当前行有未提交输入「${_previewText(request.pendingUserInput!, 48)}」\n可先在终端操作完再点「允许本次」，或直接「清空输入并允许」。',
+                    '当前行有未提交输入「${_previewText(request.pendingUserInput!, 48)}」\n草稿变更后需要重新请求。可拒绝本次请求，或确认清空后再写入。',
                     style: const TextStyle(
                       fontSize: 11.5,
                       height: 1.4,
@@ -521,7 +531,7 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
                         ),
                       ),
                       child: const Text(
-                        '本会话自动放行',
+                        '本连接命令授权 5 分钟',
                         style: TextStyle(fontSize: 12),
                       ),
                     ),
@@ -553,7 +563,9 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
                       ),
                     ),
                   FilledButton(
-                    onPressed: () => onDecision(McpApprovalDecision.allowOnce),
+                    onPressed: request.hasPendingUserInput
+                        ? null
+                        : () => onDecision(McpApprovalDecision.allowOnce),
                     style: FilledButton.styleFrom(
                       backgroundColor: request.isHighRisk
                           ? NexusColors.rose

@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 
 enum AuthMethod {
@@ -681,6 +682,19 @@ enum SessionPhase {
   sftpProgress,
 }
 
+class AuthChallenge {
+  AuthChallenge.fromJson(Map<String, dynamic> json)
+    : id = json['request_id'] as String,
+      sessionId = json['session_id'] as String,
+      target = json['target'] as String,
+      instructions = json['instructions'] as String,
+      prompts = (json['prompts'] as List)
+          .map((p) => (label: p[0] as String, echo: p[1] as bool))
+          .toList();
+  final String id, sessionId, target, instructions;
+  final List<({String label, bool echo})> prompts;
+}
+
 class SessionStatusEvent {
   const SessionStatusEvent({
     required this.sessionId,
@@ -691,6 +705,7 @@ class SessionStatusEvent {
     this.latencyMs,
     this.exitCode,
     this.hostKeyPrompt,
+    this.authChallenge,
     this.sftpProgress,
   });
 
@@ -702,6 +717,7 @@ class SessionStatusEvent {
   final int? latencyMs;
   final int? exitCode;
   final HostKeyPromptEvent? hostKeyPrompt;
+  final AuthChallenge? authChallenge;
   final SftpTransferProgress? sftpProgress;
 
   factory SessionStatusEvent.fromJson(Map<String, dynamic> json) {
@@ -726,6 +742,12 @@ class SessionStatusEvent {
         phase: SessionPhase.disconnected,
         exitCode: (json['exit_code'] as num?)?.toInt(),
         message: json['reason'] as String? ?? '连接已断开',
+      ),
+      'auth_prompt' => SessionStatusEvent(
+        sessionId: sid,
+        phase: SessionPhase.connecting,
+        message: '等待交互认证',
+        authChallenge: AuthChallenge.fromJson(json),
       ),
       'verify_host_key' => SessionStatusEvent(
         sessionId: sid,
@@ -848,16 +870,8 @@ class DiscoveredSshKey {
 
 enum SyncMode {
   merge('merge', '双向合并', '按修改时间智能合并本地与云端，并写回最新结果'),
-  pullOverwrite(
-    'pull_overwrite',
-    '仅拉取覆盖',
-    '以云端为准覆盖本机，绝不把本机修改或删除上传到云端',
-  ),
-  pushOverwrite(
-    'push_overwrite',
-    '仅上传覆盖',
-    '以本机配置直接覆盖云端备份',
-  );
+  pullOverwrite('pull_overwrite', '仅拉取覆盖', '以云端为准覆盖本机，绝不把本机修改或删除上传到云端'),
+  pushOverwrite('push_overwrite', '仅上传覆盖', '以本机配置直接覆盖云端备份');
 
   const SyncMode(this.wireValue, this.label, this.description);
   final String wireValue;

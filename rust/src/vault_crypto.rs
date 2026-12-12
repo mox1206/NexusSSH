@@ -18,6 +18,68 @@ pub(crate) fn is_sealed(value: &str) -> bool {
 }
 
 impl VaultKey {
+    /// The wrapping key lives in Keychain, Android Keystore or Secret Service.
+    /// Never write a new unwrapped master key to disk during migration.
+    pub(crate) fn load_wrapped(
+        dir: &Path,
+        encrypted: bool,
+        wrapping: &[u8; 32],
+    ) -> Result<Self, String> {
+        let path = dir.join(".vault_master_v1.bin");
+        let wrapper = Self(Zeroizing::new(*wrapping));
+        let original = fs::read(&path);
+        let key = match &original {
+            Ok(blob) if blob.starts_with(ENC_PREFIX.as_bytes()) => {
+                let s = std::str::from_utf8(&blob).map_err(|_| "主密钥文件损坏")?;
+                let clear = Zeroizing::new(wrapper.open(s)?);
+                let mut bytes = Zeroizing::new([0u8; 32]);
+                if B64
+                    .decode_slice(clear.as_bytes(), &mut bytes[..])
+                    .map_err(|_| "主密钥文件损坏")?
+                    != 32
+                {
+                    return Err("主密钥长度无效".into());
+                }
+                return Ok(Self(bytes));
+            }
+            Ok(blob) => Zeroizing::new(unprotect_key_blob(blob)?),
+            Err(e) if e.kind() == ErrorKind::NotFound && !encrypted => {
+                let mut bytes = Zeroizing::new([0u8; 32]);
+                rand::thread_rng().fill_bytes(&mut *bytes);
+                bytes
+            }
+            Err(_) => return Err("主密钥不可读，已保留凭据文件".into()),
+        };
+        let sealed = wrapper.seal(&Zeroizing::new(B64.encode(&*key)))?;
+        // A second concurrent initialization must not replace a different master.
+        let temp = dir.join(".vault_master_migration.tmp");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|e| format!("安全密钥正在迁移，无法写入: {e}"))?;
+        let unchanged = match (&original, fs::read(&path)) {
+            (Ok(a), Ok(b)) => a == &b,
+            (Err(a), Err(b)) => a.kind() == ErrorKind::NotFound && b.kind() == ErrorKind::NotFound,
+            _ => false,
+        };
+        if !unchanged {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err("安全密钥已由其他实例更新，请重新启动".into());
+        }
+        let result = file
+            .write_all(sealed.as_bytes())
+            .and_then(|_| file.sync_all());
+        drop(file);
+        let result = result.and_then(|_| fs::rename(&temp, path));
+        if let Err(error) = result {
+            let _ = fs::remove_file(temp);
+            return Err(format!("无法升级安全密钥: {error}"));
+        }
+        Ok(Self(key))
+    }
+
     pub(crate) fn load(data_dir: &Path, has_encrypted_data: bool) -> Result<Self, String> {
         let key_file = data_dir.join(".vault_master_v1.bin");
         match fs::read(&key_file) {
@@ -196,6 +258,20 @@ pub(crate) static TEST_VAULT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn protected_vault_preserves_existing_data_and_rejects_another_key() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let original = VaultKey::load(&dir, false).unwrap().seal("demo").unwrap();
+        let wrapper = rand::random::<[u8; 32]>();
+        let key = VaultKey::load_wrapped(&dir, true, &wrapper).unwrap();
+        assert_eq!(key.open(&original).unwrap(), "demo");
+        assert!(VaultKey::load_wrapped(&dir, true, &rand::random()).is_err());
+        let key = VaultKey::load_wrapped(&dir, true, &wrapper).unwrap();
+        assert_eq!(key.open(&original).unwrap(), "demo");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn os_sealed_vault_encrypts_and_decrypts_secrets() {

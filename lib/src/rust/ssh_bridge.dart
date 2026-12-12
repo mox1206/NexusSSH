@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/rust/nexus_ffi.dart';
+import 'package:nexus_ssh/src/security/device_secrets.dart';
 
 abstract class SshBackend {
   Stream<SessionOutputChunk> get outputStream;
@@ -54,11 +56,7 @@ abstract class SshBackend {
   Future<SftpDirListing> sftpListDir(String sessionId, {String path = ''});
   Future<void> sftpMkdir(String sessionId, String path);
   Future<void> sftpRename(String sessionId, String oldPath, String newPath);
-  Future<void> sftpDelete(
-    String sessionId,
-    String path, {
-    required bool isDir,
-  });
+  Future<void> sftpDelete(String sessionId, String path, {required bool isDir});
   Future<void> sftpChmod(String sessionId, String path, int modeOctal);
   Future<int> sftpDownload({
     required String sessionId,
@@ -143,7 +141,22 @@ abstract class SshBackend {
   void dispose();
 }
 
-class RustSshBackend implements SshBackend {
+abstract interface class InteractiveAuthBackend {
+  bool answerAuth(String id, List<String>? replies);
+}
+
+class RustSshBackend implements SshBackend, InteractiveAuthBackend {
+  @override
+  bool answerAuth(String id, List<String>? replies) => using((arena) {
+    final raw = jsonEncode(replies).toNativeUtf8(allocator: arena);
+    final bytes = raw.cast<Uint8>().asTypedList(raw.length);
+    try {
+      return nexus_answer_auth(id.toNativeUtf8(allocator: arena), raw) != 0;
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  });
+
   RustSshBackend() {
     _ensureCallbacksRegistered();
   }
@@ -219,9 +232,24 @@ class RustSshBackend implements SshBackend {
 
   @override
   Future<List<HostProfile>> init(String dataDir) async {
+    final key = Platform.isWindows
+        ? null
+        : await DeviceSecrets.vaultKey(dataDir);
     return using((arena) {
       final cDir = dataDir.toNativeUtf8(allocator: arena);
-      final map = _consumeJsonResponse(nexus_init_core(cDir));
+      final Map<String, dynamic> map;
+      if (key == null) {
+        map = _consumeJsonResponse(nexus_init_core(cDir));
+      } else {
+        final bytes = arena<Uint8>(32);
+        final native = bytes.asTypedList(32)..setAll(0, key);
+        key.fillRange(0, key.length, 0);
+        try {
+          map = _consumeJsonResponse(nexus_init_secure(cDir, bytes));
+        } finally {
+          native.fillRange(0, native.length, 0);
+        }
+      }
       final list = map['data'] as List<dynamic>? ?? const [];
       return list
           .map((item) => HostProfile.fromJson(item as Map<String, dynamic>))

@@ -3,6 +3,7 @@
 library;
 
 import 'dart:ffi';
+
 import 'package:ffi/ffi.dart';
 
 typedef DartOutputCallbackNative = Void Function(
@@ -36,6 +37,16 @@ external Pointer<Utf8> nexus_upsert_host(Pointer<Utf8> profileJson);
 @Native<Pointer<Utf8> Function(Pointer<Utf8>)>()
 external Pointer<Utf8> nexus_delete_host(Pointer<Utf8> hostId);
 
+@Native<Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Uint8>)>()
+external Pointer<Utf8> nexus_init_secure(Pointer<Utf8> dir, Pointer<Uint8> key);
+
+@Native<Uint8 Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>()
+external int nexus_verify_manifest(
+  Pointer<Utf8> key,
+  Pointer<Utf8> payload,
+  Pointer<Utf8> signature,
+);
+
 // --- Snippets ---
 
 @Native<Pointer<Utf8> Function()>()
@@ -46,6 +57,9 @@ external Pointer<Utf8> nexus_upsert_snippet(Pointer<Utf8> snippetJson);
 
 @Native<Pointer<Utf8> Function(Pointer<Utf8>)>()
 external Pointer<Utf8> nexus_delete_snippet(Pointer<Utf8> snippetId);
+
+@Native<Uint8 Function(Pointer<Utf8>, Pointer<Utf8>)>()
+external int nexus_answer_auth(Pointer<Utf8> id, Pointer<Utf8> replies);
 
 // --- Known Hosts (TOFU) ---
 
