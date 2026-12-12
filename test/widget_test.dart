@@ -634,11 +634,34 @@ void main() {
 
       expect(backend.sentCommands.join(), equals('pwd\r'));
 
-      // Toggle SFTP drawer on Desktop
+      // Toggle SFTP drawer on Desktop: defaults to floating overlay so
+      // TerminalView width and PTY columns never shift on open/close.
+      final termWidthBefore = tester.getSize(find.byType(TerminalView)).width;
+      final colsBefore = session.terminal.viewWidth;
       await tester.tap(find.byTooltip('SFTP 文件管理'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
       expect(find.text('nginx.conf'), findsOneWidget);
+      expect(
+        tester.getSize(find.byType(TerminalView)).width,
+        equals(termWidthBefore),
+      );
+      expect(session.terminal.viewWidth, equals(colsBefore));
+
+      // Pinning the drawer switches to side-by-side docked split, and
+      // unpinning restores floating overlay without leaving stale width.
+      await tester.tap(find.byKey(const ValueKey('session_drawer_dock_toggle')));
+      await tester.pump();
+      expect(
+        tester.getSize(find.byType(TerminalView)).width,
+        lessThan(termWidthBefore - 300),
+      );
+      await tester.tap(find.byKey(const ValueKey('session_drawer_dock_toggle')));
+      await tester.pump();
+      expect(
+        tester.getSize(find.byType(TerminalView)).width,
+        equals(termWidthBefore),
+      );
 
       // Switch to Server Monitor tab inside drawer
       await tester.tap(find.text('监控'));

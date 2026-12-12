@@ -57,6 +57,10 @@ class TerminalSessionItem {
   bool pendingLocalConnect = false;
   bool localShellReady;
   Timer? _localConnectFallbackTimer;
+  Timer? _resizeDebounceTimer;
+  ({int cols, int rows, int pixelWidth, int pixelHeight})? _pendingResize;
+  int _lastSentCols = 0;
+  int _lastSentRows = 0;
   late ByteConversionSink _utf8ByteSink;
 
   SessionPhase phase = SessionPhase.connecting;
@@ -122,6 +126,9 @@ class TerminalSessionItem {
   void dispose() {
     _localConnectFallbackTimer?.cancel();
     _localConnectFallbackTimer = null;
+    _resizeDebounceTimer?.cancel();
+    _resizeDebounceTimer = null;
+    _pendingResize = null;
     _utf8ByteSink.close();
     controller.dispose();
   }
@@ -135,6 +142,7 @@ class AppController extends ChangeNotifier {
     BiometricAuthService? biometricService,
     AppUpdateService? updateService,
     this.autoAcceptHostKeys = false,
+    this.resizeDebounceDuration = const Duration(milliseconds: 100),
   }) : _desktopAdapter = desktopAdapter ?? const NoopDesktopWindowAdapter(),
        _contextMenuService =
            contextMenuService ?? const NoopDesktopContextMenuService(),
@@ -151,6 +159,7 @@ class AppController extends ChangeNotifier {
   final BiometricAuthService _biometricService;
   final AppUpdateService _updateService;
   final bool autoAcceptHostKeys;
+  final Duration resizeDebounceDuration;
 
   UpdateState _updateState = const UpdateState();
   Timer? _startupUpdateTimer;
@@ -170,6 +179,7 @@ class AppController extends ChangeNotifier {
   bool _sidebarCollapsed = false;
   bool _sidebarGroupsCollapsed = false;
   bool _sidebarTerminalsCollapsed = false;
+  bool _sessionDrawerDocked = false;
   bool _restoreSessionsOnStartup = true;
   bool _explorerContextMenuEnabled = false;
   bool _updatingExplorerContextMenu = false;
@@ -221,6 +231,7 @@ class AppController extends ChangeNotifier {
   bool get sidebarCollapsed => _sidebarCollapsed;
   bool get sidebarGroupsCollapsed => _sidebarGroupsCollapsed;
   bool get sidebarTerminalsCollapsed => _sidebarTerminalsCollapsed;
+  bool get sessionDrawerDocked => _sessionDrawerDocked;
   bool get restoreSessionsOnStartup => _restoreSessionsOnStartup;
   bool get isExplorerContextMenuSupported => _contextMenuService.isSupported;
   String get explorerContextMenuHint => _contextMenuService.platformHint;
@@ -686,6 +697,16 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setSessionDrawerDocked(bool docked) {
+    if (_sessionDrawerDocked == docked) return;
+    _sessionDrawerDocked = docked;
+    _saveDesktopPrefs();
+    notifyListeners();
+  }
+
+  void toggleSessionDrawerDocked() =>
+      setSessionDrawerDocked(!_sessionDrawerDocked);
+
   void setClipboardAutoClearEnabled(bool enabled) {
     if (_clipboardAutoClearEnabled == enabled) return;
     _clipboardAutoClearEnabled = enabled;
@@ -940,6 +961,9 @@ class AppController extends ChangeNotifier {
           _sidebarTerminalsCollapsed =
               raw['sidebar_terminals_collapsed'] as bool;
         }
+        if (raw['session_drawer_docked'] is bool) {
+          _sessionDrawerDocked = raw['session_drawer_docked'] as bool;
+        }
         if (raw['restore_sessions_on_startup'] is bool) {
           _restoreSessionsOnStartup =
               raw['restore_sessions_on_startup'] as bool;
@@ -982,6 +1006,7 @@ class AppController extends ChangeNotifier {
           'sidebar_collapsed': _sidebarCollapsed,
           'sidebar_groups_collapsed': _sidebarGroupsCollapsed,
           'sidebar_terminals_collapsed': _sidebarTerminalsCollapsed,
+          'session_drawer_docked': _sessionDrawerDocked,
           'restore_sessions_on_startup': _restoreSessionsOnStartup,
           if (_preferredLocalShellId != null &&
               _preferredLocalShellId!.isNotEmpty)
@@ -1819,15 +1844,12 @@ class AppController extends ChangeNotifier {
         _sendTerminalInput(sessionId, data);
       },
       onResize: (int cols, int rows, int pixW, int pixH) {
-        sessionItem.lastCols = cols;
-        sessionItem.lastRows = rows;
-        if (sessionItem.pendingLazyConnect) return;
-        backend.resizeSession(
-          sessionId,
+        _scheduleBackendResize(
+          sessionItem,
           cols: cols,
           rows: rows,
-          pixelWidth: pixW,
-          pixelHeight: pixH,
+          cellPixelWidth: pixW,
+          cellPixelHeight: pixH,
         );
       },
     );
@@ -1889,6 +1911,10 @@ class AppController extends ChangeNotifier {
       maxLines: 5000,
       platform: _hostTerminalPlatform(),
       inputHandler: imeBackspaceGuard,
+      // Windows ConPTY performs its own reflow and repaints the visible buffer
+      // on ResizePseudoConsole; disabling client-side reflow avoids double
+      // reflow and duplicated scrollback lines on Windows local terminals.
+      reflowEnabled: !_isWindowsHost,
       onTitleChange: (title) {
         sessionItem.remoteTitle = title;
         final parsedDir = WorkingDirectoryTracker.parseFromTitle(
@@ -1911,19 +1937,23 @@ class AppController extends ChangeNotifier {
         _sendTerminalInput(sessionId, data);
       },
       onResize: (int cols, int rows, int pixW, int pixH) {
-        sessionItem.lastCols = cols;
-        sessionItem.lastRows = rows;
-        if (sessionItem.pendingLazyConnect) return;
+        if (sessionItem.pendingLazyConnect) {
+          sessionItem.lastCols = cols;
+          sessionItem.lastRows = rows;
+          return;
+        }
         if (sessionItem.pendingLocalConnect) {
+          sessionItem.lastCols = cols;
+          sessionItem.lastRows = rows;
           unawaited(_startPendingLocalSession(sessionItem, cols, rows));
           return;
         }
-        backend.resizeSession(
-          sessionId,
+        _scheduleBackendResize(
+          sessionItem,
           cols: cols,
           rows: rows,
-          pixelWidth: pixW,
-          pixelHeight: pixH,
+          cellPixelWidth: pixW,
+          cellPixelHeight: pixH,
         );
       },
     );
@@ -2020,6 +2050,12 @@ class AppController extends ChangeNotifier {
       );
     }
 
+    item._resizeDebounceTimer?.cancel();
+    item._resizeDebounceTimer = null;
+    item._pendingResize = null;
+    item._lastSentCols = item.lastCols;
+    item._lastSentRows = item.lastRows;
+
     try {
       await backend.connectSession(
         sessionId: item.id,
@@ -2070,6 +2106,9 @@ class AppController extends ChangeNotifier {
         '\x1b[38;5;244m╰─ 正在连接 \x1b[1;36m${profile.addressLabel}\x1b[0;38;5;244m ...\x1b[0m',
       );
     }
+
+    sessionItem._lastSentCols = sessionItem.lastCols;
+    sessionItem._lastSentRows = sessionItem.lastRows;
 
     try {
       await backend.connectSession(
@@ -2147,6 +2186,79 @@ class AppController extends ChangeNotifier {
     return sessionId;
   }
 
+  /// Coalesces rapid terminal layout resizes (window drag, sidebar animation,
+  /// drawer toggles) so remote SSH shells and Windows ConPTY do not receive a
+  /// storm of intermediate SIGWINCH/ResizePseudoConsole events that delay
+  /// redraws and pollute scrollback with duplicated lines.
+  void _scheduleBackendResize(
+    TerminalSessionItem item, {
+    required int cols,
+    required int rows,
+    int cellPixelWidth = 0,
+    int cellPixelHeight = 0,
+    bool immediate = false,
+    bool force = false,
+  }) {
+    if (cols <= 0 || rows <= 0) return;
+    item.lastCols = cols;
+    item.lastRows = rows;
+    if (item.pendingLazyConnect) return;
+
+    // xterm3 reports single-cell pixel dimensions in onResize; convert to
+    // total viewport pixel dimensions expected by SSH window-change / ConPTY.
+    final totalPixelWidth = cellPixelWidth > 0 ? cols * cellPixelWidth : 0;
+    final totalPixelHeight = cellPixelHeight > 0 ? rows * cellPixelHeight : 0;
+
+    if (immediate || resizeDebounceDuration <= Duration.zero) {
+      item._resizeDebounceTimer?.cancel();
+      item._resizeDebounceTimer = null;
+      item._pendingResize = null;
+      if (!force &&
+          cols == item._lastSentCols &&
+          rows == item._lastSentRows) {
+        return;
+      }
+      item._lastSentCols = cols;
+      item._lastSentRows = rows;
+      backend.resizeSession(
+        item.id,
+        cols: cols,
+        rows: rows,
+        pixelWidth: totalPixelWidth,
+        pixelHeight: totalPixelHeight,
+      );
+      return;
+    }
+
+    item._pendingResize = (
+      cols: cols,
+      rows: rows,
+      pixelWidth: totalPixelWidth,
+      pixelHeight: totalPixelHeight,
+    );
+    item._resizeDebounceTimer?.cancel();
+    item._resizeDebounceTimer = Timer(resizeDebounceDuration, () {
+      item._resizeDebounceTimer = null;
+      final pending = item._pendingResize;
+      item._pendingResize = null;
+      if (_disposed || pending == null || item.pendingLazyConnect) return;
+      if (!_sessions.any((s) => s.id == item.id)) return;
+      if (pending.cols == item._lastSentCols &&
+          pending.rows == item._lastSentRows) {
+        return;
+      }
+      item._lastSentCols = pending.cols;
+      item._lastSentRows = pending.rows;
+      backend.resizeSession(
+        item.id,
+        cols: pending.cols,
+        rows: pending.rows,
+        pixelWidth: pending.pixelWidth,
+        pixelHeight: pending.pixelHeight,
+      );
+    });
+  }
+
   /// Called by [TerminalSessionView] immediately after its first layout frame
   /// so pending local PTY sessions spawn with the exact measured grid size
   /// (even when the measured size happens to equal Terminal's default 80x24),
@@ -2166,10 +2278,17 @@ class AppController extends ChangeNotifier {
     }
     if (cols > 0 &&
         rows > 0 &&
-        (cols != item.lastCols || rows != item.lastRows)) {
-      item.lastCols = cols;
-      item.lastRows = rows;
-      backend.resizeSession(sessionId, cols: cols, rows: rows);
+        (cols != item.lastCols ||
+            rows != item.lastRows ||
+            cols != item._lastSentCols ||
+            rows != item._lastSentRows)) {
+      _scheduleBackendResize(
+        item,
+        cols: cols,
+        rows: rows,
+        immediate: true,
+        force: true,
+      );
     }
   }
 
@@ -2182,8 +2301,13 @@ class AppController extends ChangeNotifier {
     sessionItem.pendingLocalConnect = false;
     sessionItem._localConnectFallbackTimer?.cancel();
     sessionItem._localConnectFallbackTimer = null;
+    sessionItem._resizeDebounceTimer?.cancel();
+    sessionItem._resizeDebounceTimer = null;
+    sessionItem._pendingResize = null;
     sessionItem.lastCols = cols;
     sessionItem.lastRows = rows;
+    sessionItem._lastSentCols = cols;
+    sessionItem._lastSentRows = rows;
 
     try {
       final effectiveCwd = sessionItem.workingDirectory.isNotEmpty
@@ -2220,10 +2344,15 @@ class AppController extends ChangeNotifier {
     }
 
     item.resetDecoder(_buildUtf8SinkForTerminal(item.terminal));
+    item._resizeDebounceTimer?.cancel();
+    item._resizeDebounceTimer = null;
+    item._pendingResize = null;
     if (item.terminal.viewWidth > 0 && item.terminal.viewHeight > 0) {
       item.lastCols = item.terminal.viewWidth;
       item.lastRows = item.terminal.viewHeight;
     }
+    item._lastSentCols = item.lastCols;
+    item._lastSentRows = item.lastRows;
     item.sudoPromptLabel = null;
     item.sudoPromptIgnoredLine = null;
     item.sudoPromptIgnoredMonotonicY = null;
@@ -3074,10 +3203,17 @@ class AppController extends ChangeNotifier {
         final curRows = item.terminal.viewHeight;
         if (curCols > 0 &&
             curRows > 0 &&
-            (curCols != item.lastCols || curRows != item.lastRows)) {
-          item.lastCols = curCols;
-          item.lastRows = curRows;
-          backend.resizeSession(item.id, cols: curCols, rows: curRows);
+            (curCols != item.lastCols ||
+                curRows != item.lastRows ||
+                curCols != item._lastSentCols ||
+                curRows != item._lastSentRows)) {
+          _scheduleBackendResize(
+            item,
+            cols: curCols,
+            rows: curRows,
+            immediate: true,
+            force: true,
+          );
         }
         if (!item.isLocal) {
           _writeBannerLine(

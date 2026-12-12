@@ -74,8 +74,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
         controller.isAppLocked ||
         controller.privacyShieldActive ||
         controller.closePromptPending ||
-        controller.shortcutRecordingActive ||
-        McpScope.peekOf(context)?.nextApproval != null) {
+        controller.shortcutRecordingActive) {
       return false;
     }
     // Pause workspace shortcuts while any modal dialog / bottom sheet is open

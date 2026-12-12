@@ -197,7 +197,18 @@ class McpConfig {
   }
 }
 
-enum McpApprovalDecision { deny, allowOnce, allowSession }
+enum McpApprovalDecision {
+  deny,
+  allowOnce,
+  allowOnceAndClearInput,
+  allowSession,
+
+  /// 内部结果：用户在超时时间内未做任何确认。
+  timedOut,
+
+  /// 内部结果：确认请求被系统取消（如 MCP 服务停止、策略变更或应用锁定）。
+  cancelled,
+}
 
 class McpApprovalRequest {
   McpApprovalRequest({
@@ -210,6 +221,9 @@ class McpApprovalRequest {
     this.sessionTitle,
     this.isHighRisk = false,
     this.riskReason,
+    this.pendingUserInput,
+    this.canClearInput = false,
+    this.alreadyAutoApproved = false,
     DateTime? createdAt,
     DateTime? expiresAt,
   }) : createdAt = createdAt ?? DateTime.now(),
@@ -227,9 +241,25 @@ class McpApprovalRequest {
   final String? sessionTitle;
   final bool isHighRisk;
   final String? riskReason;
+
+  /// Non-empty when the target terminal prompt held uncommitted user input
+  /// at the moment MCP requested `write_terminal`.
+  final String? pendingUserInput;
+
+  /// True when clearing the current shell input line before writing MCP input
+  /// is supported (command write on non-alt-screen terminal).
+  final bool canClearInput;
+
+  /// True when the request would normally have been auto-approved by policy or
+  /// session trust, and was paused specifically to avoid colliding with user input.
+  final bool alreadyAutoApproved;
+
   final DateTime createdAt;
   final DateTime expiresAt;
   final Completer<McpApprovalDecision> completer;
+
+  bool get hasPendingUserInput =>
+      pendingUserInput != null && pendingUserInput!.trim().isNotEmpty;
 }
 
 class McpAuditEntry {

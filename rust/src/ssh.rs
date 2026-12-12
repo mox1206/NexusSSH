@@ -1130,6 +1130,30 @@ fn drain_pending_handshake_cmds(
     }
 }
 
+/// Drains consecutive queued `Resize` commands so rapid window drags only send
+/// a single `window_change` with the latest grid dimensions, while preserving
+/// any following `Write` or `Disconnect` command in order.
+fn coalesce_pending_resize(
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    initial: PtyWindowSize,
+) -> (PtyWindowSize, Option<SessionCommand>) {
+    let mut latest = initial;
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(SessionCommand::Resize {
+                cols,
+                rows,
+                pixel_width,
+                pixel_height,
+            }) => {
+                latest = PtyWindowSize::normalized(cols, rows, pixel_width, pixel_height);
+            }
+            Ok(other) => return (latest, Some(other)),
+            Err(_) => return (latest, None),
+        }
+    }
+}
+
 pub fn start_session(
     session_id: String,
     mut profile: HostProfile,
@@ -1438,6 +1462,8 @@ pub fn start_session(
         let channel_id = channel.id();
         let mut exit_code: Option<u32> = None;
         let mut explicit_reason: Option<String> = None;
+        let mut last_sent_pty_size = latest_pty_size;
+        let mut queued_cmd: Option<SessionCommand> = None;
         // When a remote server executes `sudo shutdown now`, sshd often sends
         // ChannelMsg::Eof / ExitStatus / ExitSignal and then the host powers off
         // before ChannelMsg::Close can arrive. Give a short grace window to drain
@@ -1445,147 +1471,158 @@ pub fn start_session(
         let mut eof_grace_deadline: Option<tokio::time::Instant> = None;
 
         loop {
-            let eof_sleep = async {
-                match eof_grace_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
+            let maybe_cmd = if let Some(cmd) = queued_cmd.take() {
+                Some(cmd)
+            } else {
+                let eof_sleep = async {
+                    match eof_grace_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
 
-            tokio::select! {
-                biased;
-                maybe_msg = channel.wait() => {
-                    match maybe_msg {
-                        Some(ChannelMsg::Data { ref data }) => {
-                            if is_current_generation(&session_id, generation) {
-                                emit_output(&session_id, data);
-                            }
-                        }
-                        Some(ChannelMsg::ExtendedData { ref data, .. }) => {
-                            if is_current_generation(&session_id, generation) {
-                                emit_output(&session_id, data);
-                            }
-                        }
-                        Some(ChannelMsg::ExitStatus { exit_status }) => {
-                            exit_code = Some(exit_status);
-                            eof_grace_deadline.get_or_insert_with(|| {
-                                tokio::time::Instant::now() + Duration::from_millis(1200)
-                            });
-                        }
-                        Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
-                            explicit_reason = Some(format!("远程进程因信号 {:?} 退出", signal_name));
-                            eof_grace_deadline.get_or_insert_with(|| {
-                                tokio::time::Instant::now() + Duration::from_millis(1200)
-                            });
-                        }
-                        Some(ChannelMsg::Eof) => {
-                            eof_grace_deadline.get_or_insert_with(|| {
-                                tokio::time::Instant::now() + Duration::from_millis(1200)
-                            });
-                        }
-                        Some(ChannelMsg::Close) | None => {
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                transport_reason = wait_for_transport_disconnect(&mut disconnect_rx) => {
-                    if explicit_reason.is_none() {
-                        explicit_reason = transport_reason;
-                    }
-                    // Drain any already-buffered terminal output or exit status briefly
-                    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
-                    while let Ok(Some(msg)) = tokio::time::timeout_at(drain_deadline, channel.wait()).await {
-                        match msg {
-                            ChannelMsg::Data { ref data } | ChannelMsg::ExtendedData { ref data, .. } => {
+                tokio::select! {
+                    maybe_msg = channel.wait() => {
+                        match maybe_msg {
+                            Some(ChannelMsg::Data { ref data }) => {
                                 if is_current_generation(&session_id, generation) {
                                     emit_output(&session_id, data);
                                 }
                             }
-                            ChannelMsg::ExitStatus { exit_status } => {
-                                exit_code = Some(exit_status);
-                            }
-                            ChannelMsg::ExitSignal { signal_name, .. } => {
-                                explicit_reason = Some(format!("远程进程因信号 {:?} 退出", signal_name));
-                            }
-                            ChannelMsg::Close => break,
-                            _ => {}
-                        }
-                    }
-                    break;
-                }
-                _ = eof_sleep => {
-                    if explicit_reason.is_none() {
-                        explicit_reason = Some(if exit_code.is_some() {
-                            "远程会话已结束".to_string()
-                        } else {
-                            "远程主机已关闭会话".to_string()
-                        });
-                    }
-                    break;
-                }
-                maybe_cmd = cmd_rx.recv() => {
-                    match maybe_cmd {
-                        Some(SessionCommand::Write(bytes)) => {
-                            if !bytes.is_empty() {
-                                match tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    handle.data(channel_id, bytes),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(_)) => {
-                                        explicit_reason = Some("写入通道失败，连接已断开".to_string());
-                                        break;
-                                    }
-                                    Err(_) => {
-                                        explicit_reason = Some("写入超时，远程主机可能已关机或失联".to_string());
-                                        break;
-                                    }
+                            Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                                if is_current_generation(&session_id, generation) {
+                                    emit_output(&session_id, data);
                                 }
                             }
+                            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                                exit_code = Some(exit_status);
+                                eof_grace_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + Duration::from_millis(1200)
+                                });
+                            }
+                            Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                                explicit_reason = Some(format!("远程进程因信号 {:?} 退出", signal_name));
+                                eof_grace_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + Duration::from_millis(1200)
+                                });
+                            }
+                            Some(ChannelMsg::Eof) => {
+                                eof_grace_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + Duration::from_millis(1200)
+                                });
+                            }
+                            Some(ChannelMsg::Close) | None => {
+                                break;
+                            }
+                            _ => {}
                         }
-                        Some(SessionCommand::Resize { cols, rows, pixel_width, pixel_height }) => {
-                            if !handle.is_closed() {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    channel.window_change(
-                                        cols.max(10),
-                                        rows.max(4),
-                                        pixel_width,
-                                        pixel_height,
-                                    ),
-                                )
-                                .await;
+                        continue;
+                    }
+                    transport_reason = wait_for_transport_disconnect(&mut disconnect_rx) => {
+                        if explicit_reason.is_none() {
+                            explicit_reason = transport_reason;
+                        }
+                        // Drain any already-buffered terminal output or exit status briefly
+                        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+                        while let Ok(Some(msg)) = tokio::time::timeout_at(drain_deadline, channel.wait()).await {
+                            match msg {
+                                ChannelMsg::Data { ref data } | ChannelMsg::ExtendedData { ref data, .. } => {
+                                    if is_current_generation(&session_id, generation) {
+                                        emit_output(&session_id, data);
+                                    }
+                                }
+                                ChannelMsg::ExitStatus { exit_status } => {
+                                    exit_code = Some(exit_status);
+                                }
+                                ChannelMsg::ExitSignal { signal_name, .. } => {
+                                    explicit_reason = Some(format!("远程进程因信号 {:?} 退出", signal_name));
+                                }
+                                ChannelMsg::Close => break,
+                                _ => {}
                             }
                         }
-                        Some(SessionCommand::Disconnect) | None => {
-                            explicit_reason = Some("已主动断开连接".to_string());
-                            if !handle.is_closed() {
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(200),
-                                    channel.eof(),
-                                )
-                                .await;
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(200),
-                                    channel.close(),
-                                )
-                                .await;
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(350),
-                                    handle.disconnect(
-                                        Disconnect::ByApplication,
-                                        "closed by user",
-                                        "en",
-                                    ),
-                                )
-                                .await;
+                        break;
+                    }
+                    _ = eof_sleep => {
+                        if explicit_reason.is_none() {
+                            explicit_reason = Some(if exit_code.is_some() {
+                                "远程会话已结束".to_string()
+                            } else {
+                                "远程主机已关闭会话".to_string()
+                            });
+                        }
+                        break;
+                    }
+                    maybe_cmd = cmd_rx.recv() => maybe_cmd,
+                }
+            };
+
+            match maybe_cmd {
+                Some(SessionCommand::Write(bytes)) => {
+                    if !bytes.is_empty() {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            handle.data(channel_id, bytes),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                explicit_reason = Some("写入通道失败，连接已断开".to_string());
+                                break;
                             }
-                            break;
+                            Err(_) => {
+                                explicit_reason = Some("写入超时，远程主机可能已关机或失联".to_string());
+                                break;
+                            }
                         }
                     }
+                }
+                Some(SessionCommand::Resize { cols, rows, pixel_width, pixel_height }) => {
+                    let initial = PtyWindowSize::normalized(cols, rows, pixel_width, pixel_height);
+                    let (next_size, trailing) = coalesce_pending_resize(&mut cmd_rx, initial);
+                    queued_cmd = trailing;
+                    if (next_size.cols != last_sent_pty_size.cols
+                        || next_size.rows != last_sent_pty_size.rows)
+                        && !handle.is_closed()
+                    {
+                        last_sent_pty_size = next_size;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            channel.window_change(
+                                next_size.cols,
+                                next_size.rows,
+                                next_size.pixel_width,
+                                next_size.pixel_height,
+                            ),
+                        )
+                        .await;
+                    }
+                }
+                Some(SessionCommand::Disconnect) | None => {
+                    explicit_reason = Some("已主动断开连接".to_string());
+                    if !handle.is_closed() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            channel.eof(),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            channel.close(),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(350),
+                            handle.disconnect(
+                                Disconnect::ByApplication,
+                                "closed by user",
+                                "en",
+                            ),
+                        )
+                        .await;
+                    }
+                    break;
                 }
             }
         }
@@ -1995,8 +2032,40 @@ pub fn discover_local_ssh_keys() -> Vec<DiscoveredSshKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_stdio_forward_command, format_tofu_rejection, TofuRejection};
+    use super::{
+        build_stdio_forward_command, coalesce_pending_resize, format_tofu_rejection,
+        PtyWindowSize, SessionCommand, TofuRejection,
+    };
     use crate::models::HostProfile;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn coalesce_pending_resize_collapses_burst_and_preserves_trailing_command() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(SessionCommand::Resize {
+            cols: 90,
+            rows: 28,
+            pixel_width: 720,
+            pixel_height: 476,
+        })
+        .unwrap();
+        tx.send(SessionCommand::Resize {
+            cols: 120,
+            rows: 34,
+            pixel_width: 960,
+            pixel_height: 578,
+        })
+        .unwrap();
+        tx.send(SessionCommand::Write(b"ls\r".to_vec())).unwrap();
+
+        let (latest, trailing) =
+            coalesce_pending_resize(&mut rx, PtyWindowSize::normalized(80, 24, 640, 408));
+        assert_eq!(latest, PtyWindowSize::normalized(120, 34, 960, 578));
+        match trailing {
+            Some(SessionCommand::Write(bytes)) => assert_eq!(bytes, b"ls\r"),
+            other => panic!("expected trailing Write command, got {:?}", other),
+        }
+    }
 
     #[test]
     fn stdio_forward_command_handles_ipv4_ipv6_and_blocks_injection() {

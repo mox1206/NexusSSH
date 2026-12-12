@@ -11,6 +11,7 @@ import 'package:nexus_ssh/src/mcp/mcp_protocol.dart';
 import 'package:nexus_ssh/src/mcp/mcp_service.dart';
 import 'package:nexus_ssh/src/mcp/mcp_settings_panel.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
+import 'package:nexus_ssh/src/terminal/command_autocomplete.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
 import 'package:xterm3/xterm.dart';
 
@@ -137,6 +138,19 @@ class _FakeMcpGateway implements McpTerminalGateway {
       mode: mode,
       maxLines: maxLines,
     );
+  }
+
+  @override
+  McpTerminalInputState inspectTerminalInput(String sessionId) {
+    final session = findSession(sessionId);
+    if (session == null) {
+      throw StateError('未找到会话: $sessionId');
+    }
+    final kind = CommandAutocompleteEngine.detectShellKind(
+      isLocal: session.isLocal,
+      shellName: session.title,
+    );
+    return inspectTerminalPendingInput(terminal, shellKind: kind);
   }
 
   @override
@@ -603,6 +617,11 @@ void main() {
       final riskyRes = await riskyFuture;
       final riskyJson = jsonDecode(riskyRes.body) as Map<String, dynamic>;
       expect((riskyJson['result'] as Map)['isError'], isTrue);
+      final riskyText =
+          ((riskyJson['result'] as Map)['content'] as List).first['text']
+              as String;
+      expect(riskyText, contains('用户已拒绝'));
+      expect(riskyText, isNot(contains('超时')));
       expect(gateway.executedCommands, isNot(contains('rm -rf /tmp/demo')));
     });
 
@@ -901,6 +920,281 @@ void main() {
         await tester.tap(find.text('exec_command'));
         await tester.pumpAndSettle();
         expect(find.text(longCommand), findsNothing);
+      },
+    );
+
+    test(
+      'inspectTerminalPendingInput detects uncommitted user input across shells and ignores idle/alt-screen',
+      () {
+        final posixIdle = Terminal(maxLines: 100);
+        posixIdle.write('user@ubuntu:~\$ ');
+        final idleState = inspectTerminalPendingInput(
+          posixIdle,
+          shellKind: AutocompleteShellKind.linuxPosix,
+        );
+        expect(idleState.hasPendingInput, isFalse);
+        expect(idleState.clearLineSequence, equals('\x05\x15'));
+
+        final posixTyping = Terminal(maxLines: 100);
+        posixTyping.write('user@ubuntu:~\$ git sta');
+        final typingState = inspectTerminalPendingInput(
+          posixTyping,
+          shellKind: AutocompleteShellKind.linuxPosix,
+        );
+        expect(typingState.hasPendingInput, isTrue);
+        expect(typingState.pendingInput, equals('git sta'));
+
+        final psTyping = Terminal(maxLines: 100);
+        psTyping.write(r'PS C:\work> dir /w');
+        final psState = inspectTerminalPendingInput(
+          psTyping,
+          shellKind: AutocompleteShellKind.powershell,
+        );
+        expect(psState.hasPendingInput, isTrue);
+        expect(psState.pendingInput, equals('dir /w'));
+        expect(psState.clearLineSequence, equals('\x1b'));
+
+        final altScreen = Terminal(maxLines: 100);
+        altScreen.write('\x1b[?1049huser@ubuntu:~\$ vim');
+        final altState = inspectTerminalPendingInput(
+          altScreen,
+          shellKind: AutocompleteShellKind.linuxPosix,
+        );
+        expect(altState.isAltBuffer, isTrue);
+        expect(altState.hasPendingInput, isFalse);
+      },
+    );
+
+    test(
+      'auto-approved write_terminal pauses on user input conflict and clears line when requested',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'nexus_mcp_input_conflict_',
+        );
+        final gateway = _FakeMcpGateway();
+        // Simulate the user typing a partial command at the prompt
+        gateway.terminal.write('user@demo:~\$ docker comp');
+        final service = McpService(
+          gateway: gateway,
+          approvalNotifier: _FakeMcpApprovalNotifier(),
+          approvalTimeout: const Duration(seconds: 5),
+        );
+        final prevOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        try {
+          final port = await _pickFreeLoopbackPort();
+          await service.initialize(tempDir.path);
+          await service.updatePort(port);
+          service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+          await service.setEnabled(true);
+
+          final writeFuture = _rawPost(
+            port,
+            '/mcp',
+            token: service.config.token,
+            body: {
+              'jsonrpc': '2.0',
+              'id': 91,
+              'method': 'tools/call',
+              'params': {
+                'name': 'write_terminal',
+                'arguments': {
+                  'session_id': 'sess-ssh-1',
+                  'text': 'uname -a',
+                  'press_enter': true,
+                  'wait_ms': 0,
+                },
+              },
+            },
+          );
+
+          // Even in sessionAutoApprove, uncommitted user input pauses with a weak-guidance approval
+          McpApprovalRequest? req;
+          for (var i = 0; i < 40 && req == null; i++) {
+            req = service.nextApproval;
+            if (req == null) {
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+          }
+          expect(req, isNotNull);
+          expect(req!.hasPendingUserInput, isTrue);
+          expect(req.pendingUserInput, equals('docker comp'));
+          expect(req.canClearInput, isTrue);
+          expect(req.alreadyAutoApproved, isTrue);
+
+          // User chooses to clear current input and run MCP's command
+          service.resolveApproval(
+            req.id,
+            McpApprovalDecision.allowOnceAndClearInput,
+          );
+          final res = await writeFuture;
+          expect(res.status, HttpStatus.ok);
+          final body = jsonDecode(res.body) as Map<String, dynamic>;
+          final toolResult =
+              jsonDecode(
+                    ((body['result'] as Map)['content'] as List).first['text']
+                        as String,
+                  )
+                  as Map<String, dynamic>;
+          expect(toolResult['cleared_existing_input'], isTrue);
+          expect(gateway.writtenPayloads, equals(['\x05\x15', 'uname -a\r']));
+        } finally {
+          service.dispose();
+          HttpOverrides.global = prevOverrides;
+          if (tempDir.existsSync()) {
+            await tempDir.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    test(
+      'approval timeout and system cancellation return distinct messages from user denial',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'nexus_mcp_timeout_',
+        );
+        final gateway = _FakeMcpGateway();
+        final service = McpService(
+          gateway: gateway,
+          approvalNotifier: _FakeMcpApprovalNotifier(),
+          approvalTimeout: const Duration(milliseconds: 300),
+        );
+        final prevOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        try {
+          final port = await _pickFreeLoopbackPort();
+          await service.initialize(tempDir.path);
+          await service.updatePort(port);
+          service.setPolicy(McpAccessPolicy.confirmWrites);
+          await service.setEnabled(true);
+
+          Future<String> callExec(int id, String command) async {
+            final res = await _rawPost(
+              port,
+              '/mcp',
+              token: service.config.token,
+              body: {
+                'jsonrpc': '2.0',
+                'id': id,
+                'method': 'tools/call',
+                'params': {
+                  'name': 'exec_command',
+                  'arguments': {
+                    'session_id': 'sess-ssh-1',
+                    'command': command,
+                  },
+                },
+              },
+            );
+            final json = jsonDecode(res.body) as Map<String, dynamic>;
+            expect((json['result'] as Map)['isError'], isTrue);
+            return ((json['result'] as Map)['content'] as List).first['text']
+                as String;
+          }
+
+          // Nobody answers -> timeout message
+          final timeoutText = await callExec(101, 'echo timeout-case');
+          expect(timeoutText, contains('确认超时'));
+          expect(timeoutText, isNot(contains('用户已拒绝')));
+          expect(service.pendingApprovals, isEmpty);
+
+          // Service stopped while pending -> cancellation message
+          final cancelFuture = callExec(102, 'echo cancel-case');
+          for (var i = 0; i < 40 && service.nextApproval == null; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+          expect(service.nextApproval, isNotNull);
+          service.setPolicy(McpAccessPolicy.readOnly);
+          final cancelText = await cancelFuture;
+          expect(cancelText, contains('已被取消'));
+          expect(gateway.executedCommands, isEmpty);
+        } finally {
+          service.dispose();
+          HttpOverrides.global = prevOverrides;
+          if (tempDir.existsSync()) {
+            await tempDir.delete(recursive: true);
+          }
+        }
+      },
+    );
+
+    testWidgets(
+      'McpWorkspaceOverlay weak-guidance card is non-blocking, collapsible, and supports clear-and-allow',
+      (tester) async {
+        final gateway = _FakeMcpGateway();
+        gateway.terminal.write('user@demo:~\$ git stat');
+        final service = McpService(
+          gateway: gateway,
+          approvalNotifier: _FakeMcpApprovalNotifier(),
+          approvalTimeout: const Duration(seconds: 60),
+        );
+        addTearDown(service.dispose);
+        service.setPolicy(McpAccessPolicy.sessionAutoApprove);
+
+        int underlyingClicks = 0;
+        final pendingCall = service.callToolForTesting('write_terminal', {
+          'session_id': 'sess-ssh-1',
+          'text': 'ls -la',
+          'press_enter': true,
+          'wait_ms': 0,
+        });
+        await tester.pump();
+        expect(service.nextApproval, isNotNull);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: NexusTheme.dark(),
+            home: Scaffold(
+              body: Stack(
+                children: [
+                  Positioned(
+                    top: 24,
+                    left: 24,
+                    child: ElevatedButton(
+                      onPressed: () => underlyingClicks += 1,
+                      child: const Text('继续终端操作'),
+                    ),
+                  ),
+                  Positioned.fill(
+                    child: McpWorkspaceOverlay(
+                      service: service,
+                      isAppLocked: false,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Underlying workspace stays fully interactive while approval card is shown
+        await tester.tap(find.text('继续终端操作'));
+        await tester.pump();
+        expect(underlyingClicks, equals(1));
+        expect(find.textContaining('git stat'), findsOneWidget);
+        expect(find.text('清空输入并允许'), findsOneWidget);
+        expect(find.text('允许本次'), findsOneWidget);
+        // Already auto-approved session hides redundant '本会话自动放行'
+        expect(find.text('本会话自动放行'), findsNothing);
+
+        // Collapse to corner pill and expand back
+        await tester.tap(find.byIcon(Icons.keyboard_arrow_down_rounded));
+        await tester.pump();
+        expect(find.text('展开'), findsOneWidget);
+        expect(find.text('清空输入并允许'), findsNothing);
+
+        await tester.tap(find.text('展开'));
+        await tester.pump();
+        expect(find.text('清空输入并允许'), findsOneWidget);
+
+        // Click '清空输入并允许' and verify MCP clears line then writes command
+        await tester.tap(find.text('清空输入并允许'));
+        await tester.pump(const Duration(milliseconds: 100));
+        final result = await pendingCall;
+        expect(result.isError, isFalse);
+        expect(gateway.writtenPayloads, equals(['\x05\x15', 'ls -la\r']));
       },
     );
   });

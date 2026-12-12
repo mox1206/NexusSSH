@@ -288,6 +288,14 @@ class McpService extends ChangeNotifier {
 
   // --- Tool Execution & Security Enforcement ---
 
+  @visibleForTesting
+  Future<McpToolResult> callToolForTesting(
+    String toolName,
+    Map<String, dynamic> args,
+  ) {
+    return _executeToolSafely(toolName, args);
+  }
+
   Future<McpToolResult> _executeToolSafely(
     String toolName,
     Map<String, dynamic> args,
@@ -427,6 +435,11 @@ class McpService extends ChangeNotifier {
         }
 
         final risk = McpRiskAnalyzer.assessCommand(text);
+        final isCommandWrite = text.isNotEmpty && controlKey == null;
+        final inputState = isCommandWrite
+            ? gateway.inspectTerminalInput(sid)
+            : const McpTerminalInputState();
+        final hasInputConflict = isCommandWrite && inputState.hasPendingInput;
         final desc = _describeTerminalWrite(
           text: text,
           pressEnter: pressEnter,
@@ -437,23 +450,37 @@ class McpService extends ChangeNotifier {
           pressEnter: pressEnter,
           controlKey: controlKey,
         );
-        final denial = await _authorizeWrite(
+        final auth = await _authorizeWriteDetailed(
           toolName: toolName,
           sessionId: sid,
-          title: '允许向终端写入输入？',
+          title: hasInputConflict ? '终端有未提交输入，等待确认' : '允许向终端写入输入？',
           summary: desc,
           detail: text.isNotEmpty ? text : desc,
           risk: risk,
+          requireConfirmation: hasInputConflict,
+          pendingUserInput: hasInputConflict ? inputState.pendingInput : null,
+          canClearInput: isCommandWrite && !inputState.isAltBuffer,
         );
-        if (denial != null) {
+        if (auth.denial != null) {
           return (
-            McpToolResult.error(denial),
+            McpToolResult.error(auth.denial!),
             '已拒绝终端写入: $desc',
             fullWriteDetail,
           );
         }
 
         _requireUnlocked();
+        var clearedExistingInput = false;
+        if (auth.clearInput) {
+          final latestInput = gateway.inspectTerminalInput(sid);
+          if (!latestInput.isAltBuffer &&
+              latestInput.clearLineSequence.isNotEmpty) {
+            gateway.writeTerminal(sid, latestInput.clearLineSequence);
+            clearedExistingInput = true;
+            await Future<void>.delayed(const Duration(milliseconds: 40));
+            _requireUnlocked();
+          }
+        }
         gateway.writeTerminal(sid, payload);
         Map<String, dynamic>? snapshot;
         if (waitMs > 0) {
@@ -470,9 +497,10 @@ class McpService extends ChangeNotifier {
             'ok': true,
             'session_id': sid,
             'bytes_sent': utf8.encode(payload).length,
+            if (clearedExistingInput) 'cleared_existing_input': true,
             'terminal': ?snapshot,
           }),
-          '写入终端: $desc',
+          clearedExistingInput ? '清空当前行并写入终端: $desc' : '写入终端: $desc',
           fullWriteDetail,
         );
 
@@ -753,11 +781,39 @@ class McpService extends ChangeNotifier {
     required String detail,
     required McpRiskAssessment risk,
   }) async {
+    final res = await _authorizeWriteDetailed(
+      toolName: toolName,
+      sessionId: sessionId,
+      title: title,
+      summary: summary,
+      detail: detail,
+      risk: risk,
+    );
+    return res.denial;
+  }
+
+  /// Extended authorization flow supporting non-blocking input-conflict pauses
+  /// and optional shell line-clearing before writing MCP input.
+  Future<({String? denial, bool clearInput})> _authorizeWriteDetailed({
+    required String toolName,
+    required String? sessionId,
+    required String title,
+    required String summary,
+    required String detail,
+    required McpRiskAssessment risk,
+    bool requireConfirmation = false,
+    String? pendingUserInput,
+    bool canClearInput = false,
+  }) async {
     if (_config.policy == McpAccessPolicy.readOnly) {
-      return '当前 MCP 处于「仅只读模式」，已禁止执行写入或控制操作（$toolName）。如需放行，请在 Nexus SSH 设置 → MCP 服务中切换权限策略。';
+      return (
+        denial:
+            '当前 MCP 处于「仅只读模式」，已禁止执行写入或控制操作（$toolName）。如需放行，请在 Nexus SSH 设置 → MCP 服务中切换权限策略。',
+        clearInput: false,
+      );
     }
 
-    // High-risk actions ALWAYS require explicit manual confirmation!
+    // High-risk actions and active user input conflicts ALWAYS require explicit confirmation!
     final autoApprovedByPolicy =
         _config.policy == McpAccessPolicy.sessionAutoApprove &&
         !risk.isHighRisk;
@@ -765,9 +821,10 @@ class McpService extends ChangeNotifier {
         sessionId != null &&
         _trustedSessionIds.contains(sessionId) &&
         !risk.isHighRisk;
+    final alreadyAutoApproved = autoApprovedByPolicy || autoApprovedBySession;
 
-    if (autoApprovedByPolicy || autoApprovedBySession) {
-      return null;
+    if (alreadyAutoApproved && !requireConfirmation) {
+      return (denial: null, clearInput: false);
     }
 
     final sessionInfo = sessionId != null
@@ -786,6 +843,9 @@ class McpService extends ChangeNotifier {
       sessionTitle: sessionInfo?.title,
       isHighRisk: risk.isHighRisk,
       riskReason: risk.reason,
+      pendingUserInput: pendingUserInput,
+      canClearInput: canClearInput,
+      alreadyAutoApproved: alreadyAutoApproved,
       createdAt: now,
       expiresAt: now.add(timeout),
     );
@@ -809,19 +869,43 @@ class McpService extends ChangeNotifier {
             _approvalNotifier.syncPendingCount(_pendingApprovals.length),
           );
           _safeNotify();
-          return McpApprovalDecision.deny;
+          return McpApprovalDecision.timedOut;
         },
       );
-      if (gateway.isAppLocked) return _lockedError;
-      if (decision == McpApprovalDecision.deny) {
-        return '用户拒绝或超时未确认该操作（$toolName）';
+      if (gateway.isAppLocked) {
+        return (denial: _lockedError, clearInput: false);
       }
-      return null;
+      switch (decision) {
+        case McpApprovalDecision.deny:
+          return (
+            denial: '用户已拒绝该操作（$toolName），请勿自动重试，如有需要请先征得用户同意',
+            clearInput: false,
+          );
+        case McpApprovalDecision.timedOut:
+          return (
+            denial:
+                '确认超时：用户在 ${timeout.inSeconds} 秒内未确认该操作（$toolName），可能不在电脑前，操作未执行',
+            clearInput: false,
+          );
+        case McpApprovalDecision.cancelled:
+          return (
+            denial: '确认请求已被取消（MCP 服务停止或访问策略变更），操作未执行（$toolName）',
+            clearInput: false,
+          );
+        case McpApprovalDecision.allowOnce:
+        case McpApprovalDecision.allowOnceAndClearInput:
+        case McpApprovalDecision.allowSession:
+          break;
+      }
+      return (
+        denial: null,
+        clearInput: decision == McpApprovalDecision.allowOnceAndClearInput,
+      );
     } catch (_) {
       _pendingApprovals.removeWhere((r) => r.id == req.id);
       unawaited(_approvalNotifier.syncPendingCount(_pendingApprovals.length));
       _safeNotify();
-      return '操作确认流程已中断';
+      return (denial: '操作确认流程已中断', clearInput: false);
     }
   }
 
@@ -971,7 +1055,7 @@ class McpService extends ChangeNotifier {
     _pendingApprovals.clear();
     for (final req in pending) {
       if (!req.completer.isCompleted) {
-        req.completer.complete(McpApprovalDecision.deny);
+        req.completer.complete(McpApprovalDecision.cancelled);
       }
     }
     unawaited(_approvalNotifier.syncPendingCount(0));

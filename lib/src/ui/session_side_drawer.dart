@@ -14,6 +14,8 @@ class SessionSideDrawer extends StatefulWidget {
     required this.onClose,
     this.onRefocusTerminal,
     this.isMobileSheet = false,
+    this.isDocked = false,
+    this.onToggleDocked,
   });
 
   final AppController controller;
@@ -22,6 +24,8 @@ class SessionSideDrawer extends StatefulWidget {
   final VoidCallback onClose;
   final VoidCallback? onRefocusTerminal;
   final bool isMobileSheet;
+  final bool isDocked;
+  final VoidCallback? onToggleDocked;
 
   static Future<void> showMobileSheet(
     BuildContext context, {
@@ -90,9 +94,23 @@ class _SessionSideDrawerState extends State<SessionSideDrawer> {
             : null,
         border: widget.isMobileSheet
             ? null
-            : const Border(
-                left: BorderSide(color: NexusColors.borderSubtle, width: 0.8),
+            : Border(
+                left: BorderSide(
+                  color: widget.isDocked
+                      ? NexusColors.borderSubtle
+                      : NexusColors.borderActive,
+                  width: 0.8,
+                ),
               ),
+        boxShadow: (!widget.isMobileSheet && !widget.isDocked)
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.36),
+                  blurRadius: 18,
+                  offset: const Offset(-4, 0),
+                ),
+              ]
+            : null,
       ),
       child: Column(
         children: [
@@ -144,7 +162,25 @@ class _SessionSideDrawerState extends State<SessionSideDrawer> {
                     ),
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 4),
+                if (!widget.isMobileSheet && widget.onToggleDocked != null)
+                  IconButton(
+                    key: const ValueKey('session_drawer_dock_toggle'),
+                    tooltip: widget.isDocked
+                        ? '切换为悬浮覆盖（开关时不挤压终端）'
+                        : '固定为并排分栏（与终端并排显示）',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: widget.onToggleDocked,
+                    icon: Icon(
+                      widget.isDocked
+                          ? Icons.push_pin_rounded
+                          : Icons.push_pin_outlined,
+                      size: 16.5,
+                      color: widget.isDocked
+                          ? NexusColors.emerald
+                          : NexusColors.textSecondary,
+                    ),
+                  ),
                 IconButton(
                   tooltip: '收起面板',
                   visualDensity: VisualDensity.compact,

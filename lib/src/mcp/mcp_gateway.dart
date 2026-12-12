@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
+import 'package:nexus_ssh/src/terminal/command_autocomplete.dart';
 import 'package:xterm3/xterm.dart';
 
 class McpSessionSummary {
@@ -133,6 +134,27 @@ class McpHostSummary {
   }
 }
 
+/// Snapshot of whether the target terminal prompt currently holds uncommitted
+/// user input, along with the shell-appropriate sequence to clear that line.
+class McpTerminalInputState {
+  const McpTerminalInputState({
+    this.pendingInput = '',
+    this.isAltBuffer = false,
+    this.clearLineSequence = '\x05\x15',
+  });
+
+  final String pendingInput;
+  final bool isAltBuffer;
+
+  /// Escape / control sequence that clears the current command line without
+  /// executing it:
+  /// - Windows PowerShell (PSReadLine) & CMD: ESC (`\x1b`)
+  /// - POSIX shells (bash / zsh / fish / WSL / Git Bash): Ctrl+E + Ctrl+U (`\x05\x15`)
+  final String clearLineSequence;
+
+  bool get hasPendingInput => !isAltBuffer && pendingInput.trim().isNotEmpty;
+}
+
 /// Narrow, decoupled boundary between the MCP subsystem and the host app.
 /// `AppController` has zero knowledge of MCP; `AppControllerMcpGateway` adapts
 /// it from the outside.
@@ -145,6 +167,7 @@ abstract class McpTerminalGateway {
     String mode = 'tail',
     int maxLines = 120,
   });
+  McpTerminalInputState inspectTerminalInput(String sessionId);
   void writeTerminal(String sessionId, String rawData);
   Future<SshExecResult> execCommand(
     String sessionId,
@@ -231,6 +254,69 @@ McpTerminalSnapshot extractTerminalSnapshot(
   );
 }
 
+final RegExp _mcpPosixPromptRegex = RegExp(
+  r'^.*?(?:(?<!\d)[#%]|\$|[❯λ➜])\s+',
+);
+final RegExp _mcpPsPromptRegex = RegExp(r'^PS\s+[^>]*>\s+');
+final RegExp _mcpCmdPromptRegex = RegExp(r'^[A-Za-z]:\\[^>]*>\s*');
+final RegExp _mcpAnglePromptRegex = RegExp(r'^[^|&;]*?>\s+');
+
+/// Inspects the active cursor line of [terminal] to detect whether the user
+/// currently has uncommitted text typed at a shell prompt.
+McpTerminalInputState inspectTerminalPendingInput(
+  Terminal terminal, {
+  AutocompleteShellKind shellKind = AutocompleteShellKind.linuxPosix,
+}) {
+  final clearSeq =
+      (shellKind == AutocompleteShellKind.powershell ||
+              shellKind == AutocompleteShellKind.cmd)
+          ? '\x1b'
+          : '\x05\x15';
+  final buf = terminal.buffer;
+  if (buf.isAltBuffer) {
+    return McpTerminalInputState(
+      isAltBuffer: true,
+      clearLineSequence: clearSeq,
+    );
+  }
+  final absY = buf.absoluteCursorY;
+  final cursorX = buf.cursorX;
+  if (absY < 0 || absY >= buf.lines.length || cursorX <= 0) {
+    return McpTerminalInputState(clearLineSequence: clearSeq);
+  }
+
+  final fullLine = buf.lines[absY].getText().trimRight();
+  if (fullLine.isEmpty) {
+    return McpTerminalInputState(clearLineSequence: clearSeq);
+  }
+
+  RegExpMatch? match;
+  if (shellKind == AutocompleteShellKind.cmd) {
+    match =
+        _mcpCmdPromptRegex.firstMatch(fullLine) ??
+        _mcpAnglePromptRegex.firstMatch(fullLine);
+  } else if (shellKind == AutocompleteShellKind.powershell) {
+    match =
+        _mcpPsPromptRegex.firstMatch(fullLine) ??
+        _mcpAnglePromptRegex.firstMatch(fullLine);
+  } else {
+    match =
+        _mcpPosixPromptRegex.firstMatch(fullLine) ??
+        _mcpAnglePromptRegex.firstMatch(fullLine);
+  }
+
+  if (match == null || cursorX < match.end || match.end >= fullLine.length) {
+    return McpTerminalInputState(clearLineSequence: clearSeq);
+  }
+
+  final pending = fullLine.substring(match.end).trimRight();
+  return McpTerminalInputState(
+    pendingInput: pending,
+    isAltBuffer: false,
+    clearLineSequence: clearSeq,
+  );
+}
+
 class AppControllerMcpGateway implements McpTerminalGateway {
   AppControllerMcpGateway(this._controller);
 
@@ -291,6 +377,17 @@ class AppControllerMcpGateway implements McpTerminalGateway {
       mode: mode,
       maxLines: maxLines,
     );
+  }
+
+  @override
+  McpTerminalInputState inspectTerminalInput(String sessionId) {
+    final item = _requireSession(sessionId);
+    final shellKind = CommandAutocompleteEngine.detectShellKind(
+      isLocal: item.isLocal,
+      shellProgram: item.localShellProgram,
+      shellName: item.localShellName,
+    );
+    return inspectTerminalPendingInput(item.terminal, shellKind: shellKind);
   }
 
   @override

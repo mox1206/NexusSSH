@@ -13,6 +13,15 @@ class _RecordingSshBackend implements SshBackend {
 
   final List<({String sessionId, int cols, int rows})> connectCalls = [];
   final List<({String sessionId, int cols, int rows})> resizeCalls = [];
+  final List<
+      ({
+        String sessionId,
+        int cols,
+        int rows,
+        int pixelWidth,
+        int pixelHeight,
+      })
+  > detailedResizeCalls = [];
   final List<({String sessionId, String text})> writes = [];
 
   @override
@@ -244,6 +253,13 @@ class _RecordingSshBackend implements SshBackend {
     int pixelHeight = 0,
   }) {
     resizeCalls.add((sessionId: sessionId, cols: cols, rows: rows));
+    detailedResizeCalls.add((
+      sessionId: sessionId,
+      cols: cols,
+      rows: rows,
+      pixelWidth: pixelWidth,
+      pixelHeight: pixelHeight,
+    ));
   }
 
   @override
@@ -381,6 +397,54 @@ void main() {
         session.terminal.mainBuffer.getText(),
         isNot(contains('Frame 1 Line 0')),
       );
+    },
+  );
+
+  test(
+    'Rapid interactive resizes coalesce into a single backend resize with total viewport pixels',
+    () async {
+      final backend = _RecordingSshBackend();
+      final controller = AppController(
+        backend: backend,
+        resizeDebounceDuration: const Duration(milliseconds: 40),
+      );
+      addTearDown(controller.dispose);
+
+      final profile = HostProfile(
+        id: 'host-resize-burst',
+        name: 'Burst Test',
+        host: '10.0.0.22',
+        username: 'dev',
+      );
+      final sid = await controller.openSession(profile);
+      final session = controller.sessions.single;
+      backend.resizeCalls.clear();
+      backend.detailedResizeCalls.clear();
+
+      // Simulate dragging the window / animating sidebar across many intermediate widths
+      for (var cols = 82; cols <= 120; cols += 4) {
+        session.terminal.resize(cols, 32, 8, 17);
+      }
+      // Nothing dispatched synchronously mid-drag
+      expect(backend.resizeCalls, isEmpty);
+
+      await Future<void>.delayed(const Duration(milliseconds: 70));
+
+      expect(backend.detailedResizeCalls, hasLength(1));
+      final sent = backend.detailedResizeCalls.single;
+      expect(sent.sessionId, sid);
+      expect(sent.cols, 118);
+      expect(sent.rows, 32);
+      // Total viewport pixel dimensions (cols * cellWidth, rows * cellHeight)
+      expect(sent.pixelWidth, 118 * 8);
+      expect(sent.pixelHeight, 32 * 17);
+
+      // Toggling away and quickly back to the same size sends no redundant resize
+      backend.detailedResizeCalls.clear();
+      session.terminal.resize(84, 32, 8, 17);
+      session.terminal.resize(118, 32, 8, 17);
+      await Future<void>.delayed(const Duration(milliseconds: 70));
+      expect(backend.detailedResizeCalls, isEmpty);
     },
   );
 }

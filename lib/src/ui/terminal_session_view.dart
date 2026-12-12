@@ -1071,10 +1071,12 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
 
         // Main xterm3 Terminal Canvas + Cursor-Following Floating Popups + Optional Desktop Side Drawer
         Expanded(
-          child: Row(
+          child: Stack(
             children: [
-              Expanded(
-                child: LayoutBuilder(
+              Row(
+                children: [
+                  Expanded(
+                    child: LayoutBuilder(
                   builder: (context, constraints) {
                     final overlay = _buildCursorFloatingOverlay(
                       session: session,
@@ -1252,18 +1254,74 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                   },
                 ),
               ),
-              if (!widget.isMobile &&
-                  isConnected &&
-                  session.desktopDrawerTab != null)
-                SessionSideDrawer(
-                  controller: widget.controller,
-                  session: session,
-                  initialTab: session.desktopDrawerTab!,
-                  onRefocusTerminal: _activateKeyboard,
-                  onClose: () {
-                    widget.controller.closeSessionDrawer(session.id);
-                    _activateKeyboard();
-                  },
+                  if (!widget.isMobile &&
+                      isConnected &&
+                      session.desktopDrawerTab != null &&
+                      widget.controller.sessionDrawerDocked)
+                    SessionSideDrawer(
+                      controller: widget.controller,
+                      session: session,
+                      initialTab: session.desktopDrawerTab!,
+                      isDocked: true,
+                      onToggleDocked: widget.controller.toggleSessionDrawerDocked,
+                      onRefocusTerminal: _activateKeyboard,
+                      onClose: () {
+                        widget.controller.closeSessionDrawer(session.id);
+                        _activateKeyboard();
+                      },
+                    ),
+                ],
+              ),
+              if (!widget.isMobile && !widget.controller.sessionDrawerDocked)
+                Positioned(
+                  top: 0,
+                  bottom: 0,
+                  right: 0,
+                  child: ClipRect(
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 190),
+                      reverseDuration: const Duration(milliseconds: 150),
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeInCubic,
+                      transitionBuilder: (child, animation) {
+                        final slide = Tween<Offset>(
+                          begin: const Offset(1.0, 0.0),
+                          end: Offset.zero,
+                        ).animate(animation);
+                        return SlideTransition(
+                          position: slide,
+                          child: FadeTransition(
+                            opacity: animation,
+                            child: IgnorePointer(
+                              ignoring:
+                                  animation.status == AnimationStatus.reverse,
+                              child: child,
+                            ),
+                          ),
+                        );
+                      },
+                      child: (isConnected && session.desktopDrawerTab != null)
+                          ? SessionSideDrawer(
+                              key: ValueKey('floating_drawer_${session.id}'),
+                              controller: widget.controller,
+                              session: session,
+                              initialTab: session.desktopDrawerTab!,
+                              isDocked: false,
+                              onToggleDocked:
+                                  widget.controller.toggleSessionDrawerDocked,
+                              onRefocusTerminal: _activateKeyboard,
+                              onClose: () {
+                                widget.controller.closeSessionDrawer(
+                                  session.id,
+                                );
+                                _activateKeyboard();
+                              },
+                            )
+                          : const SizedBox.shrink(
+                              key: ValueKey('floating_drawer_closed'),
+                            ),
+                    ),
+                  ),
                 ),
             ],
           ),
