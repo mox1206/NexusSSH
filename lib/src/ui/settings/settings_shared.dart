@@ -1,6 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
 
+enum SettingsSection {
+  general('常规', Icons.tune_rounded),
+  shortcuts('快捷键', Icons.keyboard_rounded),
+  mcp('MCP 服务', Icons.hub_rounded),
+  sync('云同步', Icons.cloud_outlined),
+  updates('关于与更新', Icons.system_update_alt_rounded);
+
+  const SettingsSection(this.label, this.icon);
+
+  final String label;
+  final IconData icon;
+}
+
 class SettingsSectionHeading extends StatelessWidget {
   const SettingsSectionHeading({
     super.key,

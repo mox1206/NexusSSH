@@ -103,25 +103,66 @@ class McpWorkspaceOverlay extends StatelessWidget {
                   ),
                 ),
               ),
-            if (pending != null && service.isRunning)
-              Positioned(
-                top: 12,
-                right: 16,
-                child: FilledButton.tonal(
-                  onPressed: () => service.emergencyRevokeAll(stopServer: true),
-                  child: const Text('立即停止 MCP'),
-                ),
-              ),
             if (pending != null)
               Positioned(
                 right: 16,
                 bottom: 16,
-                child: _McpApprovalCard(
-                  key: ValueKey('mcp_approval_${pending.id}'),
-                  request: pending,
-                  pendingCount: service.pendingApprovals.length,
-                  onDecision: (decision) =>
-                      service.resolveApproval(pending.id, decision),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    if (service.isRunning) ...[
+                      Material(
+                        color: NexusColors.bgElevated,
+                        elevation: 6,
+                        borderRadius: BorderRadius.circular(999),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () =>
+                              service.emergencyRevokeAll(stopServer: true),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: NexusColors.rose.withValues(alpha: 0.45),
+                              ),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.stop_circle_outlined,
+                                  size: 14,
+                                  color: NexusColors.rose,
+                                ),
+                                SizedBox(width: 5),
+                                Text(
+                                  '立即停止 MCP',
+                                  style: TextStyle(
+                                    fontSize: 11.4,
+                                    fontWeight: FontWeight.w600,
+                                    color: NexusColors.rose,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    _McpApprovalCard(
+                      key: ValueKey('mcp_approval_${pending.id}'),
+                      request: pending,
+                      pendingCount: service.pendingApprovals.length,
+                      onDecision: (decision) =>
+                          service.resolveApproval(pending.id, decision),
+                    ),
+                  ],
                 ),
               ),
           ],

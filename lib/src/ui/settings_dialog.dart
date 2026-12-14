@@ -3,24 +3,16 @@ import 'package:nexus_ssh/src/mcp/mcp_scope.dart';
 import 'package:nexus_ssh/src/mcp/mcp_settings_panel.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/settings/mobile_settings_page.dart';
 import 'package:nexus_ssh/src/ui/settings/settings_general_section.dart';
+import 'package:nexus_ssh/src/ui/settings/settings_shared.dart';
 import 'package:nexus_ssh/src/ui/settings/settings_shortcuts_section.dart';
 import 'package:nexus_ssh/src/ui/settings/settings_updates_section.dart';
 import 'package:nexus_ssh/src/ui/settings/settings_webdav_section.dart';
 import 'package:nexus_ssh/src/update/app_update_models.dart';
 
-enum SettingsSection {
-  general('常规', Icons.tune_rounded),
-  shortcuts('快捷键', Icons.keyboard_rounded),
-  mcp('MCP 服务', Icons.hub_rounded),
-  sync('云同步', Icons.cloud_outlined),
-  updates('关于与更新', Icons.system_update_alt_rounded);
-
-  const SettingsSection(this.label, this.icon);
-
-  final String label;
-  final IconData icon;
-}
+export 'package:nexus_ssh/src/ui/settings/settings_shared.dart'
+    show SettingsSection;
 
 /// Unified Termius-style Settings Center consolidating window close behavior,
 /// keyboard shortcuts, MCP server, WebDAV cloud sync, and software updates.
@@ -29,12 +21,10 @@ class SettingsDialog extends StatefulWidget {
     super.key,
     required this.controller,
     this.initialSection,
-    this.isBottomSheet = false,
   });
 
   final AppController controller;
   final SettingsSection? initialSection;
-  final bool isBottomSheet;
 
   static Future<void> show(
     BuildContext context, {
@@ -43,15 +33,14 @@ class SettingsDialog extends StatefulWidget {
   }) {
     final isMobile = MediaQuery.sizeOf(context).width < 680;
     if (isMobile) {
-      return showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        useSafeArea: true,
-        backgroundColor: Colors.transparent,
-        builder: (_) => SettingsDialog(
-          controller: controller,
-          initialSection: initialSection,
-          isBottomSheet: true,
+      return Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => initialSection != null
+              ? MobileSettingsDetailPage(
+                  controller: controller,
+                  section: initialSection,
+                )
+              : MobileSettingsPage(controller: controller),
         ),
       );
     }
@@ -115,12 +104,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
       listenable: mcpService == null
           ? widget.controller
           : Listenable.merge([widget.controller, mcpService]),
-      builder: (context, _) {
-        if (widget.isBottomSheet) {
-          return _buildMobileSheet(context);
-        }
-        return _buildDesktopDialog(context);
-      },
+      builder: (context, _) => _buildDesktopDialog(context),
     );
   }
 
@@ -290,91 +274,6 @@ class _SettingsDialogState extends State<SettingsDialog> {
     );
   }
 
-  Widget _buildMobileSheet(BuildContext context) {
-    final sections = _availableSections;
-    final hasUpdate = widget.controller.hasUnignoredUpdate;
-
-    return Container(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * 0.86,
-      ),
-      decoration: const BoxDecoration(
-        color: NexusColors.bgCanvas,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-        border: Border(top: BorderSide(color: NexusColors.borderActive)),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 36,
-            height: 4,
-            margin: const EdgeInsets.only(top: 10, bottom: 8),
-            decoration: BoxDecoration(
-              color: NexusColors.borderActive,
-              borderRadius: BorderRadius.circular(99),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 2, 12, 10),
-            child: Row(
-              children: [
-                const Text(
-                  '设置',
-                  style: TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                    color: NexusColors.textPrimary,
-                  ),
-                ),
-                const Spacer(),
-                IconButton(
-                  tooltip: '关闭',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: const Icon(
-                    Icons.close_rounded,
-                    size: 19,
-                    color: NexusColors.textMuted,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-            child: Row(
-              children: [
-                for (var i = 0; i < sections.length; i++) ...[
-                  if (i > 0) const SizedBox(width: 8),
-                  Expanded(
-                    child: _buildMobileTabChip(
-                      sections[i],
-                      selected: _section == sections[i],
-                      showDot:
-                          sections[i] == SettingsSection.updates && hasUpdate,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          const Divider(
-            height: 1,
-            thickness: 0.8,
-            color: NexusColors.borderSubtle,
-          ),
-          Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(18, 16, 18, 24),
-              child: _buildSectionContent(context),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildNavTile(
     SettingsSection item, {
     required bool selected,
@@ -445,72 +344,6 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   ),
               ],
             ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildMobileTabChip(
-    SettingsSection item, {
-    required bool selected,
-    bool showDot = false,
-  }) {
-    return Material(
-      color: selected
-          ? NexusColors.emerald.withValues(alpha: 0.14)
-          : NexusColors.bgSurface,
-      borderRadius: BorderRadius.circular(10),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: () => _selectSection(item),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: selected
-                  ? NexusColors.emerald.withValues(alpha: 0.45)
-                  : NexusColors.borderSubtle,
-            ),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                item.icon,
-                size: 15,
-                color: selected
-                    ? NexusColors.emerald
-                    : NexusColors.textSecondary,
-              ),
-              const SizedBox(width: 6),
-              Flexible(
-                child: Text(
-                  item.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                    color: selected
-                        ? NexusColors.emerald
-                        : NexusColors.textPrimary,
-                  ),
-                ),
-              ),
-              if (showDot) ...[
-                const SizedBox(width: 5),
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: const BoxDecoration(
-                    color: NexusColors.emerald,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ],
-            ],
           ),
         ),
       ),

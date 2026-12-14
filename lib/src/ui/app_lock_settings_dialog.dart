@@ -49,13 +49,20 @@ class _AppLockSettingsDialogState extends State<AppLockSettingsDialog> {
   bool _saving = false;
   String? _error;
 
-  static const _timeoutOptions = <(int, String)>[
-    (0, '切到后台立即锁定'),
-    (1, '离开 1 分钟后'),
-    (5, '离开 5 分钟后'),
-    (15, '离开 15 分钟后'),
-    (-1, '仅手动锁定'),
+  static const _timeoutOptions = <(int, String, String)>[
+    (0, '立即', '切到后台立即锁定'),
+    (1, '1 分钟', '离开 1 分钟后锁定'),
+    (5, '5 分钟', '离开 5 分钟后锁定'),
+    (15, '15 分钟', '离开 15 分钟后锁定'),
+    (-1, '不自动', '仅手动锁定'),
   ];
+
+  String get _autoLockSummary {
+    for (final (mins, _, desc) in _timeoutOptions) {
+      if (mins == _autoLockMinutes) return desc;
+    }
+    return '离开 $_autoLockMinutes 分钟后锁定';
+  }
 
   @override
   void initState() {
@@ -409,48 +416,59 @@ class _AppLockSettingsDialogState extends State<AppLockSettingsDialog> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text(
-                          '切到后台 / 托盘后自动锁定',
-                          style: TextStyle(
-                            fontSize: 13.2,
-                            color: NexusColors.textPrimary,
-                          ),
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                '切到后台 / 托盘后自动锁定',
+                                style: TextStyle(
+                                  fontSize: 13.4,
+                                  fontWeight: FontWeight.w500,
+                                  color: NexusColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              _autoLockSummary,
+                              style: const TextStyle(
+                                fontSize: 11.4,
+                                fontWeight: FontWeight.w600,
+                                color: NexusColors.emerald,
+                              ),
+                            ),
+                          ],
                         ),
                         const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (final (mins, label) in _timeoutOptions)
-                              ChoiceChip(
-                                label: Text(
-                                  label,
-                                  style: TextStyle(
-                                    fontSize: 11.8,
-                                    color: _autoLockMinutes == mins
-                                        ? NexusColors.emerald
-                                        : NexusColors.textSecondary,
+                        Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: NexusColors.bgCanvas,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: NexusColors.borderSubtle),
+                          ),
+                          child: Row(
+                            children: [
+                              for (var i = 0; i < _timeoutOptions.length; i++) ...[
+                                if (i > 0) const SizedBox(width: 3),
+                                Expanded(
+                                  child: _AutoLockSegmentButton(
+                                    label: _timeoutOptions[i].$2,
+                                    selected:
+                                        _autoLockMinutes ==
+                                        _timeoutOptions[i].$1,
+                                    onTap: () {
+                                      setState(
+                                        () => _autoLockMinutes =
+                                            _timeoutOptions[i].$1,
+                                      );
+                                      if (cfg.enabled) _saveSettingsOnly();
+                                    },
                                   ),
                                 ),
-                                selected: _autoLockMinutes == mins,
-                                selectedColor: NexusColors.emerald.withValues(
-                                  alpha: 0.16,
-                                ),
-                                backgroundColor: NexusColors.bgCanvas,
-                                side: BorderSide(
-                                  color: _autoLockMinutes == mins
-                                      ? NexusColors.emerald.withValues(
-                                          alpha: 0.65,
-                                        )
-                                      : NexusColors.borderSubtle,
-                                ),
-                                showCheckmark: false,
-                                onSelected: (_) {
-                                  setState(() => _autoLockMinutes = mins);
-                                  if (cfg.enabled) _saveSettingsOnly();
-                                },
-                              ),
-                          ],
+                              ],
+                            ],
+                          ),
                         ),
                       ],
                     ),
@@ -663,6 +681,55 @@ class _AppLockSettingsDialogState extends State<AppLockSettingsDialog> {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 460),
         child: content,
+      ),
+    );
+  }
+}
+
+class _AutoLockSegmentButton extends StatelessWidget {
+  const _AutoLockSegmentButton({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: selected
+          ? NexusColors.emerald.withValues(alpha: 0.16)
+          : Colors.transparent,
+      borderRadius: BorderRadius.circular(7.5),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(7.5),
+        onTap: onTap,
+        child: Container(
+          height: 32,
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(7.5),
+            border: Border.all(
+              color: selected
+                  ? NexusColors.emerald.withValues(alpha: 0.5)
+                  : Colors.transparent,
+            ),
+          ),
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11.6,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: selected ? NexusColors.emerald : NexusColors.textSecondary,
+            ),
+          ),
+        ),
       ),
     );
   }

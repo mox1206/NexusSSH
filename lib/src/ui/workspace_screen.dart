@@ -414,32 +414,128 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               ),
               if (controller.remoteAction case final action?)
                 Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 12,
-                  child: Material(
-                    elevation: 8,
-                    borderRadius: BorderRadius.circular(12),
-                    child: ListTile(
-                      title: Text(action.link ? '远端请求打开网页' : '远端请求写入剪贴板'),
-                      subtitle: Text(
-                        action.value,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      trailing: Wrap(
-                        children: [
-                          TextButton(
-                            onPressed: () =>
-                                controller.resolveRemoteAction(false),
-                            child: const Text('拒绝'),
+                  left: 16,
+                  right: 16,
+                  bottom: 16,
+                  child: SafeArea(
+                    top: false,
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 460),
+                        child: Material(
+                          color: NexusColors.bgElevated,
+                          elevation: 10,
+                          borderRadius: BorderRadius.circular(14),
+                          child: Container(
+                            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: NexusColors.borderActive,
+                              ),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Container(
+                                      width: 28,
+                                      height: 28,
+                                      decoration: BoxDecoration(
+                                        color: NexusColors.amber.withValues(
+                                          alpha: 0.14,
+                                        ),
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: Icon(
+                                        action.link
+                                            ? Icons.open_in_new_rounded
+                                            : Icons.content_paste_go_rounded,
+                                        size: 15.5,
+                                        color: NexusColors.amber,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 9),
+                                    Expanded(
+                                      child: Text(
+                                        action.link
+                                            ? '远端请求打开网页'
+                                            : '远端请求写入剪贴板',
+                                        style: const TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: NexusColors.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 8),
+                                Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: NexusColors.bgCanvas,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: NexusColors.borderSubtle,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    action.value,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontFamily:
+                                          NexusTheme.monospaceFontFamily,
+                                      fontSize: 11.4,
+                                      height: 1.4,
+                                      color: NexusColors.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  children: [
+                                    TextButton(
+                                      onPressed: () =>
+                                          controller.resolveRemoteAction(false),
+                                      style: TextButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        foregroundColor:
+                                            NexusColors.textSecondary,
+                                      ),
+                                      child: const Text('拒绝'),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    FilledButton.tonal(
+                                      onPressed: () =>
+                                          controller.resolveRemoteAction(true),
+                                      style: FilledButton.styleFrom(
+                                        visualDensity: VisualDensity.compact,
+                                        backgroundColor: NexusColors.emerald
+                                            .withValues(alpha: 0.16),
+                                        foregroundColor: NexusColors.emerald,
+                                      ),
+                                      child: const Text(
+                                        '允许本次',
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
                           ),
-                          TextButton(
-                            onPressed: () =>
-                                controller.resolveRemoteAction(true),
-                            child: const Text('允许本次'),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
