@@ -102,7 +102,10 @@ class NexusSshApp extends StatelessWidget {
         theme: NexusTheme.dark(),
         home: WorkspaceScreen(controller: controller),
         builder: (context, navigator) => ListenableBuilder(
-          listenable: controller,
+          listenable: Listenable.merge([
+            controller.appLockController,
+            controller.closePromptListenable,
+          ]),
           child: navigator,
           builder: (context, child) {
             final locked = controller.isAppLocked;

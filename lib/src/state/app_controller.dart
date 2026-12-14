@@ -12,6 +12,9 @@ import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/models/workspace_snapshot.dart';
 import 'package:nexus_ssh/src/rust/ssh_bridge.dart';
 import 'package:nexus_ssh/src/security/biometric_auth_service.dart';
+import 'package:nexus_ssh/src/state/app_lock_controller.dart';
+import 'package:nexus_ssh/src/state/app_update_controller.dart';
+import 'package:nexus_ssh/src/state/terminal_session_item.dart';
 import 'package:nexus_ssh/src/terminal/command_autocomplete.dart';
 import 'package:nexus_ssh/src/terminal/desktop_ime_backspace_guard.dart';
 import 'package:nexus_ssh/src/terminal/sudo_prompt_detector.dart';
@@ -21,120 +24,9 @@ import 'package:nexus_ssh/src/update/app_update_models.dart';
 import 'package:nexus_ssh/src/update/app_update_service.dart';
 import 'package:xterm3/xterm.dart';
 
-enum SessionDrawerTab { sftp, monitor, snippets }
-
-class TerminalSessionItem {
-  int connectionRevision = 0;
-  int inputRevision = 0;
-  TerminalSessionItem({
-    required this.id,
-    required this.profile,
-    required this.terminal,
-    required this.controller,
-    required ByteConversionSink utf8ByteSink,
-    DesktopImeBackspaceGuard? imeBackspaceGuard,
-    this.isLocal = false,
-    this.localShellProgram = '',
-    this.localShellName = '',
-    this.localCwd = '',
-    this.workingDirectory = '',
-    this.pendingLazyConnect = false,
-  }) : imeBackspaceGuard = imeBackspaceGuard ?? DesktopImeBackspaceGuard(),
-       localShellReady = !isLocal {
-    _utf8ByteSink = utf8ByteSink;
-  }
-
-  final String id;
-  final HostProfile profile;
-  final Terminal terminal;
-  final TerminalController controller;
-  final DesktopImeBackspaceGuard imeBackspaceGuard;
-  final bool isLocal;
-  final String localShellProgram;
-  String localShellName;
-  final String localCwd;
-  String workingDirectory;
-  bool pendingLazyConnect;
-  String? pendingRestoreCwd;
-  bool pendingLocalConnect = false;
-  bool localShellReady;
-  Timer? _localConnectFallbackTimer;
-  Timer? _resizeDebounceTimer;
-  ({int cols, int rows, int pixelWidth, int pixelHeight})? _pendingResize;
-  int _lastSentCols = 0;
-  int _lastSentRows = 0;
-  late ByteConversionSink _utf8ByteSink;
-
-  SessionPhase phase = SessionPhase.connecting;
-  String statusMessage = '正在建立 SSH 连接...';
-  String? serverFingerprint;
-  String? authUsed;
-  int? latencyMs;
-  int lastCols = 100;
-  int lastRows = 30;
-  String? remoteTitle;
-
-  // Collapsible right-hand inspector drawer state (Desktop)
-  SessionDrawerTab? desktopDrawerTab;
-
-  // Cached SFTP current directory path per session so reopening SFTP stays where you were
-  String currentSftpPath = '';
-
-  // Termius-style sudo password autofill prompt state (never auto-sends without tap)
-  String? sudoPromptLabel;
-  BufferLine? sudoPromptIgnoredLine;
-  int? sudoPromptIgnoredMonotonicY;
-
-  // Tailscale SSH / ZeroTrust interactive browser authentication URL banner
-  String? browserAuthUrl;
-  String? dismissedBrowserAuthUrl;
-
-  // Smart command autocomplete state (local history + remote history + snippets + builtin)
-  final List<String> localHistory = [];
-  List<String> remoteHistory = const [];
-  List<AutocompleteSuggestion> autocompleteSuggestions = const [];
-  int autocompleteSelectedIndex = 0;
-  bool autocompleteNavigated = false;
-  int? autocompleteSuppressedLineY;
-  String? autocompleteSuppressedPrefix;
-  bool remoteHistoryLoaded = false;
-
-  AutocompleteShellKind get shellKind =>
-      CommandAutocompleteEngine.detectShellKind(
-        isLocal: isLocal,
-        shellProgram: localShellProgram,
-        shellName: localShellName,
-      );
-
-  String get tabTitle {
-    if (remoteTitle != null && remoteTitle!.trim().isNotEmpty) {
-      return remoteTitle!.trim();
-    }
-    if (isLocal) {
-      return localShellName.isNotEmpty ? localShellName : '本地终端';
-    }
-    return profile.name;
-  }
-
-  void appendRawBytes(Uint8List bytes) {
-    _utf8ByteSink.add(bytes);
-  }
-
-  void resetDecoder(ByteConversionSink newSink) {
-    _utf8ByteSink.close();
-    _utf8ByteSink = newSink;
-  }
-
-  void dispose() {
-    _localConnectFallbackTimer?.cancel();
-    _localConnectFallbackTimer = null;
-    _resizeDebounceTimer?.cancel();
-    _resizeDebounceTimer = null;
-    _pendingResize = null;
-    _utf8ByteSink.close();
-    controller.dispose();
-  }
-}
+export 'package:nexus_ssh/src/state/app_lock_controller.dart';
+export 'package:nexus_ssh/src/state/app_update_controller.dart';
+export 'package:nexus_ssh/src/state/terminal_session_item.dart';
 
 class AppController extends ChangeNotifier {
   AppController({
@@ -147,9 +39,22 @@ class AppController extends ChangeNotifier {
     this.resizeDebounceDuration = const Duration(milliseconds: 100),
   }) : _desktopAdapter = desktopAdapter ?? const NoopDesktopWindowAdapter(),
        _contextMenuService =
-           contextMenuService ?? const NoopDesktopContextMenuService(),
-       _biometricService = biometricService ?? const NoopBiometricAuthService(),
-       _updateService = updateService ?? AppUpdateService() {
+           contextMenuService ?? const NoopDesktopContextMenuService() {
+    appLockController = AppLockController(
+      backend: backend,
+      biometricService: biometricService ?? const NoopBiometricAuthService(),
+      onUnlocked: _activateCurrentLazySessionIfNeeded,
+    );
+    appLockController.addListener(notifyListeners);
+
+    updateController = AppUpdateController(
+      updateService: updateService ?? AppUpdateService(),
+      onPersistPrefs: _saveDesktopPrefs,
+      onRequestExit: exitApplication,
+      onOpenExternalUrl: openExternalUrl,
+    );
+    updateController.addListener(notifyListeners);
+
     _outputSub = backend.outputStream.listen(_handleOutputChunk);
     _statusSub = backend.statusStream.listen(_handleStatusEvent);
     _showVirtualKeys = !kIsWeb && (Platform.isAndroid || Platform.isIOS);
@@ -158,13 +63,11 @@ class AppController extends ChangeNotifier {
   final SshBackend backend;
   final DesktopWindowAdapter _desktopAdapter;
   final DesktopContextMenuService _contextMenuService;
-  final BiometricAuthService _biometricService;
-  final AppUpdateService _updateService;
+  late final AppLockController appLockController;
+  late final AppUpdateController updateController;
   final bool autoAcceptHostKeys;
   final Duration resizeDebounceDuration;
 
-  UpdateState _updateState = const UpdateState();
-  Timer? _startupUpdateTimer;
   DesktopShortcutConfig _shortcutConfig = DesktopShortcutConfig.defaults();
   int _searchFocusRevision = 0;
   bool _shortcutRecordingActive = false;
@@ -177,7 +80,7 @@ class AppController extends ChangeNotifier {
   bool _disposed = false;
   String? _initError;
   DesktopCloseBehavior _closeBehavior = DesktopCloseBehavior.ask;
-  bool _closePromptPending = false;
+  final ValueNotifier<bool> closePromptListenable = ValueNotifier<bool>(false);
   bool _sidebarCollapsed = false;
   bool _sidebarGroupsCollapsed = false;
   bool _sidebarTerminalsCollapsed = false;
@@ -289,13 +192,6 @@ class AppController extends ChangeNotifier {
   bool _syncingWebDav = false;
   bool _pendingWebDavAutoSync = false;
 
-  AppLockConfig _appLockConfig = const AppLockConfig();
-  BiometricCapability _biometricCapability = BiometricCapability.unsupported;
-  bool _isAppLocked = false;
-  bool _privacyShieldActive = false;
-  DateTime? _backgroundedAt;
-  Timer? _autoLockTimer;
-  bool _authenticatingBiometrics = false;
   bool _clipboardAutoClearEnabled = true;
   Timer? _clipboardClearTimer;
   String? _lastCopiedSensitiveText;
@@ -304,7 +200,7 @@ class AppController extends ChangeNotifier {
   String? get initError => _initError;
   bool get isDesktopTraySupported => _desktopAdapter.isSupported;
   DesktopCloseBehavior get closeBehavior => _closeBehavior;
-  bool get closePromptPending => _closePromptPending;
+  bool get closePromptPending => closePromptListenable.value;
   bool get sidebarCollapsed => _sidebarCollapsed;
   bool get sidebarGroupsCollapsed => _sidebarGroupsCollapsed;
   bool get sidebarTerminalsCollapsed => _sidebarTerminalsCollapsed;
@@ -314,15 +210,14 @@ class AppController extends ChangeNotifier {
   String get explorerContextMenuHint => _contextMenuService.platformHint;
   bool get explorerContextMenuEnabled => _explorerContextMenuEnabled;
   bool get updatingExplorerContextMenu => _updatingExplorerContextMenu;
-  AppLockConfig get appLockConfig => _appLockConfig;
-  BiometricCapability get biometricCapability => _biometricCapability;
-  bool get isAppLocked => _isAppLocked || _autoLockExpired;
-  bool get privacyShieldActive => _privacyShieldActive;
+  AppLockConfig get appLockConfig => appLockController.config;
+  BiometricCapability get biometricCapability =>
+      appLockController.biometricCapability;
+  bool get isAppLocked => appLockController.isLocked;
+  bool get privacyShieldActive => appLockController.privacyShieldActive;
   bool get clipboardAutoClearEnabled => _clipboardAutoClearEnabled;
   bool get canUseBiometricsForUnlock =>
-      _appLockConfig.enabled &&
-      _appLockConfig.biometricsEnabled &&
-      _biometricCapability.supported;
+      appLockController.canUseBiometricsForUnlock;
   List<HostProfile> get allHosts => _hosts;
   List<SnippetItem> get snippets => _snippets;
   List<LocalShellOption> get localShells => _localShells;
@@ -410,7 +305,7 @@ class AppController extends ChangeNotifier {
       _hosts = await backend.init(dataDir);
       _snippets = await backend.listSnippets();
       _webDavConfig = await backend.getWebDavConfig();
-      _appLockConfig = await backend.getAppLockConfig();
+      await appLockController.initialize();
       try {
         _localShells = await backend.listLocalShells();
       } catch (_) {
@@ -429,10 +324,6 @@ class AppController extends ChangeNotifier {
           _explorerContextMenuEnabled = false;
         }
       }
-      _biometricCapability = await _biometricService.checkCapability();
-      if (_appLockConfig.enabled && _appLockConfig.lockOnStartup) {
-        _isAppLocked = true;
-      }
       _initError = null;
       if (_restoreSessionsOnStartup) {
         _restoreSavedWorkspaceSessions(
@@ -440,7 +331,7 @@ class AppController extends ChangeNotifier {
         );
       }
       if (cleanedInitialCwd != null && isLocalTerminalSupported) {
-        if (_isAppLocked) {
+        if (isAppLocked) {
           _pendingExternalLocalCwd = cleanedInitialCwd;
         } else {
           unawaited(openLocalSession(cwd: cleanedInitialCwd));
@@ -468,8 +359,8 @@ class AppController extends ChangeNotifier {
     }
     final cleaned = DesktopContextMenuService.sanitizeLaunchDirectory(rawCwd);
     if (cleaned == null || cleaned.isEmpty) return;
-    _checkAutoLockOnResume();
-    if (_isAppLocked) {
+    appLockController.checkAutoLockOnResume();
+    if (isAppLocked) {
       _pendingExternalLocalCwd = cleaned;
       notifyListeners();
       return;
@@ -515,209 +406,51 @@ class AppController extends ChangeNotifier {
   void onAppLifecycleChanged(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
     if (!_foreground && remoteAction != null) resolveRemoteAction(false);
-    if (!_appLockConfig.enabled) {
-      if (_privacyShieldActive) {
-        _privacyShieldActive = false;
-        notifyListeners();
-      }
-      return;
-    }
-
-    if (_authenticatingBiometrics) {
-      // System Face ID / Touch ID / Windows Hello dialog briefly triggers `inactive`
-      return;
-    }
-
-    switch (state) {
-      case AppLifecycleState.inactive:
-      case AppLifecycleState.paused:
-      case AppLifecycleState.hidden:
-        _enterBackground();
-      case AppLifecycleState.resumed:
-        var changed = false;
-        if (_privacyShieldActive) {
-          _privacyShieldActive = false;
-          changed = true;
-        }
-        if (_checkAutoLockOnResume(notify: false)) {
-          changed = true;
-        }
-        if (changed) notifyListeners();
-      case AppLifecycleState.detached:
-        break;
-    }
+    appLockController.onAppLifecycleChanged(state);
   }
 
-  bool get _autoLockExpired {
-    final backgroundedAt = _backgroundedAt;
-    final minutes = _appLockConfig.autoLockMinutes;
-    return _appLockConfig.enabled &&
-        backgroundedAt != null &&
-        minutes >= 0 &&
-        DateTime.now().difference(backgroundedAt) >= Duration(minutes: minutes);
-  }
+  void lockNow() => appLockController.lockNow();
 
-  void _enterBackground() {
-    if (!_appLockConfig.enabled || _backgroundedAt != null) return;
-    _backgroundedAt = DateTime.now();
-    _privacyShieldActive = true;
-    _scheduleAutoLock();
-    notifyListeners();
-  }
-
-  void _scheduleAutoLock() {
-    _autoLockTimer?.cancel();
-    _autoLockTimer = null;
-    final backgroundedAt = _backgroundedAt;
-    final minutes = _appLockConfig.autoLockMinutes;
-    if (!_appLockConfig.enabled ||
-        _isAppLocked ||
-        backgroundedAt == null ||
-        minutes < 0) {
-      return;
-    }
-    final remaining = backgroundedAt
-        .add(Duration(minutes: minutes))
-        .difference(DateTime.now());
-    if (remaining <= Duration.zero) {
-      _isAppLocked = true;
-    } else {
-      _autoLockTimer = Timer(remaining, () {
-        _autoLockTimer = null;
-        _isAppLocked = true;
-        notifyListeners();
-      });
-    }
-  }
-
-  void _clearBackgroundLock() {
-    _autoLockTimer?.cancel();
-    _autoLockTimer = null;
-    _backgroundedAt = null;
-  }
-
-  bool _checkAutoLockOnResume({bool notify = true}) {
-    final needsLock = !_isAppLocked && _autoLockExpired;
-    _clearBackgroundLock();
-    if (needsLock) {
-      _isAppLocked = true;
-      if (notify) notifyListeners();
-    }
-    return needsLock;
-  }
-
-  void lockNow() {
-    if (!_appLockConfig.enabled || _isAppLocked) return;
-    _isAppLocked = true;
-    _privacyShieldActive = false;
-    _clearBackgroundLock();
-    notifyListeners();
-  }
-
-  Future<bool> unlockWithPasscode(String passcode) async {
-    final ok = await backend.verifyAppLockPasscode(passcode);
-    if (ok) {
-      _isAppLocked = false;
-      _privacyShieldActive = false;
-      _clearBackgroundLock();
-      notifyListeners();
-      _activateCurrentLazySessionIfNeeded();
-    }
-    return ok;
-  }
+  Future<bool> unlockWithPasscode(String passcode) =>
+      appLockController.unlockWithPasscode(passcode);
 
   Future<BiometricAuthOutcome> unlockWithBiometrics({
     String reason = '验证身份以解锁 Nexus SSH',
-  }) async {
-    if (!canUseBiometricsForUnlock) {
-      return const BiometricAuthOutcome(
-        succeeded: false,
-        errorMessage: '未启用或不支持生物识别',
-      );
-    }
-    _authenticatingBiometrics = true;
-    try {
-      final outcome = await _biometricService.authenticate(reason: reason);
-      if (outcome.succeeded) {
-        _isAppLocked = false;
-        _privacyShieldActive = false;
-        _clearBackgroundLock();
-        notifyListeners();
-        _activateCurrentLazySessionIfNeeded();
-      }
-      return outcome;
-    } finally {
-      _authenticatingBiometrics = false;
-    }
-  }
+  }) => appLockController.unlockWithBiometrics(reason: reason);
 
   Future<BiometricAuthOutcome> verifyBiometricsForSensitiveAction(
     String reason,
-  ) async {
-    if (!_biometricCapability.supported) {
-      return const BiometricAuthOutcome(
-        succeeded: false,
-        errorMessage: '当前设备不支持生物识别',
-      );
-    }
-    _authenticatingBiometrics = true;
-    try {
-      return await _biometricService.authenticate(reason: reason);
-    } finally {
-      _authenticatingBiometrics = false;
-    }
-  }
+  ) => appLockController.verifyBiometricsForSensitiveAction(reason);
 
   Future<AppLockConfig> enableOrChangeAppLock({
     required String passcode,
     required bool biometricsEnabled,
     required bool lockOnStartup,
     required int autoLockMinutes,
-  }) async {
-    final saved = await backend.setAppLockPasscode(
-      passcode: passcode,
-      biometricsEnabled: biometricsEnabled,
-      lockOnStartup: lockOnStartup,
-      autoLockMinutes: autoLockMinutes,
-    );
-    _appLockConfig = saved;
-    _scheduleAutoLock();
-    notifyListeners();
-    return saved;
-  }
+  }) => appLockController.enableOrChangeAppLock(
+    passcode: passcode,
+    biometricsEnabled: biometricsEnabled,
+    lockOnStartup: lockOnStartup,
+    autoLockMinutes: autoLockMinutes,
+  );
 
   Future<AppLockConfig> updateAppLockSettings({
     required bool biometricsEnabled,
     required bool lockOnStartup,
     required int autoLockMinutes,
-  }) async {
-    final saved = await backend.updateAppLockSettings(
-      biometricsEnabled: biometricsEnabled,
-      lockOnStartup: lockOnStartup,
-      autoLockMinutes: autoLockMinutes,
-    );
-    _appLockConfig = saved;
-    _scheduleAutoLock();
-    notifyListeners();
-    return saved;
-  }
+  }) => appLockController.updateSettings(
+    biometricsEnabled: biometricsEnabled,
+    lockOnStartup: lockOnStartup,
+    autoLockMinutes: autoLockMinutes,
+  );
 
   Future<AppLockConfig> disableAppLock({
     String currentPasscode = '',
     bool bypassVerified = false,
-  }) async {
-    final saved = await backend.disableAppLock(
-      currentPasscode: currentPasscode,
-      bypassVerified: bypassVerified,
-    );
-    _appLockConfig = saved;
-    _isAppLocked = false;
-    _privacyShieldActive = false;
-    _clearBackgroundLock();
-    notifyListeners();
-    _activateCurrentLazySessionIfNeeded();
-    return saved;
-  }
+  }) => appLockController.disable(
+    currentPasscode: currentPasscode,
+    bypassVerified: bypassVerified,
+  );
 
   void handleDesktopCloseRequest() {
     switch (_closeBehavior) {
@@ -726,8 +459,8 @@ class AppController extends ChangeNotifier {
       case DesktopCloseBehavior.exit:
         exitApplication();
       case DesktopCloseBehavior.ask:
-        if (!_closePromptPending) {
-          _closePromptPending = true;
+        if (!closePromptListenable.value) {
+          closePromptListenable.value = true;
           notifyListeners();
         }
     }
@@ -737,11 +470,11 @@ class AppController extends ChangeNotifier {
     required DesktopCloseBehavior action,
     required bool remember,
   }) {
-    if (!_closePromptPending) return;
+    if (!closePromptListenable.value) return;
     if (remember) setCloseBehavior(action);
     switch (action) {
       case DesktopCloseBehavior.minimizeToTray:
-        _closePromptPending = false;
+        closePromptListenable.value = false;
         minimizeToTray();
         notifyListeners();
       case DesktopCloseBehavior.exit:
@@ -752,8 +485,8 @@ class AppController extends ChangeNotifier {
   }
 
   void cancelClosePrompt() {
-    if (!_closePromptPending) return;
-    _closePromptPending = false;
+    if (!closePromptListenable.value) return;
+    closePromptListenable.value = false;
     notifyListeners();
   }
 
@@ -837,7 +570,7 @@ class AppController extends ChangeNotifier {
   void minimizeToTray() {
     _foreground = false;
     if (remoteAction != null) resolveRemoteAction(false);
-    _enterBackground();
+    appLockController.enterBackground();
     _desktopAdapter.hideToTray();
   }
 
@@ -854,7 +587,7 @@ class AppController extends ChangeNotifier {
   }
 
   void exitApplication() {
-    _closePromptPending = false;
+    closePromptListenable.value = false;
     saveWorkspaceSnapshotNow();
     for (final hook in List<VoidCallback>.from(_shutdownHooks)) {
       try {
@@ -1005,7 +738,7 @@ class AppController extends ChangeNotifier {
         // Always focus the first restored tab; connect immediately unless App Lock
         // is active or an explicit external local-terminal launch takes precedence.
         _activeSessionId = _sessions.first.id;
-        if (autoConnectFirst && !_isAppLocked) {
+        if (autoConnectFirst && !isAppLocked) {
           unawaited(_activateLazySessionIfNeeded(_sessions.first));
         }
       }
@@ -1013,7 +746,7 @@ class AppController extends ChangeNotifier {
   }
 
   void _activateCurrentLazySessionIfNeeded() {
-    if (_isAppLocked) return;
+    if (isAppLocked) return;
     if (_pendingExternalLocalCwd != null) {
       final cwd = _pendingExternalLocalCwd!;
       _pendingExternalLocalCwd = null;
@@ -1068,12 +801,10 @@ class AppController extends ChangeNotifier {
         final savedMirrorPrefix = raw['update_mirror_prefix'] is String
             ? (raw['update_mirror_prefix'] as String).trim()
             : '';
-        if (savedIgnoredVersion.isNotEmpty || savedMirrorPrefix.isNotEmpty) {
-          _updateState = _updateState.copyWith(
-            ignoredVersion: savedIgnoredVersion,
-            mirrorPrefix: savedMirrorPrefix,
-          );
-        }
+        updateController.restorePreferences(
+          ignoredVersion: savedIgnoredVersion,
+          mirrorPrefix: savedMirrorPrefix,
+        );
         if (raw['shortcuts'] is Map) {
           _shortcutConfig = DesktopShortcutConfig.fromJson(raw['shortcuts']);
         }
@@ -1100,10 +831,10 @@ class AppController extends ChangeNotifier {
           if (_preferredLocalShellId != null &&
               _preferredLocalShellId!.isNotEmpty)
             'preferred_local_shell_id': _preferredLocalShellId,
-          if (_updateState.ignoredVersion.isNotEmpty)
-            'ignored_update_version': _updateState.ignoredVersion,
-          if (_updateState.mirrorPrefix.isNotEmpty)
-            'update_mirror_prefix': _updateState.mirrorPrefix,
+          if (updateController.state.ignoredVersion.isNotEmpty)
+            'ignored_update_version': updateController.state.ignoredVersion,
+          if (updateController.state.mirrorPrefix.isNotEmpty)
+            'update_mirror_prefix': updateController.state.mirrorPrefix,
           'shortcuts': _shortcutConfig.toJson(),
         }),
       );
@@ -1205,241 +936,29 @@ class AppController extends ChangeNotifier {
 
   // --- App Auto-Update ---
 
-  UpdateState get updateState => _updateState;
-  bool get hasUnignoredUpdate => _updateState.hasUnignoredUpdate;
-  bool get supportsInAppUpdateInstall => _updateService.supportsInAppInstall;
+  UpdateState get updateState => updateController.state;
+  bool get hasUnignoredUpdate => updateController.hasUnignoredUpdate;
+  bool get supportsInAppUpdateInstall => updateController.supportsInAppInstall;
 
   void scheduleStartupUpdateCheck({
     Duration delay = const Duration(seconds: 3),
-  }) {
-    _startupUpdateTimer?.cancel();
-    _startupUpdateTimer = Timer(delay, () {
-      unawaited(checkForUpdates(silent: true));
-    });
-  }
+  }) => updateController.scheduleStartupCheck(delay: delay);
 
-  Future<void> checkForUpdates({bool silent = false}) async {
-    if (_updateState.isBusy) return;
-    final previousPhase = _updateState.phase;
-    final mirrorPrefix = _updateState.mirrorPrefix;
-    var current = _updateState.currentVersion;
-    _updateState = _updateState.copyWith(
-      phase: UpdatePhase.checking,
-      clearErrorMessage: !silent,
-      clearStatusMessage: !silent,
-    );
-    if (!silent) notifyListeners();
+  Future<void> checkForUpdates({bool silent = false}) =>
+      updateController.checkForUpdates(silent: silent);
 
-    try {
-      current = await _updateService.getCurrentVersion();
-      final manifest = await _updateService.fetchLatestManifest(
-        mirrorPrefix: mirrorPrefix,
-      );
-      final asset = await _updateService.selectAssetForCurrentPlatform(
-        manifest,
-      );
-      if (_disposed) return;
-      final isNewer = manifest.versionInfo.isNewerThan(current);
+  Future<void> downloadAvailableUpdate() =>
+      updateController.downloadAvailableUpdate();
 
-      _updateState = _updateState.copyWith(
-        phase: isNewer ? UpdatePhase.available : UpdatePhase.upToDate,
-        currentVersion: current,
-        manifest: manifest,
-        matchedAsset: asset,
-        clearMatchedAsset: asset == null,
-        clearDownloadedFilePath: true,
-        downloadedBytes: 0,
-        totalBytes: asset?.size ?? 0,
-        clearErrorMessage: true,
-        statusMessage: isNewer
-            ? '发现新版本 v${manifest.version}'
-            : '当前已是最新版本 (${current.displayLabel})',
-        lastCheckedAt: DateTime.now(),
-      );
-      notifyListeners();
-    } catch (e) {
-      if (_disposed) return;
-      if (silent) {
-        _updateState = _updateState.copyWith(
-          phase: previousPhase,
-          currentVersion: current,
-        );
-        notifyListeners();
-        return;
-      }
-      _updateState = _updateState.copyWith(
-        phase: UpdatePhase.error,
-        currentVersion: current,
-        errorMessage: _formatUpdateError(e),
-        clearStatusMessage: true,
-        lastCheckedAt: DateTime.now(),
-      );
-      notifyListeners();
-    }
-  }
+  Future<String?> installDownloadedUpdate() =>
+      updateController.installDownloadedUpdate();
 
-  Future<void> downloadAvailableUpdate() async {
-    final asset = _updateState.matchedAsset;
-    if (asset == null ||
-        _updateState.isBusy ||
-        !_updateState.hasAvailableUpdate) {
-      return;
-    }
+  void ignoreAvailableUpdate() => updateController.ignoreAvailableUpdate();
 
-    _updateState = _updateState.copyWith(
-      phase: UpdatePhase.downloading,
-      downloadedBytes: 0,
-      totalBytes: asset.size,
-      clearErrorMessage: true,
-      statusMessage: '正在下载 ${asset.fileName}...',
-    );
-    notifyListeners();
+  void setUpdateMirrorPrefix(String prefix) =>
+      updateController.setMirrorPrefix(prefix);
 
-    try {
-      final filePath = await _updateService.downloadAndVerifyAsset(
-        asset,
-        mirrorPrefix: _updateState.mirrorPrefix,
-        onProgress: (received, total) {
-          _updateState = _updateState.copyWith(
-            phase: UpdatePhase.downloading,
-            downloadedBytes: received,
-            totalBytes: total > 0 ? total : asset.size,
-          );
-          notifyListeners();
-        },
-        onVerifying: () {
-          _updateState = _updateState.copyWith(
-            phase: UpdatePhase.verifying,
-            statusMessage: '正在校验 SHA-256 完整性...',
-          );
-          notifyListeners();
-        },
-      );
-
-      _updateState = _updateState.copyWith(
-        phase: UpdatePhase.readyToInstall,
-        downloadedFilePath: filePath,
-        downloadedBytes: asset.size > 0
-            ? asset.size
-            : _updateState.downloadedBytes,
-        totalBytes: asset.size > 0 ? asset.size : _updateState.totalBytes,
-        clearErrorMessage: true,
-        statusMessage: 'SHA-256 校验通过，已准备就绪',
-      );
-      notifyListeners();
-    } catch (e) {
-      _updateState = _updateState.copyWith(
-        phase: UpdatePhase.error,
-        errorMessage: _formatUpdateError(e),
-        clearStatusMessage: true,
-      );
-      notifyListeners();
-    }
-  }
-
-  /// Launches platform-specific installation for a downloaded & verified update.
-  /// Returns an optional status message to display to the user.
-  Future<String?> installDownloadedUpdate() async {
-    if (_updateState.isBusy) return null;
-    final filePath = _updateState.downloadedFilePath;
-    final asset = _updateState.matchedAsset;
-    if (filePath == null || filePath.isEmpty || asset == null) {
-      return '请先下载更新包';
-    }
-
-    _updateState = _updateState.copyWith(
-      phase: UpdatePhase.installing,
-      clearErrorMessage: true,
-      statusMessage: '正在启动更新安装...',
-    );
-    notifyListeners();
-
-    try {
-      await _updateService.verifyDownloadedAsset(filePath, asset);
-      if (!kIsWeb && Platform.isWindows) {
-        await _updateService.launchWindowsSelfUpdate(
-          zipFilePath: filePath,
-          expectedSha256: asset.sha256.trim(),
-          onRequestExit: exitApplication,
-        );
-        return '正在退出并自动应用更新...';
-      }
-      if (!kIsWeb && Platform.isAndroid) {
-        final outcome = await _updateService.launchAndroidApkInstall(filePath);
-        _updateState = _updateState.copyWith(
-          phase: UpdatePhase.readyToInstall,
-          statusMessage: outcome == 'permission_required'
-              ? '请允许「安装未知应用」权限后再次点击安装'
-              : '已拉起系统安装器',
-        );
-        notifyListeners();
-        return _updateState.statusMessage;
-      }
-      await openUpdateReleasePage();
-      _updateState = _updateState.copyWith(
-        phase: UpdatePhase.readyToInstall,
-        statusMessage: '已打开 GitHub Release 页面',
-      );
-      notifyListeners();
-      return _updateState.statusMessage;
-    } catch (e) {
-      _updateState = _updateState.copyWith(
-        phase: UpdatePhase.error,
-        errorMessage: _formatUpdateError(e),
-        clearStatusMessage: true,
-      );
-      notifyListeners();
-      return _updateState.errorMessage;
-    }
-  }
-
-  void ignoreAvailableUpdate() {
-    final version = _updateState.manifest?.version ?? '';
-    if (version.isEmpty) return;
-    _updateState = _updateState.copyWith(ignoredVersion: version);
-    _saveDesktopPrefs();
-    notifyListeners();
-  }
-
-  void setUpdateMirrorPrefix(String prefix) {
-    if (_updateState.isBusy) return;
-    final cleaned = AppUpdateService.normalizeMirrorPrefix(prefix);
-    if (cleaned == _updateState.mirrorPrefix) return;
-    _updateState = UpdateState(
-      currentVersion: _updateState.currentVersion,
-      ignoredVersion: _updateState.ignoredVersion,
-      mirrorPrefix: cleaned,
-    );
-    _saveDesktopPrefs();
-    notifyListeners();
-  }
-
-  Future<bool> openUpdateReleasePage() {
-    final releases = AppUpdateConfig.defaultReleasesPageUrl;
-    final tag = _updateState.manifest?.tag ?? '';
-    final isVersionTag = RegExp(r'^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$')
-        .hasMatch(tag);
-    return openExternalUrl(isVersionTag ? '$releases/tag/$tag' : releases);
-  }
-
-  String _formatUpdateError(Object e) {
-    if (e is FormatException) return e.message;
-    final raw = e.toString();
-    if (raw.startsWith('Bad state: ')) {
-      return raw.substring('Bad state: '.length);
-    }
-    if (raw.startsWith('HttpException: ')) {
-      return raw.substring('HttpException: '.length).split(',').first.trim();
-    }
-    if (raw.contains('SocketException') ||
-        raw.contains('TimeoutException') ||
-        raw.contains('HandshakeException')) {
-      return _updateState.mirrorPrefix.isEmpty
-          ? '无法连接 GitHub Releases，可配置更新镜像后重试'
-          : '无法连接当前更新镜像，请检查镜像地址后重试';
-    }
-    return raw;
-  }
+  Future<bool> openUpdateReleasePage() => updateController.openReleasePage();
 
   Future<void> refreshHosts() async {
     _hosts = await backend.listHosts();
@@ -1522,7 +1041,7 @@ class AppController extends ChangeNotifier {
     if (target == null) return;
     final changed = _activeSessionId != sessionId;
     _activeSessionId = sessionId;
-    if (!_isAppLocked && target.pendingLazyConnect) {
+    if (!isAppLocked && target.pendingLazyConnect) {
       unawaited(_activateLazySessionIfNeeded(target));
       return;
     }
@@ -2116,7 +1635,7 @@ class AppController extends ChangeNotifier {
 
     if (item.isLocal) {
       item.pendingLocalConnect = true;
-      item._localConnectFallbackTimer = Timer(
+      item.localConnectFallbackTimer = Timer(
         const Duration(milliseconds: 120),
         () {
           if (item.pendingLocalConnect &&
@@ -2156,11 +1675,11 @@ class AppController extends ChangeNotifier {
       );
     }
 
-    item._resizeDebounceTimer?.cancel();
-    item._resizeDebounceTimer = null;
-    item._pendingResize = null;
-    item._lastSentCols = item.lastCols;
-    item._lastSentRows = item.lastRows;
+    item.resizeDebounceTimer?.cancel();
+    item.resizeDebounceTimer = null;
+    item.pendingResize = null;
+    item.lastSentCols = item.lastCols;
+    item.lastSentRows = item.lastRows;
 
     try {
       await backend.connectSession(
@@ -2213,8 +1732,8 @@ class AppController extends ChangeNotifier {
       );
     }
 
-    sessionItem._lastSentCols = sessionItem.lastCols;
-    sessionItem._lastSentRows = sessionItem.lastRows;
+    sessionItem.lastSentCols = sessionItem.lastCols;
+    sessionItem.lastSentRows = sessionItem.lastRows;
 
     try {
       await backend.connectSession(
@@ -2273,7 +1792,7 @@ class AppController extends ChangeNotifier {
     // laid-out (cols, rows) on the next frame so Windows PowerShell never
     // suffers a startup ResizePseudoConsole race. Fallback timer ensures
     // headless tests without a mounted TerminalView still connect promptly.
-    sessionItem._localConnectFallbackTimer = Timer(
+    sessionItem.localConnectFallbackTimer = Timer(
       const Duration(milliseconds: 120),
       () {
         if (sessionItem.pendingLocalConnect &&
@@ -2316,14 +1835,14 @@ class AppController extends ChangeNotifier {
     final totalPixelHeight = cellPixelHeight > 0 ? rows * cellPixelHeight : 0;
 
     if (immediate || resizeDebounceDuration <= Duration.zero) {
-      item._resizeDebounceTimer?.cancel();
-      item._resizeDebounceTimer = null;
-      item._pendingResize = null;
-      if (!force && cols == item._lastSentCols && rows == item._lastSentRows) {
+      item.resizeDebounceTimer?.cancel();
+      item.resizeDebounceTimer = null;
+      item.pendingResize = null;
+      if (!force && cols == item.lastSentCols && rows == item.lastSentRows) {
         return;
       }
-      item._lastSentCols = cols;
-      item._lastSentRows = rows;
+      item.lastSentCols = cols;
+      item.lastSentRows = rows;
       backend.resizeSession(
         item.id,
         cols: cols,
@@ -2334,25 +1853,25 @@ class AppController extends ChangeNotifier {
       return;
     }
 
-    item._pendingResize = (
+    item.pendingResize = (
       cols: cols,
       rows: rows,
       pixelWidth: totalPixelWidth,
       pixelHeight: totalPixelHeight,
     );
-    item._resizeDebounceTimer?.cancel();
-    item._resizeDebounceTimer = Timer(resizeDebounceDuration, () {
-      item._resizeDebounceTimer = null;
-      final pending = item._pendingResize;
-      item._pendingResize = null;
+    item.resizeDebounceTimer?.cancel();
+    item.resizeDebounceTimer = Timer(resizeDebounceDuration, () {
+      item.resizeDebounceTimer = null;
+      final pending = item.pendingResize;
+      item.pendingResize = null;
       if (_disposed || pending == null || item.pendingLazyConnect) return;
       if (!_sessions.any((s) => s.id == item.id)) return;
-      if (pending.cols == item._lastSentCols &&
-          pending.rows == item._lastSentRows) {
+      if (pending.cols == item.lastSentCols &&
+          pending.rows == item.lastSentRows) {
         return;
       }
-      item._lastSentCols = pending.cols;
-      item._lastSentRows = pending.rows;
+      item.lastSentCols = pending.cols;
+      item.lastSentRows = pending.rows;
       backend.resizeSession(
         item.id,
         cols: pending.cols,
@@ -2384,8 +1903,8 @@ class AppController extends ChangeNotifier {
         rows > 0 &&
         (cols != item.lastCols ||
             rows != item.lastRows ||
-            cols != item._lastSentCols ||
-            rows != item._lastSentRows)) {
+            cols != item.lastSentCols ||
+            rows != item.lastSentRows)) {
       _scheduleBackendResize(
         item,
         cols: cols,
@@ -2403,15 +1922,15 @@ class AppController extends ChangeNotifier {
   ) async {
     if (!sessionItem.pendingLocalConnect) return;
     sessionItem.pendingLocalConnect = false;
-    sessionItem._localConnectFallbackTimer?.cancel();
-    sessionItem._localConnectFallbackTimer = null;
-    sessionItem._resizeDebounceTimer?.cancel();
-    sessionItem._resizeDebounceTimer = null;
-    sessionItem._pendingResize = null;
+    sessionItem.localConnectFallbackTimer?.cancel();
+    sessionItem.localConnectFallbackTimer = null;
+    sessionItem.resizeDebounceTimer?.cancel();
+    sessionItem.resizeDebounceTimer = null;
+    sessionItem.pendingResize = null;
     sessionItem.lastCols = cols;
     sessionItem.lastRows = rows;
-    sessionItem._lastSentCols = cols;
-    sessionItem._lastSentRows = rows;
+    sessionItem.lastSentCols = cols;
+    sessionItem.lastSentRows = rows;
 
     try {
       final effectiveCwd = sessionItem.workingDirectory.isNotEmpty
@@ -2448,15 +1967,15 @@ class AppController extends ChangeNotifier {
     }
 
     item.resetDecoder(_buildUtf8SinkForTerminal(item.terminal));
-    item._resizeDebounceTimer?.cancel();
-    item._resizeDebounceTimer = null;
-    item._pendingResize = null;
+    item.resizeDebounceTimer?.cancel();
+    item.resizeDebounceTimer = null;
+    item.pendingResize = null;
     if (item.terminal.viewWidth > 0 && item.terminal.viewHeight > 0) {
       item.lastCols = item.terminal.viewWidth;
       item.lastRows = item.terminal.viewHeight;
     }
-    item._lastSentCols = item.lastCols;
-    item._lastSentRows = item.lastRows;
+    item.lastSentCols = item.lastCols;
+    item.lastSentRows = item.lastRows;
     item.sudoPromptLabel = null;
     item.sudoPromptIgnoredLine = null;
     item.sudoPromptIgnoredMonotonicY = null;
@@ -3335,8 +2854,8 @@ class AppController extends ChangeNotifier {
             curRows > 0 &&
             (curCols != item.lastCols ||
                 curRows != item.lastRows ||
-                curCols != item._lastSentCols ||
-                curRows != item._lastSentRows)) {
+                curCols != item.lastSentCols ||
+                curRows != item.lastSentRows)) {
           _scheduleBackendResize(
             item,
             cols: curCols,
@@ -3396,9 +2915,12 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _startupUpdateTimer?.cancel();
+    appLockController.removeListener(notifyListeners);
+    appLockController.dispose();
+    updateController.removeListener(notifyListeners);
+    updateController.dispose();
+    closePromptListenable.dispose();
     _workspaceSaveDebounceTimer?.cancel();
-    _autoLockTimer?.cancel();
     _clipboardClearTimer?.cancel();
     _contextMenuService.dispose();
     _desktopAdapter.dispose();

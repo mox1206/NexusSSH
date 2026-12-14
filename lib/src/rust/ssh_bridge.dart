@@ -10,30 +10,23 @@ import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/rust/nexus_ffi.dart';
 import 'package:nexus_ssh/src/security/device_secrets.dart';
 
-abstract class SshBackend {
-  Stream<SessionOutputChunk> get outputStream;
-  Stream<SessionStatusEvent> get statusStream;
-
+/// Host vault, snippet store, and TOFU known-hosts persistence operations.
+abstract interface class VaultBackend {
   Future<List<HostProfile>> init(String dataDir);
   Future<List<HostProfile>> listHosts();
   Future<HostProfile> upsertHost(HostProfile profile);
   Future<bool> deleteHost(String hostId);
 
-  // Snippets
   Future<List<SnippetItem>> listSnippets();
   Future<SnippetItem> upsertSnippet(SnippetItem snippet);
   Future<bool> deleteSnippet(String snippetId);
 
-  // Known Hosts (TOFU)
-  Future<bool> respondHostKey({
-    required String requestId,
-    required bool accept,
-    bool persist = true,
-  });
   Future<List<KnownHostEntry>> listKnownHosts();
   Future<bool> deleteKnownHost(String hostKey);
+}
 
-  // App Lock
+/// Passcode & App Lock configuration operations.
+abstract interface class AppLockBackend {
   Future<AppLockConfig> getAppLockConfig();
   Future<AppLockConfig> setAppLockPasscode({
     required String passcode,
@@ -51,8 +44,10 @@ abstract class SshBackend {
     String currentPasscode = '',
     bool bypassVerified = false,
   });
+}
 
-  // SFTP & Server Telemetry
+/// Remote SFTP file browser & transfer operations.
+abstract interface class SftpBackend {
   Future<SftpDirListing> sftpListDir(String sessionId, {String path = ''});
   Future<void> sftpMkdir(String sessionId, String path);
   Future<void> sftpRename(String sessionId, String oldPath, String newPath);
@@ -81,6 +76,30 @@ abstract class SshBackend {
     String content, {
     bool createParents = false,
   });
+}
+
+/// WebDAV cloud sync configuration and execution operations.
+abstract interface class WebDavBackend {
+  Future<WebDavConfig> getWebDavConfig();
+  Future<WebDavConfig> saveWebDavConfig(WebDavConfig config);
+  Future<ConnectionTestResult> testWebDav(WebDavConfig config);
+  Future<WebDavSyncResult> syncWebDav({
+    WebDavConfig? config,
+    SyncMode mode = SyncMode.merge,
+    bool background = false,
+  });
+}
+
+/// Interactive SSH / local PTY sessions, telemetry, and key helpers.
+abstract interface class SessionBackend {
+  Stream<SessionOutputChunk> get outputStream;
+  Stream<SessionStatusEvent> get statusStream;
+
+  Future<bool> respondHostKey({
+    required String requestId,
+    required bool accept,
+    bool persist = true,
+  });
   Future<SshExecResult> execCommand(
     String sessionId,
     String command, {
@@ -92,8 +111,6 @@ abstract class SshBackend {
     String sessionId, {
     int maxEntries = 250,
   });
-
-  // Helpers & WebDAV
   Future<QuickConnectTarget> parseQuickConnect(String expr);
   Future<KeyInspectionResult> inspectPrivateKey({
     String pemContent = '',
@@ -101,14 +118,6 @@ abstract class SshBackend {
     String passphrase = '',
   });
   Future<List<DiscoveredSshKey>> discoverLocalKeys();
-  Future<WebDavConfig> getWebDavConfig();
-  Future<WebDavConfig> saveWebDavConfig(WebDavConfig config);
-  Future<ConnectionTestResult> testWebDav(WebDavConfig config);
-  Future<WebDavSyncResult> syncWebDav({
-    WebDavConfig? config,
-    SyncMode mode = SyncMode.merge,
-    bool background = false,
-  });
   Future<ConnectionTestResult> testConnection(
     HostProfile profile, {
     int timeoutSecs = 10,
@@ -140,6 +149,15 @@ abstract class SshBackend {
   void prepareShutdown();
   void dispose();
 }
+
+/// Composite backend facade aggregating all domain-specific backend interfaces.
+abstract class SshBackend
+    implements
+        VaultBackend,
+        AppLockBackend,
+        SftpBackend,
+        WebDavBackend,
+        SessionBackend {}
 
 abstract interface class InteractiveAuthBackend {
   bool answerAuth(String id, List<String>? replies);
@@ -230,6 +248,28 @@ class RustSshBackend implements SshBackend, InteractiveAuthBackend {
     }
   }
 
+  static String sealVaultBlob(String plaintext) => using((arena) {
+    final raw = plaintext.toNativeUtf8(allocator: arena);
+    final bytes = raw.cast<Uint8>().asTypedList(raw.length);
+    try {
+      final map = _consumeJsonResponse(nexus_seal_blob(raw));
+      return map['data'] as String? ?? '';
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  });
+
+  static String openVaultBlob(String ciphertext) => using((arena) {
+    final raw = ciphertext.toNativeUtf8(allocator: arena);
+    try {
+      final map = _consumeJsonResponse(nexus_open_blob(raw));
+      return map['data'] as String? ?? '';
+    } finally {
+      final bytes = raw.cast<Uint8>().asTypedList(raw.length);
+      bytes.fillRange(0, bytes.length, 0);
+    }
+  });
+
   @override
   Future<List<HostProfile>> init(String dataDir) async {
     final key = Platform.isWindows
@@ -268,11 +308,13 @@ class RustSshBackend implements SshBackend, InteractiveAuthBackend {
 
   @override
   Future<HostProfile> upsertHost(HostProfile profile) async {
-    return using((arena) {
-      final raw = jsonEncode(profile.toJson());
-      final cJson = raw.toNativeUtf8(allocator: arena);
-      final map = _consumeJsonResponse(nexus_upsert_host(cJson));
-      return HostProfile.fromJson(map['data'] as Map<String, dynamic>);
+    final raw = jsonEncode(profile.toJson());
+    return Isolate.run(() {
+      return using((arena) {
+        final cJson = raw.toNativeUtf8(allocator: arena);
+        final map = _consumeJsonResponse(nexus_upsert_host(cJson));
+        return HostProfile.fromJson(map['data'] as Map<String, dynamic>);
+      });
     });
   }
 
@@ -298,10 +340,13 @@ class RustSshBackend implements SshBackend, InteractiveAuthBackend {
 
   @override
   Future<SnippetItem> upsertSnippet(SnippetItem snippet) async {
-    return using((arena) {
-      final cJson = jsonEncode(snippet.toJson()).toNativeUtf8(allocator: arena);
-      final map = _consumeJsonResponse(nexus_upsert_snippet(cJson));
-      return SnippetItem.fromJson(map['data'] as Map<String, dynamic>);
+    final raw = jsonEncode(snippet.toJson());
+    return Isolate.run(() {
+      return using((arena) {
+        final cJson = raw.toNativeUtf8(allocator: arena);
+        final map = _consumeJsonResponse(nexus_upsert_snippet(cJson));
+        return SnippetItem.fromJson(map['data'] as Map<String, dynamic>);
+      });
     });
   }
 
@@ -650,11 +695,13 @@ class RustSshBackend implements SshBackend, InteractiveAuthBackend {
 
   @override
   Future<List<DiscoveredSshKey>> discoverLocalKeys() async {
-    final map = _consumeJsonResponse(nexus_discover_local_keys());
-    final list = map['data'] as List<dynamic>? ?? const [];
-    return list
-        .map((e) => DiscoveredSshKey.fromJson(e as Map<String, dynamic>))
-        .toList();
+    return Isolate.run(() {
+      final map = _consumeJsonResponse(nexus_discover_local_keys());
+      final list = map['data'] as List<dynamic>? ?? const [];
+      return list
+          .map((e) => DiscoveredSshKey.fromJson(e as Map<String, dynamic>))
+          .toList();
+    });
   }
 
   @override
@@ -665,10 +712,13 @@ class RustSshBackend implements SshBackend, InteractiveAuthBackend {
 
   @override
   Future<WebDavConfig> saveWebDavConfig(WebDavConfig config) async {
-    return using((arena) {
-      final cJson = jsonEncode(config.toJson()).toNativeUtf8(allocator: arena);
-      final map = _consumeJsonResponse(nexus_save_webdav_config(cJson));
-      return WebDavConfig.fromJson(map['data'] as Map<String, dynamic>);
+    final payload = jsonEncode(config.toJson());
+    return Isolate.run(() {
+      return using((arena) {
+        final cJson = payload.toNativeUtf8(allocator: arena);
+        final map = _consumeJsonResponse(nexus_save_webdav_config(cJson));
+        return WebDavConfig.fromJson(map['data'] as Map<String, dynamic>);
+      });
     });
   }
 

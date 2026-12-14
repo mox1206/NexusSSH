@@ -194,6 +194,24 @@ pub extern "C" fn nexus_answer_auth(request_id: *const c_char, answers: *const c
 }
 
 #[no_mangle]
+pub extern "C" fn nexus_seal_blob(plaintext: *const c_char) -> *mut c_char {
+    let resp = match cstr_to_str(plaintext).and_then(store::seal_secret_blob) {
+        Ok(sealed) => ApiResponse::success(sealed),
+        Err(e) => ApiResponse::<String>::err(e),
+    };
+    into_c_string(resp)
+}
+
+#[no_mangle]
+pub extern "C" fn nexus_open_blob(ciphertext: *const c_char) -> *mut c_char {
+    let resp = match cstr_to_str(ciphertext).and_then(store::open_secret_blob) {
+        Ok(plain) => ApiResponse::success(plain),
+        Err(e) => ApiResponse::<String>::err(e),
+    };
+    into_c_string(resp)
+}
+
+#[no_mangle]
 pub extern "C" fn nexus_verify_manifest(
     public_key: *const c_char,
     payload: *const c_char,

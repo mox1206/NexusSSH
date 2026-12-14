@@ -1,15 +1,31 @@
+mod app_lock;
+mod known_hosts;
+mod sync_store;
+
+pub use app_lock::{
+    disable_app_lock, get_app_lock_config_redacted, set_app_lock_passcode, update_app_lock_settings,
+    verify_app_lock_passcode,
+};
+pub use known_hosts::{
+    check_known_host, delete_known_host, format_host_port_key, list_known_hosts, trust_known_host,
+    KnownHostCheck,
+};
+pub use sync_store::{
+    export_local_snapshot, get_webdav_config, get_webdav_config_redacted, hydrate_webdav_secrets,
+    merge_with_remote_snapshot, record_webdav_sync_status, replace_with_snapshot,
+    save_webdav_config, SyncSnapshot,
+};
+
+pub(crate) use sync_store::merged_snapshot;
+use sync_store::persist_webdav_locked;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
-use pbkdf2::pbkdf2_hmac;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::models::{
@@ -17,25 +33,7 @@ use crate::models::{
 };
 use crate::vault_crypto::{self, VaultKey};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SyncSnapshot {
-    pub hosts: Vec<HostProfile>,
-    #[serde(default)]
-    pub deleted_tombstones: HashMap<String, i64>,
-    #[serde(default)]
-    pub snippets: Vec<SnippetItem>,
-    #[serde(default)]
-    pub deleted_snippet_tombstones: HashMap<String, i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KnownHostCheck {
-    Trusted,
-    Unknown,
-    Mismatch { previous_fingerprint: String },
-}
-
-struct HostVault {
+pub(super) struct HostVault {
     key: Option<VaultKey>,
     hosts_path: Option<PathBuf>,
     tombstones_path: Option<PathBuf>,
@@ -55,7 +53,7 @@ struct HostVault {
 
 static VAULT: OnceLock<RwLock<HostVault>> = OnceLock::new();
 
-fn vault() -> &'static RwLock<HostVault> {
+pub(super) fn vault() -> &'static RwLock<HostVault> {
     VAULT.get_or_init(|| {
         RwLock::new(HostVault {
             key: None,
@@ -107,11 +105,33 @@ fn unseal_webdav(key: &VaultKey, mut c: WebDavConfig) -> Result<WebDavConfig, St
     Ok(c)
 }
 
-fn seal_webdav_for_disk(key: &VaultKey, mut c: WebDavConfig) -> Result<WebDavConfig, String> {
+pub(super) fn seal_webdav_for_disk(key: &VaultKey, mut c: WebDavConfig) -> Result<WebDavConfig, String> {
     c.sync_secret_flags();
     c.password = key.seal(&c.password)?;
     c.encryption_password = key.seal(&c.encryption_password)?;
     Ok(c)
+}
+
+pub fn seal_secret_blob(plaintext: &str) -> Result<String, String> {
+    let guard = vault().read().map_err(|_| "主机配置锁异常".to_string())?;
+    let key = guard
+        .key
+        .as_ref()
+        .ok_or_else(|| "安全主密钥尚未初始化".to_string())?;
+    key.seal(plaintext)
+}
+
+pub fn open_secret_blob(ciphertext: &str) -> Result<String, String> {
+    let trimmed = ciphertext.trim();
+    if trimmed.is_empty() || !vault_crypto::is_sealed(trimmed) {
+        return Err("无效的加密数据格式".to_string());
+    }
+    let guard = vault().read().map_err(|_| "主机配置锁异常".to_string())?;
+    let key = guard
+        .key
+        .as_ref()
+        .ok_or_else(|| "安全主密钥尚未初始化".to_string())?;
+    key.open(trimmed)
 }
 
 pub fn init_store(data_dir: &str) -> Result<Vec<HostProfile>, String> {
@@ -254,7 +274,7 @@ fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> 
     serde_json::from_str(&raw).map_err(|e| format!("解析 JSON 失败 ({}): {e}", path.display()))
 }
 
-fn sorted_hosts(hosts: &[HostProfile]) -> Vec<HostProfile> {
+pub(super) fn sorted_hosts(hosts: &[HostProfile]) -> Vec<HostProfile> {
     let mut list = hosts.to_vec();
     list.sort_by(|a, b| {
         b.last_connected_ms
@@ -265,7 +285,7 @@ fn sorted_hosts(hosts: &[HostProfile]) -> Vec<HostProfile> {
     list
 }
 
-fn sorted_snippets(snippets: &[SnippetItem]) -> Vec<SnippetItem> {
+pub(super) fn sorted_snippets(snippets: &[SnippetItem]) -> Vec<SnippetItem> {
     let mut list = snippets.to_vec();
     list.sort_by(|a, b| {
         a.category
@@ -605,308 +625,7 @@ pub fn delete_snippet(snippet_id: &str) -> Result<bool, String> {
     Ok(removed)
 }
 
-// --- Known Hosts (TOFU) Management ---
-
-pub fn format_host_port_key(host: &str, port: u16) -> String {
-    let h = host.trim().to_ascii_lowercase();
-    if port == 22 {
-        h
-    } else {
-        format!("[{h}]:{port}")
-    }
-}
-
-pub fn check_known_host(host: &str, port: u16, fingerprint: &str) -> KnownHostCheck {
-    let key = format_host_port_key(host, port);
-    let Ok(guard) = vault().read() else {
-        return KnownHostCheck::Unknown;
-    };
-    match guard.known_hosts.get(&key) {
-        None => KnownHostCheck::Unknown,
-        Some(entry) if entry.fingerprint == fingerprint => KnownHostCheck::Trusted,
-        Some(entry) => KnownHostCheck::Mismatch {
-            previous_fingerprint: entry.fingerprint.clone(),
-        },
-    }
-}
-
-pub fn trust_known_host(
-    host: &str,
-    port: u16,
-    algorithm: &str,
-    fingerprint: &str,
-    public_key_base64: &str,
-) -> Result<KnownHostEntry, String> {
-    let host_key = format_host_port_key(host, port);
-    let entry = KnownHostEntry {
-        host_key: host_key.clone(),
-        host: host.trim().to_string(),
-        port,
-        algorithm: algorithm.to_string(),
-        fingerprint: fingerprint.to_string(),
-        public_key_base64: public_key_base64.to_string(),
-        trusted_at_ms: now_ms(),
-    };
-
-    let mut guard = vault()
-        .write()
-        .map_err(|_| "known_hosts 锁异常".to_string())?;
-    let previous = guard.known_hosts.insert(host_key.clone(), entry.clone());
-    if let Err(error) = persist_known_hosts_locked(&guard) {
-        if let Some(old) = previous {
-            guard.known_hosts.insert(host_key, old);
-        } else {
-            guard.known_hosts.remove(&host_key);
-        }
-        return Err(error);
-    }
-    Ok(entry)
-}
-
-pub fn list_known_hosts() -> Result<Vec<KnownHostEntry>, String> {
-    let guard = vault()
-        .read()
-        .map_err(|_| "known_hosts 锁异常".to_string())?;
-    let mut entries: Vec<KnownHostEntry> = guard.known_hosts.values().cloned().collect();
-    entries.sort_by(|a, b| b.trusted_at_ms.cmp(&a.trusted_at_ms));
-    Ok(entries)
-}
-
-pub fn delete_known_host(host_key: &str) -> Result<bool, String> {
-    let mut guard = vault()
-        .write()
-        .map_err(|_| "known_hosts 锁异常".to_string())?;
-    let removed = guard.known_hosts.remove(host_key).is_some();
-    if removed {
-        persist_known_hosts_locked(&guard)?;
-    }
-    Ok(removed)
-}
-
-// --- WebDAV Config & Sync Snapshot ---
-
-pub fn get_webdav_config() -> Result<WebDavConfig, String> {
-    let guard = vault().read().map_err(|_| "主机配置锁异常".to_string())?;
-    Ok(guard.webdav_config.clone())
-}
-
-pub fn get_webdav_config_redacted() -> Result<WebDavConfig, String> {
-    Ok(get_webdav_config()?.redacted_for_ui())
-}
-
-fn fill_webdav_credentials(config: &mut WebDavConfig, saved: &WebDavConfig) {
-    let (Ok(new), Ok(old)) = (
-        reqwest::Url::parse(config.url.trim()),
-        reqwest::Url::parse(saved.url.trim()),
-    ) else {
-        return;
-    };
-    if new.origin() != old.origin() || config.username.trim() != saved.username.trim() {
-        return;
-    }
-    if config.password.is_empty() {
-        config.password = saved.password.clone();
-    }
-    if config.encryption_password.is_empty() && !config.clear_encryption_password {
-        config.encryption_password = saved.encryption_password.clone();
-    }
-}
-
-pub fn hydrate_webdav_secrets(config: &mut WebDavConfig) {
-    let Ok(guard) = vault().read() else {
-        return;
-    };
-    fill_webdav_credentials(config, &guard.webdav_config);
-}
-
-pub fn save_webdav_config(mut config: WebDavConfig) -> Result<WebDavConfig, String> {
-    config.url = config.url.trim().to_string();
-    config.username = config.username.trim().to_string();
-    if config.remote_path.trim().is_empty() {
-        config.remote_path = "NexusSSH/hosts_sync.json".to_string();
-    } else {
-        config.remote_path = config.remote_path.trim().to_string();
-    }
-    if !config.url.is_empty() {
-        config.validate()?;
-    }
-
-    let mut guard = vault().write().map_err(|_| "主机配置锁异常".to_string())?;
-    fill_webdav_credentials(&mut config, &guard.webdav_config);
-    if !config.url.is_empty()
-        && config.password.is_empty()
-        && !guard.webdav_config.password.is_empty()
-    {
-        return Err("WebDAV 服务或账号已更改，请重新输入密码".into());
-    }
-    config.sync_secret_flags();
-    if config.last_sync_ms.is_none() {
-        config.last_sync_ms = guard.webdav_config.last_sync_ms;
-        config.last_sync_message = guard.webdav_config.last_sync_message.clone();
-    }
-    guard.webdav_config = config.clone();
-    persist_webdav_locked(&guard)?;
-    Ok(config)
-}
-
-pub fn record_webdav_sync_status(synced_at_ms: i64, message: String) {
-    if let Ok(mut guard) = vault().write() {
-        guard.webdav_config.last_sync_ms = Some(synced_at_ms);
-        guard.webdav_config.last_sync_message = Some(message);
-        let _ = persist_webdav_locked(&guard);
-    }
-}
-
-fn snapshot_from_vault(vault: &HostVault) -> SyncSnapshot {
-    SyncSnapshot {
-        hosts: vault.hosts.clone(),
-        deleted_tombstones: vault.deleted_tombstones.clone(),
-        snippets: vault.snippets.clone(),
-        deleted_snippet_tombstones: vault.deleted_snippet_tombstones.clone(),
-    }
-}
-
-pub fn export_local_snapshot() -> Result<SyncSnapshot, String> {
-    let guard = vault().read().map_err(|_| "主机配置锁异常".to_string())?;
-    Ok(snapshot_from_vault(&guard))
-}
-
-pub fn replace_with_snapshot(
-    snapshot: SyncSnapshot,
-) -> Result<(Vec<HostProfile>, Vec<SnippetItem>), String> {
-    let mut guard = vault().write().map_err(|_| "主机配置锁异常".to_string())?;
-    // Only retain paths established on this device for the very same identity and key.
-    let mut hosts = snapshot.hosts;
-    for host in &mut hosts {
-        host.private_key_path.clear();
-        if let Some(old) = guard.hosts.iter().find(|old| {
-            old.id == host.id
-                && old.host == host.host
-                && old.port == host.port
-                && old.username == host.username
-                && old.auth_method == host.auth_method
-                && old.private_key == host.private_key
-        }) {
-            host.private_key_path.clone_from(&old.private_key_path);
-        }
-    }
-    guard.hosts = hosts;
-    guard
-        .hosts
-        .iter_mut()
-        .for_each(HostProfile::sync_secret_flags);
-    guard.deleted_tombstones = snapshot.deleted_tombstones;
-    if !snapshot.snippets.is_empty() || !snapshot.deleted_snippet_tombstones.is_empty() {
-        guard.snippets = snapshot.snippets;
-        guard.deleted_snippet_tombstones = snapshot.deleted_snippet_tombstones;
-    }
-    persist_hosts_locked(&guard)?;
-    persist_tombstones_locked(&guard)?;
-    persist_snippets_locked(&guard)?;
-    persist_snippet_tombstones_locked(&guard)?;
-    Ok((sorted_hosts(&guard.hosts), sorted_snippets(&guard.snippets)))
-}
-
-/// Distinct host IDs remain distinct because ProxyJump and saved workspaces reference them.
-pub(crate) fn merged_snapshot(local: SyncSnapshot, remote: SyncSnapshot) -> SyncSnapshot {
-    // 1. Merge host tombstones
-    let mut merged_tombstones = local.deleted_tombstones;
-    for (id, del_ts) in remote.deleted_tombstones {
-        let entry = merged_tombstones.entry(id).or_insert(0);
-        if del_ts > *entry {
-            *entry = del_ts;
-        }
-    }
-
-    // 2. Merge hosts by ID
-    let mut by_id: HashMap<String, HostProfile> = HashMap::new();
-    for mut h in local.hosts.into_iter().chain(remote.hosts) {
-        if h.id.trim().is_empty() {
-            continue;
-        }
-        h.sync_secret_flags();
-        let effective_updated = h.updated_at_ms.max(h.created_at_ms);
-        if let Some(&del_ts) = merged_tombstones.get(&h.id) {
-            if del_ts >= effective_updated {
-                continue;
-            }
-        }
-        match by_id.get(&h.id) {
-            None => {
-                by_id.insert(h.id.clone(), h);
-            }
-            Some(existing) => {
-                let existing_ts = existing.updated_at_ms.max(existing.created_at_ms);
-                if effective_updated > existing_ts {
-                    let mut winner = h;
-                    if winner.last_connected_ms.is_none() {
-                        winner.last_connected_ms = existing.last_connected_ms;
-                    }
-                    by_id.insert(winner.id.clone(), winner);
-                }
-            }
-        }
-    }
-
-    // 3. Merge snippets and their deletion records by ID
-    let mut merged_snip_tombstones = local.deleted_snippet_tombstones;
-    for (id, del_ts) in remote.deleted_snippet_tombstones {
-        let entry = merged_snip_tombstones.entry(id).or_insert(0);
-        if del_ts > *entry {
-            *entry = del_ts;
-        }
-    }
-
-    let mut snip_by_id: HashMap<String, SnippetItem> = HashMap::new();
-    for s in local.snippets.into_iter().chain(remote.snippets) {
-        if s.id.trim().is_empty() {
-            continue;
-        }
-        let effective_updated = s.updated_at_ms.max(s.created_at_ms);
-        if let Some(&del_ts) = merged_snip_tombstones.get(&s.id) {
-            if del_ts >= effective_updated {
-                continue;
-            }
-        }
-        match snip_by_id.get(&s.id) {
-            None => {
-                snip_by_id.insert(s.id.clone(), s);
-            }
-            Some(existing) => {
-                let existing_ts = existing.updated_at_ms.max(existing.created_at_ms);
-                if effective_updated > existing_ts {
-                    snip_by_id.insert(s.id.clone(), s);
-                }
-            }
-        }
-    }
-
-    SyncSnapshot {
-        hosts: by_id.into_values().collect(),
-        deleted_tombstones: merged_tombstones,
-        snippets: snip_by_id.into_values().collect(),
-        deleted_snippet_tombstones: merged_snip_tombstones,
-    }
-}
-
-pub fn merge_with_remote_snapshot(
-    remote: SyncSnapshot,
-) -> Result<(Vec<HostProfile>, Vec<SnippetItem>), String> {
-    let mut guard = vault().write().map_err(|_| "主机配置锁异常".to_string())?;
-    let merged = merged_snapshot(snapshot_from_vault(&guard), remote);
-    guard.hosts = merged.hosts;
-    guard.deleted_tombstones = merged.deleted_tombstones;
-    guard.snippets = merged.snippets;
-    guard.deleted_snippet_tombstones = merged.deleted_snippet_tombstones;
-
-    persist_hosts_locked(&guard)?;
-    persist_tombstones_locked(&guard)?;
-    persist_snippets_locked(&guard)?;
-    persist_snippet_tombstones_locked(&guard)?;
-    Ok((sorted_hosts(&guard.hosts), sorted_snippets(&guard.snippets)))
-}
-
-fn persist_hosts_locked(vault: &HostVault) -> Result<(), String> {
+pub(super) fn persist_hosts_locked(vault: &HostVault) -> Result<(), String> {
     if let Some(ref path) = vault.hosts_path {
         let key = vault.key.as_ref().ok_or("本地安全密钥未加载")?;
         let sealed_hosts: Vec<HostProfile> = vault
@@ -920,164 +639,28 @@ fn persist_hosts_locked(vault: &HostVault) -> Result<(), String> {
     Ok(())
 }
 
-fn persist_tombstones_locked(vault: &HostVault) -> Result<(), String> {
+pub(super) fn persist_tombstones_locked(vault: &HostVault) -> Result<(), String> {
     if let Some(ref path) = vault.tombstones_path {
         atomic_write_json(path, &vault.deleted_tombstones)?;
     }
     Ok(())
 }
 
-fn persist_snippets_locked(vault: &HostVault) -> Result<(), String> {
+pub(super) fn persist_snippets_locked(vault: &HostVault) -> Result<(), String> {
     if let Some(ref path) = vault.snippets_path {
         atomic_write_json(path, &vault.snippets)?;
     }
     Ok(())
 }
 
-fn persist_snippet_tombstones_locked(vault: &HostVault) -> Result<(), String> {
+pub(super) fn persist_snippet_tombstones_locked(vault: &HostVault) -> Result<(), String> {
     if let Some(ref path) = vault.snippet_tombstones_path {
         atomic_write_json(path, &vault.deleted_snippet_tombstones)?;
     }
     Ok(())
 }
 
-fn persist_known_hosts_locked(vault: &HostVault) -> Result<(), String> {
-    if let Some(ref path) = vault.known_hosts_path {
-        atomic_write_json(path, &vault.known_hosts)?;
-    }
-    Ok(())
-}
-
-fn persist_webdav_locked(vault: &HostVault) -> Result<(), String> {
-    if let Some(ref path) = vault.webdav_path {
-        let key = vault.key.as_ref().ok_or("本地安全密钥未加载")?;
-        let sealed_cfg = seal_webdav_for_disk(key, vault.webdav_config.clone())?;
-        atomic_write_json(path, &sealed_cfg)?;
-    }
-    Ok(())
-}
-
-// --- App Lock (PBKDF2-HMAC-SHA256) ---
-
-const APP_LOCK_PBKDF2_ROUNDS: u32 = 200_000;
-
-fn derive_passcode_hash(passcode: &str, salt: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    pbkdf2_hmac::<Sha256>(passcode.as_bytes(), salt, APP_LOCK_PBKDF2_ROUNDS, &mut out);
-    out
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn verify_passcode_against_config(cfg: &AppLockConfig, passcode: &str) -> bool {
-    if cfg.salt_b64.is_empty() || cfg.hash_b64.is_empty() || passcode.is_empty() {
-        return false;
-    }
-    let Ok(salt) = B64.decode(cfg.salt_b64.as_bytes()) else {
-        return false;
-    };
-    let Ok(expected) = B64.decode(cfg.hash_b64.as_bytes()) else {
-        return false;
-    };
-    let actual = derive_passcode_hash(passcode, &salt);
-    constant_time_eq(&actual, &expected)
-}
-
-pub fn get_app_lock_config_redacted() -> Result<AppLockConfig, String> {
-    let guard = vault()
-        .read()
-        .map_err(|_| "应用锁配置读锁异常".to_string())?;
-    Ok(guard.app_lock.redacted_for_ui())
-}
-
-pub fn set_app_lock_passcode(
-    passcode: &str,
-    biometrics_enabled: bool,
-    lock_on_startup: bool,
-    auto_lock_minutes: i32,
-) -> Result<AppLockConfig, String> {
-    if passcode.chars().count() < 4 {
-        return Err("应用锁密码至少需要 4 位字符".to_string());
-    }
-    let mut salt = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
-    let hash = derive_passcode_hash(passcode, &salt);
-
-    let mut guard = vault()
-        .write()
-        .map_err(|_| "应用锁配置写锁异常".to_string())?;
-    guard.app_lock = AppLockConfig {
-        enabled: true,
-        biometrics_enabled,
-        lock_on_startup,
-        auto_lock_minutes,
-        has_passcode: true,
-        salt_b64: B64.encode(salt),
-        hash_b64: B64.encode(hash),
-    };
-    persist_app_lock_locked(&guard)?;
-    Ok(guard.app_lock.redacted_for_ui())
-}
-
-pub fn verify_app_lock_passcode(passcode: &str) -> Result<bool, String> {
-    let guard = vault()
-        .read()
-        .map_err(|_| "应用锁配置读锁异常".to_string())?;
-    Ok(verify_passcode_against_config(&guard.app_lock, passcode))
-}
-
-pub fn update_app_lock_settings(
-    biometrics_enabled: bool,
-    lock_on_startup: bool,
-    auto_lock_minutes: i32,
-) -> Result<AppLockConfig, String> {
-    let mut guard = vault()
-        .write()
-        .map_err(|_| "应用锁配置写锁异常".to_string())?;
-    if !guard.app_lock.enabled || guard.app_lock.hash_b64.is_empty() {
-        return Err("尚未开启应用锁".to_string());
-    }
-    guard.app_lock.biometrics_enabled = biometrics_enabled;
-    guard.app_lock.lock_on_startup = lock_on_startup;
-    guard.app_lock.auto_lock_minutes = auto_lock_minutes;
-    persist_app_lock_locked(&guard)?;
-    Ok(guard.app_lock.redacted_for_ui())
-}
-
-pub fn disable_app_lock(
-    current_passcode: &str,
-    bypass_verified: bool,
-) -> Result<AppLockConfig, String> {
-    let mut guard = vault()
-        .write()
-        .map_err(|_| "应用锁配置写锁异常".to_string())?;
-    if guard.app_lock.enabled && !bypass_verified {
-        if !verify_passcode_against_config(&guard.app_lock, current_passcode) {
-            return Err("当前应用密码不正确".to_string());
-        }
-    }
-    guard.app_lock = AppLockConfig::default();
-    persist_app_lock_locked(&guard)?;
-    Ok(guard.app_lock.redacted_for_ui())
-}
-
-fn persist_app_lock_locked(vault: &HostVault) -> Result<(), String> {
-    if let Some(ref path) = vault.app_lock_path {
-        atomic_write_json(path, &vault.app_lock)?;
-    }
-    Ok(())
-}
-
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+pub(super) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let serialized =
         serde_json::to_string_pretty(value).map_err(|e| format!("序列化 JSON 失败: {e}"))?;
     let tmp_path = path.with_extension("json.tmp");

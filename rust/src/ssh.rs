@@ -1,23 +1,28 @@
+mod auth;
+mod exec;
+mod keys;
+
+pub use auth::answer_auth_request;
+pub use exec::exec_command_blocking;
+pub use keys::{discover_local_ssh_keys, inspect_private_key};
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use russh::client::{self, KeyboardInteractiveAuthResponse};
-use russh::keys::{
-    self, decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
-};
+use russh::client;
+use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::models::{
-    AuthMethod, ConnectionTestResult, DiscoveredSshKey, HostProfile, KeyInspectionResult,
-    SessionStatusEvent, SshExecResult,
-};
+use crate::models::{ConnectionTestResult, HostProfile, SessionStatusEvent};
 use crate::store::{self, KnownHostCheck};
+
+use auth::authenticate_session;
 
 pub type OutputSinkFn = fn(&str, &[u8]);
 pub type StatusSinkFn = fn(SessionStatusEvent);
@@ -59,38 +64,58 @@ struct PendingHostKeyDecision {
     responder: oneshot::Sender<bool>,
 }
 
-static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-static SESSIONS: OnceLock<Mutex<HashMap<String, ActiveSessionEntry>>> = OnceLock::new();
-static PENDING_TOFU: OnceLock<Mutex<HashMap<String, PendingHostKeyDecision>>> = OnceLock::new();
-static SINKS: OnceLock<Mutex<Option<(OutputSinkFn, StatusSinkFn)>>> = OnceLock::new();
-static INTERACTIVE_TOFU_ENABLED: AtomicBool = AtomicBool::new(false);
-static SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// Consolidated runtime context for all SSH sessions, TOFU prompts, and callbacks.
+struct SshCore {
+    runtime: Runtime,
+    sessions: Mutex<HashMap<String, ActiveSessionEntry>>,
+    pending_tofu: Mutex<HashMap<String, PendingHostKeyDecision>>,
+    sinks: Mutex<Option<(OutputSinkFn, StatusSinkFn)>>,
+    interactive_tofu_enabled: AtomicBool,
+    session_generation: AtomicU64,
+}
 
-pub fn runtime() -> &'static Runtime {
-    RUNTIME.get_or_init(|| {
-        Builder::new_multi_thread()
+static CORE: OnceLock<SshCore> = OnceLock::new();
+
+fn core() -> &'static SshCore {
+    CORE.get_or_init(|| SshCore {
+        runtime: Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .thread_name("nexus-ssh-worker")
             .build()
-            .expect("Failed to initialize Tokio runtime")
+            .expect("Failed to initialize Tokio runtime"),
+        sessions: Mutex::new(HashMap::new()),
+        pending_tofu: Mutex::new(HashMap::new()),
+        sinks: Mutex::new(None),
+        interactive_tofu_enabled: AtomicBool::new(false),
+        session_generation: AtomicU64::new(1),
     })
 }
 
+pub fn runtime() -> &'static Runtime {
+    &core().runtime
+}
+
 fn sessions() -> &'static Mutex<HashMap<String, ActiveSessionEntry>> {
-    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+    &core().sessions
 }
 
 fn pending_tofu() -> &'static Mutex<HashMap<String, PendingHostKeyDecision>> {
-    PENDING_TOFU.get_or_init(|| Mutex::new(HashMap::new()))
+    &core().pending_tofu
 }
 
 fn sinks() -> &'static Mutex<Option<(OutputSinkFn, StatusSinkFn)>> {
-    SINKS.get_or_init(|| Mutex::new(None))
+    &core().sinks
+}
+
+pub(super) fn interactive_tofu_enabled() -> bool {
+    core().interactive_tofu_enabled.load(Ordering::Acquire)
 }
 
 pub fn register_sinks(output_fn: OutputSinkFn, status_fn: StatusSinkFn, interactive_tofu: bool) {
-    INTERACTIVE_TOFU_ENABLED.store(interactive_tofu, Ordering::Release);
+    core()
+        .interactive_tofu_enabled
+        .store(interactive_tofu, Ordering::Release);
     if let Ok(mut guard) = sinks().lock() {
         *guard = Some((output_fn, status_fn));
     }
@@ -191,7 +216,7 @@ impl client::Handler for ClientHandler {
         let Some(sid) = self
             .session_id_for_tofu
             .as_ref()
-            .filter(|_| INTERACTIVE_TOFU_ENABLED.load(Ordering::Acquire))
+            .filter(|_| interactive_tofu_enabled())
         else {
             let reason = match prev_fp {
                 Some(previous_fingerprint) => TofuRejection::UntrustedMismatch {
@@ -349,7 +374,7 @@ fn build_client_config() -> Arc<client::Config> {
 
 fn effective_hop_timeout(connect_timeout: Duration) -> Duration {
     // Allow 95s outer timeout when interactive TOFU dialog may wait on user confirmation
-    if INTERACTIVE_TOFU_ENABLED.load(Ordering::Acquire) {
+    if interactive_tofu_enabled() {
         connect_timeout.max(Duration::from_secs(95))
     } else {
         connect_timeout
@@ -827,230 +852,6 @@ async fn establish_authenticated_chain(
     })
 }
 
-type AuthReplies = Option<Vec<String>>;
-type PendingAuth = Mutex<HashMap<String, oneshot::Sender<AuthReplies>>>;
-
-fn pending_auth() -> &'static PendingAuth {
-    static REQUESTS: OnceLock<PendingAuth> = OnceLock::new();
-    REQUESTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-// Also runs when the connect future is dropped by disconnect or reconnect.
-struct AuthRequest(String);
-impl Drop for AuthRequest {
-    fn drop(&mut self) {
-        if let Ok(mut requests) = pending_auth().lock() {
-            requests.remove(&self.0);
-        }
-    }
-}
-
-pub fn answer_auth_request(id: &str, replies: AuthReplies) -> bool {
-    pending_auth()
-        .lock()
-        .ok()
-        .and_then(|mut requests| requests.remove(id))
-        .is_some_and(|tx| tx.send(replies).is_ok())
-}
-
-fn password_only(prompts: &[client::Prompt]) -> bool {
-    matches!(prompts, [p] if !p.echo && matches!(
-        p.prompt.trim().trim_end_matches([':', '：']).trim().to_ascii_lowercase().as_str(),
-        "password" | "密码" | "登录密码"))
-}
-
-async fn keyboard_auth(
-    handle: &mut client::Handle<ClientHandler>,
-    profile: &HostProfile,
-    session_id: Option<&str>,
-    allow_password: bool,
-) -> Result<String, String> {
-    let mut reply = handle
-        .authenticate_keyboard_interactive_start(&profile.username, None::<String>)
-        .await
-        .map_err(|_| "服务器未接受交互认证")?;
-    for round in 0..=8 {
-        match reply {
-            KeyboardInteractiveAuthResponse::Success => return Ok("keyboard-interactive".into()),
-            KeyboardInteractiveAuthResponse::Failure { .. } => break,
-            KeyboardInteractiveAuthResponse::InfoRequest {
-                instructions,
-                prompts,
-                ..
-            } => {
-                if round == 8 || prompts.len() > 12 {
-                    return Err("SSH 交互认证请求超出限制".into());
-                }
-                let answers = if prompts.is_empty() {
-                    if let Some(sid) = session_id {
-                        let message: String = instructions
-                            .chars()
-                            .filter(|c| !c.is_control() || *c == '\n')
-                            .take(2048)
-                            .collect();
-                        if !message.is_empty() {
-                            emit_output(sid, format!("{message}\r\n").as_bytes());
-                        }
-                    }
-                    Vec::new()
-                } else if round == 0
-                    && allow_password
-                    && !profile.password.is_empty()
-                    && instructions.trim().is_empty()
-                    && password_only(&prompts)
-                {
-                    vec![profile.password.clone()]
-                } else {
-                    let sid = session_id
-                        .filter(|_| INTERACTIVE_TOFU_ENABLED.load(Ordering::Acquire))
-                        .ok_or("需要交互认证，请使用「保存并连接」完成验证")?;
-                    let request = AuthRequest(Uuid::new_v4().to_string());
-                    let (tx, rx) = oneshot::channel();
-                    pending_auth()
-                        .lock()
-                        .map_err(|_| "认证队列不可用")?
-                        .insert(request.0.clone(), tx);
-                    let count = prompts.len();
-                    emit_status(SessionStatusEvent::AuthPrompt {
-                        session_id: sid.into(),
-                        request_id: request.0.clone(),
-                        target: format!("{}@{}:{}", profile.username, profile.host, profile.port),
-                        instructions: instructions.chars().take(2048).collect(),
-                        prompts: prompts
-                            .into_iter()
-                            .map(|p| (p.prompt.chars().take(512).collect(), p.echo))
-                            .collect(),
-                    });
-                    tokio::time::timeout(Duration::from_secs(120), rx)
-                        .await
-                        .map_err(|_| "交互认证超时")?
-                        .ok()
-                        .flatten()
-                        .filter(|a| a.len() == count)
-                        .ok_or("交互认证已取消")?
-                };
-                reply = handle
-                    .authenticate_keyboard_interactive_respond(answers)
-                    .await
-                    .map_err(|_| "交互认证失败")?;
-            }
-        }
-    }
-    Err("SSH 认证被服务器拒绝".into())
-}
-
-async fn authenticate_session(
-    handle: &mut client::Handle<ClientHandler>,
-    profile: &HostProfile,
-    session_id: Option<&str>,
-) -> Result<String, String> {
-    // Follow OpenSSH (RFC 4252 §5.2): always probe SSH `none` auth first.
-    // Tailscale SSH (`NoClientAuth`) and ZeroTrust gateways accept `none`
-    // immediately (and may display a browser check URL via banner or session).
-    match handle.authenticate_none(&profile.username).await {
-        Ok(result) if result.success() => return Ok("none".to_string()),
-        Ok(_) => {}
-        Err(e) => {
-            if profile.auth_method == AuthMethod::None {
-                return Err(format!("免密认证失败: {e}"));
-            }
-        }
-    }
-
-    if handle.is_closed() {
-        return Err(match profile.auth_method {
-            AuthMethod::None => "免密认证被服务器拒绝或连接已关闭".to_string(),
-            AuthMethod::Password => "认证被服务器关闭：请检查用户名或服务端认证方式".to_string(),
-            AuthMethod::PrivateKey => {
-                "服务器在认证阶段关闭了连接（请确认服务端允许公钥认证）".to_string()
-            }
-        });
-    }
-
-    match profile.auth_method {
-        AuthMethod::None => keyboard_auth(handle, profile, session_id, false).await,
-        AuthMethod::Password => {
-            let result = handle
-                .authenticate_password(&profile.username, &profile.password)
-                .await
-                .map_err(|e| format!("密码认证请求失败: {e}"))?;
-            if result.success() {
-                return Ok("password".into());
-            }
-            let partial = matches!(
-                result,
-                client::AuthResult::Failure {
-                    partial_success: true,
-                    ..
-                }
-            );
-            if handle.is_closed() {
-                return Err("认证被拒绝：用户名或密码错误".into());
-            }
-            keyboard_auth(handle, profile, session_id, !partial).await
-        }
-        AuthMethod::PrivateKey => {
-            let pem_text = profile.resolve_private_key_pem()?;
-            let passphrase = if profile.passphrase.is_empty() {
-                None
-            } else {
-                Some(profile.passphrase.as_str())
-            };
-            let key = decode_secret_key(pem_text.trim(), passphrase)
-                .map_err(|e| format!("私钥解析失败（请检查文件格式或密钥口令）: {e}"))?;
-            let key_arc = Arc::new(key);
-
-            let candidates: Vec<Option<HashAlg>> = if key_arc.algorithm().is_rsa() {
-                vec![Some(HashAlg::Sha512), Some(HashAlg::Sha256), None]
-            } else {
-                vec![None]
-            };
-
-            for hash_alg in candidates {
-                if handle.is_closed() {
-                    break;
-                }
-                let key_with_alg = PrivateKeyWithHashAlg::new(Arc::clone(&key_arc), hash_alg);
-                match handle
-                    .authenticate_publickey(&profile.username, key_with_alg)
-                    .await
-                {
-                    Ok(result) if result.success() => {
-                        let alg_label = key_arc.algorithm().to_string();
-                        return Ok(format!("publickey ({alg_label})"));
-                    }
-                    Ok(client::AuthResult::Failure {
-                        partial_success: true,
-                        ..
-                    }) => {
-                        return keyboard_auth(handle, profile, session_id, false).await;
-                    }
-                    Ok(_) => continue,
-                    Err(e) => return Err(format!("公钥认证异常: {e}")),
-                }
-            }
-
-            Err("私钥认证被服务器拒绝（请确认公钥已写入 ~/.ssh/authorized_keys）".to_string())
-        }
-    }
-}
-
-#[test]
-fn only_unambiguous_hidden_password_can_use_saved_secret() {
-    let prompt = |label: &str, echo| client::Prompt {
-        prompt: label.into(),
-        echo,
-    };
-    assert!(password_only(&[prompt("Password: ", false)]));
-    assert!(!password_only(&[prompt("Password:", true)]));
-    assert!(!password_only(&[prompt("New password:", false)]));
-    assert!(!password_only(&[prompt("Verification code:", false)]));
-    assert!(!password_only(&[
-        prompt("Password:", false),
-        prompt("OTP:", false)
-    ]));
-}
-
 pub fn test_connection_blocking(
     mut profile: HostProfile,
     timeout_secs: u64,
@@ -1232,7 +1033,7 @@ pub fn start_session(
         None
     };
 
-    let generation = SESSION_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let generation = core().session_generation.fetch_add(1, Ordering::Relaxed);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
     let replaced_old = {
         let mut map = sessions()
@@ -1831,266 +1632,6 @@ fn cleanup_session_for_gen(session_id: &str, generation: u64) -> bool {
     crate::sftp::drop_cached_sftp(session_id);
     crate::monitor::drop_cached_metrics(session_id);
     true
-}
-
-pub fn inspect_private_key(
-    pem_content: &str,
-    file_path: &str,
-    passphrase: &str,
-) -> KeyInspectionResult {
-    let raw = if !file_path.trim().is_empty() {
-        match std::fs::read_to_string(file_path.trim()) {
-            Ok(s) => s,
-            Err(e) => {
-                if !pem_content.trim().is_empty() {
-                    pem_content.to_string()
-                } else {
-                    return KeyInspectionResult {
-                        valid: false,
-                        encrypted: false,
-                        algorithm: None,
-                        fingerprint: None,
-                        message: format!("无法读取密钥文件: {e}"),
-                    };
-                }
-            }
-        }
-    } else {
-        pem_content.to_string()
-    };
-
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return KeyInspectionResult {
-            valid: false,
-            encrypted: false,
-            algorithm: None,
-            fingerprint: None,
-            message: "密钥内容为空".to_string(),
-        };
-    }
-
-    if trimmed.starts_with("ssh-") || trimmed.starts_with("ecdsa-") {
-        return KeyInspectionResult {
-            valid: false,
-            encrypted: false,
-            algorithm: None,
-            fingerprint: None,
-            message: "检测到这是公钥文件 (.pub)，请选择对应的私钥文件".to_string(),
-        };
-    }
-
-    let pass_opt = if passphrase.is_empty() {
-        None
-    } else {
-        Some(passphrase)
-    };
-
-    match decode_secret_key(trimmed, pass_opt) {
-        Ok(key) => {
-            let alg = key.algorithm().to_string();
-            let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-            KeyInspectionResult {
-                valid: true,
-                encrypted: !passphrase.is_empty() || trimmed.contains("ENCRYPTED"),
-                algorithm: Some(alg.clone()),
-                fingerprint: Some(fp.clone()),
-                message: format!("{alg} · {fp}"),
-            }
-        }
-        Err(err) => {
-            let is_encrypted_err = matches!(
-                err,
-                keys::Error::KeyIsEncrypted | keys::Error::SshKey(keys::ssh_key::Error::Encrypted)
-            ) || (passphrase.is_empty() && trimmed.contains("ENCRYPTED"));
-
-            if is_encrypted_err {
-                let msg = if passphrase.is_empty() {
-                    "该私钥受口令保护，请在下方输入口令".to_string()
-                } else {
-                    "私钥口令不正确，请重新输入".to_string()
-                };
-                KeyInspectionResult {
-                    valid: false,
-                    encrypted: true,
-                    algorithm: None,
-                    fingerprint: None,
-                    message: msg,
-                }
-            } else {
-                KeyInspectionResult {
-                    valid: false,
-                    encrypted: false,
-                    algorithm: None,
-                    fingerprint: None,
-                    message: format!("无法识别的私钥格式: {err}"),
-                }
-            }
-        }
-    }
-}
-
-/// Executes a single command over an independent SSH `exec` channel on an
-/// already-connected session, without interfering with the interactive PTY.
-pub fn exec_command_blocking(
-    session_id: &str,
-    command: &str,
-    timeout_secs: u32,
-    max_output_bytes: usize,
-) -> Result<SshExecResult, String> {
-    let sid = session_id.trim().to_string();
-    let cmd = command.to_string();
-    if sid.is_empty() {
-        return Err("会话 ID 不能为空".to_string());
-    }
-    if cmd.trim().is_empty() {
-        return Err("执行命令不能为空".to_string());
-    }
-    let timeout = Duration::from_secs(timeout_secs.clamp(1, 300) as u64);
-    let max_bytes = max_output_bytes.clamp(1024, 1024 * 1024);
-
-    runtime().block_on(async move {
-        let handle = get_session_handle(&sid)?;
-        if handle.is_closed() {
-            return Err("当前 SSH 会话已断开".to_string());
-        }
-
-        let mut channel =
-            tokio::time::timeout(Duration::from_secs(10), handle.channel_open_session())
-                .await
-                .map_err(|_| "打开 SSH exec 通道超时".to_string())?
-                .map_err(|e| format!("打开 SSH exec 通道失败: {e}"))?;
-
-        tokio::time::timeout(Duration::from_secs(10), channel.exec(true, cmd.as_bytes()))
-            .await
-            .map_err(|_| "发送远程执行命令超时".to_string())?
-            .map_err(|e| format!("远程服务器拒绝执行命令: {e}"))?;
-
-        let mut stdout_buf: Vec<u8> = Vec::with_capacity(4096);
-        let mut stderr_buf: Vec<u8> = Vec::with_capacity(1024);
-        let mut exit_code: Option<u32> = None;
-        let mut truncated = false;
-
-        let wait_res = tokio::time::timeout(timeout, async {
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { ref data } => {
-                        let remaining =
-                            max_bytes.saturating_sub(stdout_buf.len() + stderr_buf.len());
-                        if remaining == 0 {
-                            truncated = true;
-                            break;
-                        }
-                        if data.len() > remaining {
-                            stdout_buf.extend_from_slice(&data[..remaining]);
-                            truncated = true;
-                            break;
-                        }
-                        stdout_buf.extend_from_slice(data);
-                    }
-                    ChannelMsg::ExtendedData { ref data, ext } => {
-                        if ext == 1 {
-                            let remaining =
-                                max_bytes.saturating_sub(stdout_buf.len() + stderr_buf.len());
-                            if remaining == 0 {
-                                truncated = true;
-                                break;
-                            }
-                            if data.len() > remaining {
-                                stderr_buf.extend_from_slice(&data[..remaining]);
-                                truncated = true;
-                                break;
-                            }
-                            stderr_buf.extend_from_slice(data);
-                        }
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => {
-                        exit_code = Some(exit_status);
-                    }
-                    ChannelMsg::Close => break,
-                    _ => {}
-                }
-            }
-        })
-        .await;
-
-        let timed_out = wait_res.is_err();
-        if timed_out || truncated {
-            let _ = channel.close().await;
-        }
-
-        Ok(SshExecResult {
-            stdout: String::from_utf8_lossy(&stdout_buf).to_string(),
-            stderr: String::from_utf8_lossy(&stderr_buf).to_string(),
-            exit_code,
-            timed_out,
-            truncated,
-        })
-    })
-}
-
-pub fn discover_local_ssh_keys() -> Vec<DiscoveredSshKey> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(std::path::PathBuf::from);
-    let Some(ssh_dir) = home.map(|h| h.join(".ssh")) else {
-        return Vec::new();
-    };
-    if !ssh_dir.is_dir() {
-        return Vec::new();
-    }
-
-    let Ok(entries) = std::fs::read_dir(&ssh_dir) else {
-        return Vec::new();
-    };
-
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".pub")
-            || lower.starts_with("known_hosts")
-            || lower.starts_with("authorized_keys")
-            || lower.starts_with("config")
-            || lower.ends_with(".bak")
-            || lower.ends_with(".old")
-        {
-            continue;
-        }
-
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.len() == 0 || meta.len() > 65536 {
-            continue;
-        }
-
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let trimmed = content.trim_start();
-        if !trimmed.starts_with("-----BEGIN ") {
-            continue;
-        }
-
-        let probe = inspect_private_key(trimmed, "", "");
-        if probe.valid || probe.encrypted {
-            found.push(DiscoveredSshKey {
-                name: name.to_string(),
-                path: path.to_string_lossy().to_string(),
-                encrypted: probe.encrypted,
-            });
-        }
-    }
-
-    found.sort_by(|a, b| a.name.cmp(&b.name));
-    found
 }
 
 #[cfg(test)]

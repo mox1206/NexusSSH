@@ -95,8 +95,19 @@ fn resolve_endpoints(config: &WebDavConfig) -> Result<WebDavEndpoints, String> {
 
 fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
     ensure_tls_provider();
+    let same_origin_redirects = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.stop();
+        }
+        if let Some(prev) = attempt.previous().last() {
+            if prev.origin() == attempt.url().origin() {
+                return attempt.follow();
+            }
+        }
+        attempt.stop()
+    });
     Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(same_origin_redirects)
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 60)))
         .user_agent("NexusSSH-WebDAV/0.1")
         .build()

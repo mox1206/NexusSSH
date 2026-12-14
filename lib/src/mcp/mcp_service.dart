@@ -3,29 +3,63 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:nexus_ssh/src/mcp/mcp_approval_notifier.dart';
 import 'package:nexus_ssh/src/mcp/mcp_gateway.dart';
 import 'package:nexus_ssh/src/mcp/mcp_models.dart';
 import 'package:nexus_ssh/src/mcp/mcp_protocol.dart';
 import 'package:nexus_ssh/src/mcp/mcp_server.dart';
-
+import 'package:nexus_ssh/src/rust/ssh_bridge.dart';
 import 'package:nexus_ssh/src/security/device_secrets.dart';
+
+class McpSharedHostView {
+  const McpSharedHostView({
+    required this.host,
+    required this.grant,
+    required this.targetChanged,
+    this.onlineSessionId,
+    this.grantStatusText = '',
+  });
+
+  final McpHostSummary host;
+  final McpHostGrant grant;
+  final bool targetChanged;
+  final String? onlineSessionId;
+  final String grantStatusText;
+
+  bool get isOnline => onlineSessionId != null;
+}
 
 class _ClientAccess {
   _ClientAccess(this.token);
   final String token;
+
+  /// Memory-only temporary session shares (e.g. approved ad-hoc connections).
   final shares = <String, ({int revision, String? root})>{};
+
+  /// Persistent host-level whitelist bound to `targetHash` (stored encrypted).
+  final hostGrants = <String, McpHostGrant>{};
+
+  /// Persistent toggle: when true, client can open & access local terminals directly.
   bool local = false;
+
+  /// Persistent toggle: when true, client can list non-whitelisted hosts and request
+  /// temporary connection approval (memory-only, never persisted to whitelist).
   bool hosts = false;
 
-  bool sharesSession(McpSessionSummary? session) =>
+  bool sharesTempSession(McpSessionSummary? session) =>
       session != null &&
       session.phase == 'connected' &&
       shares[session.id]?.revision == session.connectionRevision;
 
+  void resetTemporary() {
+    shares.clear();
+  }
+
   void reset() {
     shares.clear();
+    hostGrants.clear();
     local = hosts = false;
   }
 }
@@ -57,8 +91,12 @@ class McpService extends ChangeNotifier {
     McpApprovalNotifier? approvalNotifier,
     Duration? approvalTimeout,
     this.serverVersion = '1.0.0',
+    String Function(String plaintext)? sealBlob,
+    String Function(String ciphertext)? openBlob,
   }) : _approvalNotifier = approvalNotifier ?? const NoopMcpApprovalNotifier(),
-       _approvalTimeoutOverride = approvalTimeout {
+       _approvalTimeoutOverride = approvalTimeout,
+       _sealBlob = sealBlob ?? RustSshBackend.sealVaultBlob,
+       _openBlob = openBlob ?? RustSshBackend.openVaultBlob {
     _protocol = McpProtocolHandler(
       onToolCall: _executeToolSafely,
       serverName: 'nexus-ssh',
@@ -75,6 +113,8 @@ class McpService extends ChangeNotifier {
   final McpApprovalNotifier _approvalNotifier;
   final Duration? _approvalTimeoutOverride;
   final String serverVersion;
+  final String Function(String plaintext) _sealBlob;
+  final String Function(String ciphertext) _openBlob;
 
   late final McpProtocolHandler _protocol;
   late final McpHttpServer _httpServer;
@@ -115,6 +155,163 @@ class McpService extends ChangeNotifier {
     _selected.local = local ?? _selected.local;
     _selected.hosts = hosts ?? _selected.hosts;
     _invalidate();
+    _saveAcl();
+    _safeNotify();
+  }
+
+  static String computeHostTargetHash(McpHostSummary host) {
+    final canonical =
+        'nexus-mcp-host-v1|${host.host.trim().toLowerCase()}|${host.port}|${host.username.trim()}';
+    return sha256.convert(utf8.encode(canonical)).toString();
+  }
+
+  static final RegExp _sha256HexRe = RegExp(r'^[0-9a-f]{64}$');
+
+  McpHostSummary? _findHost(String hostId) =>
+      gateway.listHosts().where((h) => h.id == hostId).firstOrNull;
+
+  bool _hasValidHostGrant(_ClientAccess access, String hostId) {
+    final grant = access.hostGrants[hostId];
+    if (grant == null) return false;
+    final host = _findHost(hostId);
+    if (host == null) return false;
+    return computeHostTargetHash(host) == grant.targetHash;
+  }
+
+  bool _canAccessSession(_ClientAccess access, McpSessionSummary? session) {
+    if (session == null || session.phase != 'connected') return false;
+    if (access.sharesTempSession(session)) return true;
+    if (session.isLocal) return access.local;
+    final hostId = session.hostId;
+    if (hostId != null && hostId.isNotEmpty) {
+      return _hasValidHostGrant(access, hostId);
+    }
+    return false;
+  }
+
+  String? _resolvedSftpRoot(_ClientAccess access, McpSessionSummary? session) {
+    if (session == null || session.phase != 'connected' || session.isLocal) {
+      return null;
+    }
+    if (access.sharesTempSession(session)) {
+      final tempRoot = access.shares[session.id]?.root;
+      if (tempRoot != null && tempRoot.isNotEmpty) return tempRoot;
+    }
+    final hostId = session.hostId;
+    if (hostId != null &&
+        hostId.isNotEmpty &&
+        _hasValidHostGrant(access, hostId)) {
+      return access.hostGrants[hostId]?.sftpRoot;
+    }
+    return null;
+  }
+
+  List<McpHostSummary> get savedHosts => gateway.listHosts();
+
+  List<McpSharedHostView> get sharedHosts {
+    final allHosts = {for (final h in gateway.listHosts()) h.id: h};
+    final sessions = availableSessions;
+    final result = <McpSharedHostView>[];
+    for (final grant in _selected.hostGrants.values) {
+      final host = allHosts[grant.hostId];
+      if (host == null) continue;
+      final targetChanged = computeHostTargetHash(host) != grant.targetHash;
+      final online = targetChanged
+          ? null
+          : sessions
+                .where((s) => !s.isLocal && s.hostId == host.id)
+                .firstOrNull;
+      result.add(
+        McpSharedHostView(
+          host: host,
+          grant: grant,
+          targetChanged: targetChanged,
+          onlineSessionId: online?.id,
+          grantStatusText: online != null ? grantStatus(online.id) : '',
+        ),
+      );
+    }
+    return result;
+  }
+
+  int get sharedHostCount => sharedHosts.where((h) => !h.targetChanged).length;
+
+  List<McpSessionSummary> get tempSharedSessions => availableSessions
+      .where(
+        (s) =>
+            _selected.sharesTempSession(s) &&
+            !(s.isLocal && _selected.local) &&
+            !(s.hostId != null && _hasValidHostGrant(_selected, s.hostId!)),
+      )
+      .toList(growable: false);
+
+  void setSharedHosts(Set<String> hostIds) {
+    if (gateway.isAppLocked) return;
+    final allHosts = {for (final h in gateway.listHosts()) h.id: h};
+    final next = <String, McpHostGrant>{};
+    for (final id in hostIds) {
+      final existing = _selected.hostGrants[id];
+      final host = allHosts[id];
+      if (host == null) continue;
+      if (existing != null) {
+        next[id] = existing;
+      } else {
+        next[id] = McpHostGrant(
+          hostId: id,
+          targetHash: computeHostTargetHash(host),
+        );
+      }
+    }
+    _selected.hostGrants
+      ..clear()
+      ..addAll(next);
+    _invalidate();
+    _saveAcl();
+    _safeNotify();
+  }
+
+  void removeHostGrant(String hostId) {
+    if (gateway.isAppLocked) return;
+    if (_selected.hostGrants.remove(hostId) == null) return;
+    _invalidate();
+    _saveAcl();
+    _safeNotify();
+  }
+
+  void setHostSftpRoot(String hostId, String? sftpRoot) {
+    if (gateway.isAppLocked) return;
+    final existing = _selected.hostGrants[hostId];
+    if (existing == null) return;
+    final trimmed = sftpRoot?.trim();
+    if (trimmed != null && trimmed.isNotEmpty && !validPath(trimmed)) {
+      throw ArgumentError('请选择绝对目录路径');
+    }
+    _selected.hostGrants[hostId] = existing.copyWith(
+      sftpRoot: trimmed,
+      clearSftpRoot: trimmed == null || trimmed.isEmpty,
+    );
+    _invalidate();
+    _saveAcl();
+    _safeNotify();
+  }
+
+  void reauthorizeHostGrant(String hostId) {
+    if (gateway.isAppLocked) return;
+    final existing = _selected.hostGrants[hostId];
+    final host = _findHost(hostId);
+    if (existing == null || host == null) return;
+    _selected.hostGrants[hostId] = existing.copyWith(
+      targetHash: computeHostTargetHash(host),
+    );
+    _invalidate();
+    _saveAcl();
+    _safeNotify();
+  }
+
+  void revokeTempSessions() {
+    if (_selected.shares.isEmpty) return;
+    _selected.shares.clear();
+    _invalidate();
     _safeNotify();
   }
 
@@ -128,7 +325,7 @@ class McpService extends ChangeNotifier {
   int get sharedTerminalCount => availableSessions
       .where(
         (session) =>
-            _clients.values.any((access) => access.sharesSession(session)),
+            _clients.values.any((access) => _canAccessSession(access, session)),
       )
       .length;
   int get activeGrantCount =>
@@ -152,13 +349,13 @@ class McpService extends ChangeNotifier {
 
   Iterable<McpSessionSummary> _visibleSessions(_McpCall call) =>
       availableSessions.where(
-        (s) => !s.sensitive && call.access.sharesSession(s),
+        (s) => !s.sensitive && _canAccessSession(call.access, s),
       );
   bool isShared(String sid) =>
-      _selected.sharesSession(gateway.findSession(sid));
+      _canAccessSession(_selected, gateway.findSession(sid));
 
   String? sharedRoot(String sid) =>
-      isShared(sid) ? _selected.shares[sid]?.root : null;
+      _resolvedSftpRoot(_selected, gateway.findSession(sid));
 
   static bool validPath(String path) =>
       path == '/' ||
@@ -197,13 +394,21 @@ class McpService extends ChangeNotifier {
     _safeNotify();
   }
 
-  void _invalidate({String? sid, bool dropShares = false}) {
+  void _invalidate({
+    String? sid,
+    bool dropShares = false,
+    bool dropPersistent = false,
+  }) {
     _epoch++;
     _grants.removeWhere((key, _) => sid == null || key.sid == sid);
     if (_grants.isEmpty) _expiryTimer?.cancel();
-    if (dropShares) {
+    if (dropPersistent) {
       for (final access in _clients.values) {
         access.reset();
+      }
+    } else if (dropShares) {
+      for (final access in _clients.values) {
+        access.resetTemporary();
       }
     }
     _rejectAllPendingApprovals();
@@ -211,9 +416,7 @@ class McpService extends ChangeNotifier {
 
   void onWorkspaceChanged() {
     if (gateway.isAppLocked) {
-      if (_clients.values.any(
-            (a) => a.local || a.hosts || a.shares.isNotEmpty,
-          ) ||
+      if (_clients.values.any((a) => a.shares.isNotEmpty) ||
           _pendingApprovals.isNotEmpty ||
           _grants.isNotEmpty) {
         _invalidate(dropShares: true);
@@ -224,23 +427,38 @@ class McpService extends ChangeNotifier {
     final stale = <String>{};
     for (final access in _clients.values) {
       access.shares.removeWhere((sid, _) {
-        if (access.sharesSession(gateway.findSession(sid))) return false;
+        if (access.sharesTempSession(gateway.findSession(sid))) return false;
         stale.add(sid);
         return true;
       });
     }
+    // Prune deleted hosts from persistent grants when host list is available.
+    final hostIds = gateway.listHosts().map((h) => h.id).toSet();
+    var prunedGrants = false;
+    if (hostIds.isNotEmpty) {
+      for (final access in _clients.values) {
+        final before = access.hostGrants.length;
+        access.hostGrants.removeWhere((hostId, _) => !hostIds.contains(hostId));
+        if (access.hostGrants.length != before) prunedGrants = true;
+      }
+    }
     for (final sid in stale) {
       _invalidate(sid: sid);
     }
-    if (stale.isNotEmpty) _safeNotify();
+    if (prunedGrants) {
+      _invalidate();
+      _saveAcl();
+    }
+    if (stale.isNotEmpty || prunedGrants) _safeNotify();
   }
 
   bool _trusted(String? client, String sid) =>
       client != null &&
-      (_clients[_httpServer.sessionOwner(client)]?.sharesSession(
+      (_clients[_httpServer.sessionOwner(client)] != null &&
+          _canAccessSession(
+            _clients[_httpServer.sessionOwner(client)]!,
             gateway.findSession(sid),
-          ) ??
-          false) &&
+          )) &&
       (_grants[(client: client, sid: sid)]?.isAfter(DateTime.now()) ?? false);
 
   void _expireGrants() {
@@ -282,6 +500,11 @@ class McpService extends ChangeNotifier {
     return File('$_dataDir${Platform.pathSeparator}mcp_config_v1.json');
   }
 
+  File? get _aclFile {
+    if (_dataDir.trim().isEmpty) return null;
+    return File('$_dataDir${Platform.pathSeparator}mcp_acl_v1.enc');
+  }
+
   /// Safe initialization entry point: never throws to callers.
   Future<void> initialize(String dataDir) async {
     try {
@@ -312,6 +535,7 @@ class McpService extends ChangeNotifier {
         ..addAll(
           tokens.map((name, token) => MapEntry(name, _ClientAccess(token))),
         );
+      _loadAcl();
       _selectedName = defaultClient;
       if (_config.enabled) {
         await start();
@@ -486,7 +710,11 @@ class McpService extends ChangeNotifier {
     _saving = true;
     if (_clients.containsKey(name)) {
       _revoking = name;
-      _clients[name]!.reset();
+      if (next == null) {
+        _clients[name]!.reset();
+      } else {
+        _clients[name]!.resetTemporary();
+      }
       _grants.removeWhere(
         (key, _) => _httpServer.sessionOwner(key.client) == name,
       );
@@ -506,9 +734,18 @@ class McpService extends ChangeNotifier {
       if (next == null) {
         _clients.remove(name);
         _selectedName = defaultClient;
+        _saveAcl();
       } else {
-        _clients[name] = _ClientAccess(next);
+        final previous = _clients[name];
+        final created = _ClientAccess(next);
+        if (previous != null) {
+          created.hostGrants.addAll(previous.hostGrants);
+          created.local = previous.local;
+          created.hosts = previous.hosts;
+        }
+        _clients[name] = created;
         _selectedName = name;
+        _saveAcl();
       }
       return true;
     } catch (_) {
@@ -554,7 +791,8 @@ class McpService extends ChangeNotifier {
   }
 
   void emergencyRevokeAll({bool stopServer = false}) {
-    _invalidate(dropShares: true);
+    _invalidate(dropShares: true, dropPersistent: !stopServer);
+    if (!stopServer) _saveAcl();
     _safeNotify();
     if (stopServer) {
       unawaited(setEnabled(false));
@@ -701,7 +939,8 @@ class McpService extends ChangeNotifier {
   }
 
   String _sharedPath(_McpCall call, String raw) {
-    final root = call.access.shares[call.sid]?.root;
+    final session = call.sid != null ? gateway.findSession(call.sid!) : null;
+    final root = _resolvedSftpRoot(call.access, session);
     if (root == null) throw StateError('请先在 MCP 设置中授权 SFTP 目录');
     final path = raw.isEmpty ? root : raw;
     if (!validPath(path) ||
@@ -718,7 +957,9 @@ class McpService extends ChangeNotifier {
     bool createParents,
   ) async {
     final sid = call.sid!;
-    var parent = call.access.shares[sid]!.root!;
+    final root = _resolvedSftpRoot(call.access, gateway.findSession(sid));
+    if (root == null) throw StateError('请先在 MCP 设置中授权 SFTP 目录');
+    var parent = root;
     if (path == parent) throw StateError('不能覆盖共享目录');
     final parts = path
         .substring(parent == '/' ? 1 : parent.length + 1)
@@ -977,7 +1218,12 @@ class McpService extends ChangeNotifier {
             .toSet();
         final hosts = gateway
             .listHosts()
-            .where((h) => call.access.hosts || allowedHosts.contains(h.id))
+            .where(
+              (h) =>
+                  call.access.hosts ||
+                  _hasValidHostGrant(call.access, h.id) ||
+                  allowedHosts.contains(h.id),
+            )
             .map((h) => h.toJson())
             .toList(growable: false);
         return (
@@ -987,7 +1233,6 @@ class McpService extends ChangeNotifier {
         );
 
       case 'connect_host':
-        if (!call.access.hosts) throw StateError('请先在设置中允许查询和连接已保存主机');
         final hostId = _requireString(args, 'host_id');
         final waitTimeout = (_optInt(args, 'wait_timeout_secs') ?? 15).clamp(
           2,
@@ -997,26 +1242,33 @@ class McpService extends ChangeNotifier {
             .listHosts()
             .where((h) => h.id == hostId || h.name == hostId)
             .firstOrNull;
+        final isWhitelisted =
+            host != null && _hasValidHostGrant(call.access, host.id);
+        if (!isWhitelisted && !call.access.hosts) {
+          throw StateError('该主机未加入共享列表，且未开启临时连接申请权限');
+        }
         final hostDesc = host != null
             ? '${host.name} (${host.username}@${host.host}:${host.port})'
             : hostId;
-        final denial = await _authorizeWrite(
-          call: call,
-          toolName: toolName,
-          sessionId: null,
-          title: '允许连接已保存主机？',
-          summary: '建立 SSH 连接: $hostDesc',
-          detail: hostDesc,
-          risk: McpRiskAssessment.safe,
-        );
-        if (denial != null) {
-          return (
-            McpToolResult.error(denial),
-            '已拒绝连接主机: $hostDesc',
-            '目标主机: $hostDesc',
+        if (!isWhitelisted) {
+          final denial = await _authorizeWrite(
+            call: call,
+            toolName: toolName,
+            sessionId: null,
+            title: '允许临时连接未授权主机？',
+            summary: '临时建立 SSH 连接: $hostDesc（仅本次会话有效，不加入白名单）',
+            detail: hostDesc,
+            risk: McpRiskAssessment.safe,
           );
+          if (denial != null) {
+            return (
+              McpToolResult.error(denial),
+              '已拒绝临时连接主机: $hostDesc',
+              '目标主机: $hostDesc',
+            );
+          }
+          _requireAccess(call);
         }
-        _requireAccess(call);
         if (host == null ||
             !gateway.listHosts().any(
               (h) =>
@@ -1031,6 +1283,13 @@ class McpService extends ChangeNotifier {
           host.id,
           waitTimeoutSecs: waitTimeout,
         );
+        if (!isWhitelisted && session.phase == 'connected') {
+          call.access.shares[session.id] = (
+            revision: session.connectionRevision,
+            root: null,
+          );
+          _safeNotify();
+        }
         return (
           McpToolResult.ok(
             session.toJson(
@@ -1042,7 +1301,7 @@ class McpService extends ChangeNotifier {
         );
 
       case 'list_local_shells':
-        if (!call.access.local) throw StateError('本地终端请求已禁用');
+        if (!call.access.local) throw StateError('本地终端访问已禁用');
         final shells = gateway
             .listLocalShells()
             .map(
@@ -1061,29 +1320,13 @@ class McpService extends ChangeNotifier {
         );
 
       case 'open_local_terminal':
-        if (!call.access.local) throw StateError('请先在设置中开启本地终端请求');
+        if (!call.access.local) throw StateError('请先在 MCP 设置中开启「允许访问本地终端」');
         final shellId = _optString(args, 'shell_id');
         final cwd = _optString(args, 'cwd') ?? '';
         final label = (shellId != null && shellId.isNotEmpty)
             ? shellId
             : '默认本地终端';
         final localDetail = 'Shell: $label\n目录: ${cwd.isEmpty ? "默认" : cwd}';
-        final denial = await _authorizeWrite(
-          call: call,
-          toolName: toolName,
-          sessionId: null,
-          title: '允许打开本地终端？',
-          summary: '启动本地终端: $label${cwd.isNotEmpty ? " ($cwd)" : ""}',
-          detail: localDetail,
-          risk: McpRiskAssessment.safe,
-        );
-        if (denial != null) {
-          return (
-            McpToolResult.error(denial),
-            '已拒绝打开本地终端: $label',
-            localDetail,
-          );
-        }
         _requireAccess(call);
         final session = await gateway.openLocalTerminal(
           shellId: shellId,
@@ -1228,7 +1471,7 @@ class McpService extends ChangeNotifier {
     }
     if (call.sid case final sid?) {
       final session = gateway.findSession(sid);
-      if (!call.access.sharesSession(session) || session!.sensitive) {
+      if (!_canAccessSession(call.access, session) || session!.sensitive) {
         throw StateError('此连接未共享或正在验证身份');
       }
     }
@@ -1538,6 +1781,83 @@ class McpService extends ChangeNotifier {
       }
     }
     unawaited(_approvalNotifier.syncPendingCount(0));
+  }
+
+  void _loadAcl() {
+    final file = _aclFile;
+    if (file == null || !file.existsSync()) return;
+    try {
+      final cipher = file.readAsStringSync().trim();
+      if (cipher.isEmpty) return;
+      final plain = _openBlob(cipher);
+      final decoded = jsonDecode(plain);
+      if (decoded is! Map<String, dynamic>) return;
+      final rawClients = decoded['clients'];
+      if (rawClients is! Map) return;
+      for (final entry in rawClients.entries) {
+        final name = entry.key;
+        final value = entry.value;
+        if (name is! String || value is! Map) continue;
+        final access = _clients[name];
+        if (access == null) continue;
+        access.local = value['allow_local'] == true;
+        access.hosts = value['allow_hosts'] == true;
+        access.hostGrants.clear();
+        final rawGrants = value['host_grants'];
+        if (rawGrants is List) {
+          for (final item in rawGrants) {
+            if (item is! Map) continue;
+            final grant = McpHostGrant.fromJson(
+              Map<String, dynamic>.from(item),
+            );
+            if (grant.hostId.isEmpty ||
+                !_sha256HexRe.hasMatch(grant.targetHash)) {
+              continue;
+            }
+            final root = grant.sftpRoot;
+            if (root != null && !validPath(root)) continue;
+            access.hostGrants[grant.hostId] = grant;
+          }
+        }
+      }
+    } catch (_) {
+      // Tampered or unreadable encrypted ACL safely falls back to empty scope.
+      for (final access in _clients.values) {
+        access.hostGrants.clear();
+        access.local = false;
+        access.hosts = false;
+      }
+    }
+  }
+
+  void _saveAcl() {
+    final file = _aclFile;
+    if (file == null) return;
+    try {
+      if (!file.parent.existsSync()) {
+        file.parent.createSync(recursive: true);
+      }
+      final payload = {
+        'version': 1,
+        'clients': {
+          for (final entry in _clients.entries)
+            entry.key: {
+              'allow_local': entry.value.local,
+              'allow_hosts': entry.value.hosts,
+              'host_grants': [
+                for (final grant in entry.value.hostGrants.values)
+                  grant.toJson(),
+              ],
+            },
+        },
+      };
+      final sealed = _sealBlob(jsonEncode(payload));
+      final temp = File('${file.path}.tmp');
+      temp.writeAsStringSync(sealed, flush: true);
+      temp.renameSync(file.path);
+    } catch (_) {
+      // Never crash host app on ACL persistence failure.
+    }
   }
 
   void _loadConfig() {

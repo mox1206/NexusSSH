@@ -1,7 +1,31 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+
+bool _isLocalOrPrivateHttpHost(String host) {
+  final cleaned = host.trim().toLowerCase();
+  if (cleaned == 'localhost') return true;
+  final ip = InternetAddress.tryParse(cleaned);
+  if (ip == null) return false;
+  if (ip.isLoopback || ip.isLinkLocal) return true;
+  final raw = ip.rawAddress;
+  if (ip.type == InternetAddressType.IPv4 && raw.length == 4) {
+    final a = raw[0];
+    final b = raw[1];
+    if (a == 10) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    if (a == 192 && b == 168) return true;
+    if (a == 100 && (b & 0xC0) == 0x40) return true; // CGNAT / Tailscale
+    return false;
+  }
+  if (ip.type == InternetAddressType.IPv6 && raw.length == 16) {
+    return (raw[0] & 0xFE) == 0xFC; // ULA fc00::/7
+  }
+  return false;
+}
 
 class WebDavSyncDialog extends StatefulWidget {
   const WebDavSyncDialog({
@@ -358,8 +382,8 @@ class _WebDavSyncDialogState extends State<WebDavSyncDialog> {
                             uri.host.isEmpty ||
                             (uri.scheme != 'https' &&
                                 !(uri.scheme == 'http' &&
-                                    ['127.0.0.1', '::1'].contains(uri.host)))) {
-                          return '请使用 HTTPS，仅本机回环地址允许 HTTP';
+                                    _isLocalOrPrivateHttpHost(uri.host)))) {
+                          return '请使用 HTTPS，仅本机或局域网/Tailnet IP 允许 HTTP';
                         }
                         return null;
                       },

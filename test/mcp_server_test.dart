@@ -98,8 +98,8 @@ class _FakeMcpGateway implements McpTerminalGateway {
     ),
   ];
 
-  final List<McpHostSummary> hosts = const [
-    McpHostSummary(
+  final List<McpHostSummary> hosts = [
+    const McpHostSummary(
       id: 'host-1',
       name: 'Demo Node',
       host: '10.0.0.10',
@@ -402,7 +402,8 @@ void main() {
             as int;
       }
 
-      expect(await visibleCount(first), 1);
+      // First client has sess-ssh-1 shared + allowLocal enabled (local-1), second has neither.
+      expect(await visibleCount(first), 2);
       expect(await visibleCount(second), 0);
       expect(
         (await _rawPost(
@@ -1151,13 +1152,22 @@ void main() {
         );
 
         expect(find.text('本地 MCP 服务'), findsOneWidget);
-        expect(find.text('审批提醒设置'), findsOneWidget);
-        expect(find.text('客户端接入配置'), findsOneWidget);
+        expect(find.text('客户端与共享'), findsOneWidget);
+        expect(find.text('安全与提醒'), findsOneWidget);
+        expect(find.text('审计日志'), findsOneWidget);
 
-        // Expand notification settings and toggle auto-focus window
-        await tester.ensureVisible(find.text('审批提醒设置'));
-        await tester.tap(find.text('审批提醒设置'));
+        // Expand inline client integration config on the default Clients tab
+        await tester.ensureVisible(find.text('接入配置'));
+        await tester.tap(find.text('接入配置'));
         await tester.pumpAndSettle();
+        expect(find.text('Antigravity'), findsOneWidget);
+        expect(find.text('Claude Code CLI'), findsOneWidget);
+
+        // Switch to Security & Notifications tab and toggle auto-focus window
+        await tester.ensureVisible(find.text('安全与提醒'));
+        await tester.tap(find.text('安全与提醒'));
+        await tester.pumpAndSettle();
+        expect(find.text('审批提醒设置'), findsOneWidget);
         expect(find.text('温和提醒（默认）'), findsOneWidget);
         expect(find.text('强提醒（自动弹窗）'), findsOneWidget);
         expect(service.config.notification.autoFocusWindow, isFalse);
@@ -1167,16 +1177,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(service.config.notification.autoFocusWindow, isTrue);
 
-        // Expand client config section
-        await tester.ensureVisible(find.text('客户端接入配置'));
-        await tester.tap(find.text('客户端接入配置'));
-        await tester.pumpAndSettle();
-        expect(find.text('Antigravity'), findsOneWidget);
-        expect(find.text('Claude Code CLI'), findsOneWidget);
-
-        // Expand a sanitized audit record.
-        await tester.ensureVisible(find.text('调用审计日志'));
-        await tester.tap(find.text('调用审计日志'));
+        // Switch to Audit Log tab and expand a sanitized audit record.
+        await tester.ensureVisible(find.text('审计日志'));
+        await tester.tap(find.text('审计日志'));
         await tester.pumpAndSettle();
         expect(find.text('exec_command'), findsOneWidget);
         // Full command is not visible until expanded
@@ -1458,6 +1461,114 @@ void main() {
         final result = await pendingCall;
         expect(result.isError, isFalse);
         expect(gateway.writtenPayloads, equals(['\x05\x15', 'ls -la\r']));
+      },
+    );
+
+    test(
+      'persistent encrypted host ACL suspends on target hash change, allows whitelisted connect and direct local open',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('nexus_mcp_acl_');
+        addTearDown(() => dir.delete(recursive: true));
+        final gateway = _FakeMcpGateway();
+        String mockSeal(String plain) => 'ENC:${base64Encode(utf8.encode(plain))}';
+        String mockOpen(String cipher) {
+          if (!cipher.startsWith('ENC:')) throw const FormatException('tampered');
+          return utf8.decode(base64Decode(cipher.substring(4)));
+        }
+
+        final service = McpService(
+          gateway: gateway,
+          sealBlob: mockSeal,
+          openBlob: mockOpen,
+          approvalTimeout: const Duration(seconds: 5),
+        );
+        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        final freePort = probe.port;
+        await probe.close();
+        await service.initialize(dir.path);
+        await service.updatePort(freePort);
+        await service.setEnabled(true);
+
+        // Configure persistent host whitelist + SFTP root + direct local access
+        service.setSharedHosts({'host-1'});
+        service.setHostSftpRoot('host-1', '/app');
+        service.setDiscovery(local: true, hosts: false);
+
+        // Encrypted file exists and does not contain plaintext host/path
+        final aclFile = File('${dir.path}${Platform.pathSeparator}mcp_acl_v1.enc');
+        expect(aclFile.existsSync(), isTrue);
+        final rawCipher = aclFile.readAsStringSync();
+        expect(rawCipher.startsWith('ENC:'), isTrue);
+        expect(rawCipher.contains('10.0.0.10'), isFalse);
+        expect(rawCipher.contains('/app'), isFalse);
+
+        // Whitelisted connect_host and local open proceed without approval popup
+        final connectRes = await service.callToolForTesting('connect_host', {
+          'host_id': 'host-1',
+        });
+        expect(connectRes.isError, isFalse);
+        expect(service.nextApproval, isNull);
+
+        final localRes = await service.callToolForTesting('open_local_terminal', {});
+        expect(localRes.isError, isFalse);
+        expect(service.nextApproval, isNull);
+
+        // Reload in a fresh McpService instance -> persistent ACL survives restart
+        service.dispose();
+        final reloaded = McpService(
+          gateway: gateway,
+          sealBlob: mockSeal,
+          openBlob: mockOpen,
+          approvalTimeout: const Duration(seconds: 5),
+        );
+        addTearDown(reloaded.dispose);
+        await reloaded.initialize(dir.path);
+        expect(reloaded.sharedHostCount, equals(1));
+        expect(reloaded.allowLocal, isTrue);
+        expect(reloaded.sharedHosts.first.grant.sftpRoot, equals('/app'));
+
+        // Mutating host IP changes targetHash -> immediately suspends access
+        gateway.hosts[0] = const McpHostSummary(
+          id: 'host-1',
+          name: 'Demo Node',
+          host: '10.0.0.99',
+          port: 22,
+          username: 'demo',
+          group: 'Lab',
+          authMethod: 'password',
+          usesProxyJump: false,
+        );
+        expect(reloaded.sharedHosts.first.targetChanged, isTrue);
+        expect(reloaded.sharedHostCount, equals(0));
+        expect(
+          (await reloaded.callToolForTesting('read_terminal', {
+            'session_id': 'sess-ssh-1',
+          })).isError,
+          isTrue,
+        );
+
+        // Reauthorizing restores access and preserves SFTP root
+        reloaded.reauthorizeHostGrant('host-1');
+        expect(reloaded.sharedHosts.first.targetChanged, isFalse);
+        expect(reloaded.sharedHosts.first.grant.sftpRoot, equals('/app'));
+        expect(
+          (await reloaded.callToolForTesting('read_terminal', {
+            'session_id': 'sess-ssh-1',
+          })).isError,
+          isFalse,
+        );
+
+        // Tampered encrypted file safely falls back to empty ACL
+        aclFile.writeAsStringSync('CORRUPTED_DATA');
+        final tampered = McpService(
+          gateway: gateway,
+          sealBlob: mockSeal,
+          openBlob: mockOpen,
+        );
+        addTearDown(tampered.dispose);
+        await tampered.initialize(dir.path);
+        expect(tampered.sharedHosts, isEmpty);
+        expect(tampered.allowLocal, isFalse);
       },
     );
   });

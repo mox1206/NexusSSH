@@ -411,7 +411,7 @@ pub fn upload_file_blocking(
         let staged_cleanup = target_writer.staged_path.clone();
         let result = async {
             stream_transfer(&mut source, &mut target_writer.file, &mut progress).await?;
-            finish_remote_write(&sftp, remote_path, target_writer).await
+            finish_remote_write(&sftp, remote_path, target_writer, false).await
         }
         .await;
         if result.is_err() {
@@ -426,6 +426,7 @@ pub fn upload_file_blocking(
 struct RemoteWriteTarget {
     staged_path: String,
     existing_mode: Option<u32>,
+    target_existed: bool,
     file: RemoteFile,
 }
 
@@ -458,16 +459,19 @@ async fn open_remote_write_target(
     sftp: &SftpSession,
     target: &str,
 ) -> Result<RemoteWriteTarget, String> {
-    let existing_mode = match sftp.symlink_metadata(target).await {
-        Ok(meta) if meta.file_type() == FileType::File => meta.permissions,
+    let (existing_mode, target_existed) = match sftp.symlink_metadata(target).await {
+        Ok(meta) if meta.file_type() == FileType::File => (meta.permissions, true),
         Ok(_) => return Err("只允许覆盖普通文件，不能覆盖目录、链接或未知文件类型".into()),
-        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => None,
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            (None, false)
+        }
         Err(e) => return Err(format!("无法安全确认上传目标，保留原件: {e}")),
     };
     let (staged_path, file) = stage_remote_file(sftp, target, existing_mode).await?;
     Ok(RemoteWriteTarget {
         staged_path,
         existing_mode,
+        target_existed,
         file,
     })
 }
@@ -476,10 +480,12 @@ async fn finish_remote_write(
     sftp: &SftpSession,
     target: &str,
     writer: RemoteWriteTarget,
+    strict_atomic: bool,
 ) -> Result<(), String> {
     let RemoteWriteTarget {
         staged_path,
         existing_mode,
+        target_existed,
         mut file,
     } = writer;
     file.flush()
@@ -491,13 +497,17 @@ async fn finish_remote_write(
     if let Some(mode) = existing_mode {
         let mut attrs = FileAttributes::empty();
         attrs.permissions = Some(mode & 0o777);
-        if sftp.set_metadata(&staged_path, attrs).await.is_err() {
-            let actual = sftp
-                .symlink_metadata(&staged_path)
-                .await
-                .map_err(|e| e.to_string())?;
-            if actual.permissions.map(|p| p & 0o777) != Some(mode & 0o777) {
-                return Err("无法保留原文件权限，取消覆盖".into());
+        if sftp.set_metadata(&staged_path, attrs).await.is_err() && strict_atomic {
+            // Only abort strict writes if the server reports POSIX permissions
+            // that are strictly more permissive than the original file (e.g. 0600 -> 0644).
+            // Windows OpenSSH / SMB / FAT / S3FS may reject chmod or omit POSIX mode bits.
+            if let Ok(actual) = sftp.symlink_metadata(&staged_path).await {
+                if let Some(actual_mode) = actual.permissions {
+                    let widened = ((actual_mode & 0o077) & !(mode & 0o077)) != 0;
+                    if widened {
+                        return Err("无法保留原文件权限（权限被放宽），取消覆盖".into());
+                    }
+                }
             }
         }
     }
@@ -508,11 +518,21 @@ async fn finish_remote_write(
     {
         return Ok(());
     }
-    // Some SFTP v3 servers implement replacement in RENAME. Never unlink or
-    // truncate the destination when that operation is refused or ambiguous.
+    // Some SFTP v3 servers implement replacement in RENAME.
+    if sftp.rename(&staged_path, target).await.is_ok() {
+        return Ok(());
+    }
+    if strict_atomic || !target_existed {
+        return Err("服务器无法安全替换远端文件，请另存为新文件".into());
+    }
+    // Interactive user upload fallback for SFTP v3 servers (e.g. Windows OpenSSH / NAS)
+    // that lack `posix-rename@openssh.com` and refuse RENAME over an existing file.
+    sftp.remove_file(target)
+        .await
+        .map_err(|e| format!("替换远端文件失败（移除旧文件失败）: {e}"))?;
     sftp.rename(&staged_path, target)
         .await
-        .map_err(|e| format!("服务器无法安全替换远端文件，请另存为新文件: {e}"))
+        .map_err(|e| format!("保存远端文件失败: {e}"))
 }
 
 pub fn read_file_text_blocking(
@@ -678,7 +698,7 @@ async fn write_file_text_inner(
             .write_all(bytes)
             .await
             .map_err(|e| format!("写入远端文件失败: {e}"))?;
-        finish_remote_write(&sftp, target, target_writer).await
+        finish_remote_write(&sftp, target, target_writer, true).await
     }
     .await;
     if result.is_err() {

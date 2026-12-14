@@ -254,6 +254,30 @@ impl Default for WebDavConfig {
     }
 }
 
+fn is_local_or_private_http_host(url: &reqwest::Url) -> bool {
+    let Some(raw) = url.host_str() else {
+        return false;
+    };
+    if raw.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let stripped = raw.trim_start_matches('[').trim_end_matches(']');
+    match stripped.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            let octets = ip.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000;
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || is_cgnat
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let seg0 = ip.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            ip.is_loopback() || is_ula || is_link_local
+        }
+        Err(_) => false,
+    }
+}
+
 impl WebDavConfig {
     pub fn is_configured(&self) -> bool {
         !self.url.trim().is_empty()
@@ -273,9 +297,9 @@ impl WebDavConfig {
         {
             return Err("WebDAV 地址必须包含主机且不能内嵌凭据、查询参数或片段".into());
         }
-        let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
-        if url.scheme() != "https" && !(local && url.scheme() == "http") {
-            return Err("WebDAV 需使用 HTTPS，仅本机回环地址允许 HTTP".into());
+        let allow_http = is_local_or_private_http_host(&url);
+        if url.scheme() != "https" && !(allow_http && url.scheme() == "http") {
+            return Err("WebDAV 需使用 HTTPS，仅本机或局域网/Tailnet IP 允许 HTTP".into());
         }
         Ok(())
     }

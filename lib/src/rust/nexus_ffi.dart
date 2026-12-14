@@ -40,6 +40,12 @@ external Pointer<Utf8> nexus_delete_host(Pointer<Utf8> hostId);
 @Native<Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Uint8>)>()
 external Pointer<Utf8> nexus_init_secure(Pointer<Utf8> dir, Pointer<Uint8> key);
 
+@Native<Pointer<Utf8> Function(Pointer<Utf8>)>()
+external Pointer<Utf8> nexus_seal_blob(Pointer<Utf8> plaintext);
+
+@Native<Pointer<Utf8> Function(Pointer<Utf8>)>()
+external Pointer<Utf8> nexus_open_blob(Pointer<Utf8> ciphertext);
+
 @Native<Uint8 Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)>()
 external int nexus_verify_manifest(
   Pointer<Utf8> key,

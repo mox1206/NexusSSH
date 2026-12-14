@@ -370,3 +370,47 @@ class McpRiskAnalyzer {
     return McpRiskAssessment.safe;
   }
 }
+
+/// Persistent host-level MCP authorization entry, bound to a SHA-256 hash of
+/// the host's `(host, port, username)` target so target edits automatically
+/// suspend access until reauthorized.
+class McpHostGrant {
+  const McpHostGrant({
+    required this.hostId,
+    required this.targetHash,
+    this.sftpRoot,
+  });
+
+  final String hostId;
+  final String targetHash;
+  final String? sftpRoot;
+
+  McpHostGrant copyWith({
+    String? targetHash,
+    String? sftpRoot,
+    bool clearSftpRoot = false,
+  }) {
+    return McpHostGrant(
+      hostId: hostId,
+      targetHash: targetHash ?? this.targetHash,
+      sftpRoot: clearSftpRoot ? null : (sftpRoot ?? this.sftpRoot),
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'host_id': hostId,
+      'target_hash': targetHash,
+      if (sftpRoot != null && sftpRoot!.isNotEmpty) 'sftp_root': sftpRoot,
+    };
+  }
+
+  factory McpHostGrant.fromJson(Map<String, dynamic> json) {
+    final rawRoot = (json['sftp_root'] as String?)?.trim();
+    return McpHostGrant(
+      hostId: (json['host_id'] as String? ?? '').trim(),
+      targetHash: (json['target_hash'] as String? ?? '').trim(),
+      sftpRoot: (rawRoot != null && rawRoot.isNotEmpty) ? rawRoot : null,
+    );
+  }
+}
