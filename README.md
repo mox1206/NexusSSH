@@ -1,62 +1,274 @@
-# Nexus SSH
+<div align="center">
+  <img src="assets/icons/app_icon.png" alt="Nexus SSH Logo" width="96" height="96" />
 
-跨五端现代极简 SSH 终端客户端（支持 **Windows / Linux / macOS / iOS / Android**），采用 **Flutter + Rust (`russh` + `russh-sftp`)** 架构构建，借鉴 Termius 清爽深色层级与移动端顺手交互，所有进阶能力均按需收纳在抽屉与弹层中，保持主界面纯粹干净。
+  <h1>Nexus SSH</h1>
 
-## 核心特性
+  <p>
+    <strong>开源、跨五端、纯 Rust 内核的现代极简 SSH 终端客户端</strong>
+    <br />
+    极简深色美学 · 单连接多路复用（终端 / SFTP / 监控）· WebDAV 端到端加密同步 · 原生本机 MCP 审批网关
+  </p>
 
-- **极简清爽工作区**：
-  - 午夜炭蓝灰与薄荷绿柔和色阶，智能二合一「搜索 / `user@host` 快速直连」指令栏。
-  - 桌面端精简侧栏与多会话并发标签页，内置**本地终端**（Windows 原生 ConPTY 自动发现 PowerShell 7 / Windows PowerShell / CMD / Git Bash / WSL；macOS / Linux 原生 POSIX PTY 支持 Zsh / Bash / Fish），支持与远程 SSH 会话同屏多标签切换、复用主题/片段库与命令联想；支持点击关闭时选择**退到系统托盘**（后台保活连接）或**直接退出**（支持记住选择并在左下角随时修改）。移动端提供全屏沉浸式终端、底部浮动活动终端胶囊条与立体触感快捷扩展按键栏（`ESC`、`TAB`、粘滞 `CTRL`/`ALT`、方向键、常用符号）。
-  - `Aa` 终端外观面板：内置 4 套主题（Termius Midnight / Tokyo Night / Catppuccin Mocha / Clean Light）与字号无级缩放。
-- **纯 Rust 异步 SSH 引擎与单连接多路复用 (`russh` + `russh-sftp`)**：
-  - 支持密码认证（自动兼容 PAM `keyboard-interactive` 回退）与 SSH 私钥认证（`Ed25519`、`ECDSA`、`RSA-SHA2-512/256` 及加密口令）。
-  - 支持从各平台原生文件选择器导入密钥文件、桌面端 `~/.ssh` 私钥自动发现快捷胶囊、密钥指纹与加密状态实时校验，以及按需展开的手动文本粘贴。
-  - **SSH 通道多路复用**：交互式 PTY 终端、SFTP 文件管理与服务器监控共享同一条加密 SSH 连接，不额外发起握手、不污染终端输入提示符与命令历史。
-- **多层次安全加固（只写不回显 + 应用锁/生物识别 + 静态加密 + TOFU）**：
-  - **凭据只写不回显与内存零化 (`zeroize`)**：已保存的服务器密码、SSH 私钥、私钥口令与 WebDAV 密码绝不跨 FFI 回传至 UI 层明文展示；编辑主机或 WebDAV 时仅展示安全状态占位，目标和账号不变时留空可沿用已保存的凭据。更换目标后需重新确认凭据。SSH 登录时仅对明确的单个隐藏密码提示尝试自动填密，验证码、新密码等由独立窗口收集。`sudo` 保留点击后填入密码的交互。
-  - **跨平台应用锁与生物识别 + 隐私遮罩**：本地应用密码采用 `PBKDF2-HMAC-SHA256`（200,000 轮 + 随机盐）哈希校验；支持移动端（iOS 面容/触控 ID、Android 指纹/面部识别）与桌面端（Windows Hello、macOS 触控 ID、Linux 主密码回退）快速解锁，支持启动锁定、切后台/托盘超时自动锁屏、手动一键锁屏及多任务切换隐私遮罩。
-  - **本地敏感凭据静态加密**：主机密码、私钥、口令及 WebDAV 密钥落盘全部采用 `AES-256-GCM` 密文存储；Windows 使用当前用户的 DPAPI 保护主密钥，其他平台通过系统安全存储保护主密钥。Linux 需安装 `libsecret-1-dev` 并运行可用的 Secret Service。首次打开会迁移旧密钥，单独复制应用目录无法在新设备解密，请提前保留加密同步备份。
-  - **`known_hosts` TOFU 校验与可视化管理**：首次连接远程主机弹出 `SHA256` 公钥指纹确认框，密钥变更时醒目告警；安全中心内置 `known_hosts` 检索与移除管理界面。 未信任的主机或跳板需要先通过「保存并连接」完成指纹确认，测试连接才会发送认证凭据。
-  - **高危操作二次确认 & 剪贴板自动清空**：执行 `rm -rf`、`mkfs`、`dd of=/dev/...`、`shutdown`/`reboot`、`DROP TABLE` 等破坏性命令片段前弹出红色二次确认；可选开启敏感剪贴板 30 秒自动清空。
-  - **WebDAV 传输保护**要求使用 HTTPS，仅允许本机回环地址用 HTTP。请使用最终地址，认证请求不会跟随重定向。
-- **按需展开的三合一会话抽屉（SFTP / 状态监控 / 命令片段）**：
-  - **可视化 SFTP 文件管理器**：支持远程目录浏览、路径直跳、64 KiB 流式分块上传/下载实时进度条、新建文件夹、重命名、递归删除，以及可视化 `rwx` + 八进制权限修改（`Chmod`）。
-  - **服务器状态轻量监控**：实时采集并可视化展示主机名、内核与运行时长、CPU 使用率（双采样差值计算）与 LoadAvg、物理内存与 Swap 占用、磁盘挂载点空间以及网卡实时上下行速率（RX / TX）。
-  - **命令片段库（Snippets）**：支持常用运维指令分类检索、增删改查，以及 `{{变量名}}` / `{{变量名:默认值}}` 动态变量模板（执行前自动弹窗填写与实时预览）；活动终端内一键发送执行（可选自动回车），未连终端时一键复制。
-  - **智能命令提示 & `sudo` 密码一键填入**：融合本机历史、远端 Shell 历史只读拉取（`~/.zsh_history` / `~/.bash_history`）、命令片段库与高频 Linux 词典，无匹配或进入 `vim`/`top` 全屏程序时自动隐身；检测到 `sudo` 密码提示时在底部浮出手动确认一键填入胶囊，绝不自动盲发密码。
-- **跨平台 WebDAV 云同步（主机 + 命令片段）**：
-  - 兼容坚果云、Nextcloud、ownCloud、Alist/OpenList、群晖 WebDAV 等服务。
-  - 支持主机配置与命令片段库的**双向智能合并**（基于时间戳与删除墓碑）、单向覆盖上传/拉取、启动及变更后后台静默自动同步；后台上传需要同步加密口令，服务端提供强 ETag 时自动启用冲突重试保护。
-  - 上传、合并及后台同步要求设置 **`AES-256-GCM` 端到端加密**（`PBKDF2-HMAC-SHA256` 密钥派生），网盘不留明文凭据。开启加密后，原有明文备份可在核对本机数据后通过「上传并覆盖云端」迁移。桌面端文件私钥同步后自动内嵌内容。
+  <p>
+    <a href="https://github.com/mox1206/NexusSSH/releases/latest">
+      <img src="https://img.shields.io/github/v/release/mox1206/NexusSSH?style=flat-square&color=2AD882&label=Release" alt="Latest Release" />
+    </a>
+    <a href="https://github.com/mox1206/NexusSSH/stargazers">
+      <img src="https://img.shields.io/github/stars/mox1206/NexusSSH?style=flat-square&color=4CC2FF&label=Stars" alt="GitHub Stars" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/github/license/mox1206/NexusSSH?style=flat-square&color=A78BFA&label=License" alt="MIT License" />
+    </a>
+    <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-1D222E?style=flat-square" alt="Platforms" />
+    <img src="https://img.shields.io/badge/Stack-Flutter%20%2B%20Rust-1D222E?style=flat-square" alt="Flutter + Rust" />
+  </p>
 
-## MCP 本机访问
+  <p>
+    <a href="#-为什么选择-nexus-ssh">核心亮点</a> ·
+    <a href="#-三合一按需会话抽屉">SFTP / 监控 / 片段</a> ·
+    <a href="#-本机-mcp-服务与多层次安全">MCP &amp; 安全架构</a> ·
+    <a href="#-下载与安装">下载安装</a> ·
+    <a href="#-开发与源码构建">源码构建</a>
+  </p>
 
-在「设置 → MCP 服务」中为不同的客户端分别添加令牌，选择客户端后再勾选要共享的终端。每个客户端只能看到分配给它的终端历史和输出。旧令牌迁移到「默认客户端」，如果原来多个工具共用了旧令牌，请重新生成默认令牌，再为其他工具分别添加客户端。可以单独撤销某个客户端的令牌。SFTP 需另选一个绝对目录，允许读取其下的内容，文件覆盖必须逐次确认。不要共享包含一次性登录信息或敏感配置的会话。查询全部主机和申请打开本地终端默认关闭。
+  <br />
 
-默认所有写入和执行逐次审批。启用「限时授权 SSH 命令」后，可在审批时授予当前 MCP 客户端会话对当前 SSH 连接的独立命令执行权限，有效期五分钟。未携带有效 MCP 会话标识的请求只能逐次审批。风险规则仅作为附加提醒。锁屏、断线重连、换令牌和停止服务会清理相关授权。点击「立即停止」可阻止后续调用，已送达远端的命令仍可能继续。令牌由系统安全存储保管，旧配置首次启动时会迁移。
+  <img src="docs/images/desktop-workspace.png" alt="Nexus SSH 桌面端工作区与实时状态监控实机界面" width="100%" />
+  <br />
+  <sub>桌面端工作区：极简侧栏 · 本地终端与远程 SSH 多标签 · 单连接多路复用实时状态监控</sub>
+</div>
 
-## 更新签名与发布准备
+<br />
 
-GitHub Releases 的 `latest.json` 同时包含签名与原始字段，便于旧客户端升级。新版使用内置 Ed25519 公钥验证 `signedPayload`，只信任验签后的版本、平台和文件摘要。清单和安装包都可以经 HTTPS 镜像获取。未配置公钥、缺签或签名无效时，自动更新会停止。
+## ✨ 为什么选择 Nexus SSH？
 
-- 发布负责人应在受控环境生成一对专用 Ed25519 密钥并安全备份。将原始 32 字节私钥种子的标准 Base64 值保存为 GitHub Actions Secret `NEXUS_UPDATE_SIGNING_KEY`，将原始 32 字节公钥的标准 Base64 值保存为仓库变量 `NEXUS_UPDATE_PUBLIC_KEY`。签名脚本不接受 PEM 文本。密钥不入库。
-- 同一公钥会嵌入各平台构建。日常本地构建需要自动更新时，给 Flutter 构建命令增加 `--dart-define=NEXUS_UPDATE_PUBLIC_KEY=<公钥的Base64值>`。私钥仅用于发布作业，客户端不需要。
-- 首次启用签名校验请使用可信渠道取得安装包。更换密钥前需先安排可验证的过渡版本，避免旧版客户端失去升级途径。
+很多 SSH 工具要么界面停留在十年前、要么跨端同步需要高昂订阅费、要么把无数按钮堆满屏幕。**Nexus SSH** 采用 **Flutter + 纯 Rust（`russh` + `russh-sftp`）** 构建，借鉴 Termius 清爽深色层级与移动端顺手交互，把所有进阶能力按需收纳在抽屉与弹层中——**主界面纯粹干净，打开即用，完全开源免费**。
 
-## 开发与构建命令
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🖥️ 真正跨五端，一套习惯打通全设备</h3>
+      完整支持 <strong>Windows / macOS / Linux / Android / iOS</strong>。桌面端支持精简侧栏、多会话标签页与托盘后台保活；移动端提供全屏沉浸式终端、底部浮动活动会话胶囊与立体触感扩展按键栏。
+    </td>
+    <td width="50%" valign="top">
+      <h3>⚡ 纯 Rust 异步引擎 · 单连接多路复用</h3>
+      基于 <code>russh</code> + <code>russh-sftp</code> 实现交互式 PTY 终端、SFTP 文件传输与服务器实时监控共享同一条加密 SSH 连接，<strong>不额外发起握手、不污染终端提示符与命令历史</strong>。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🧰 远程 SSH + 本地终端一体化</h3>
+      桌面端内置本地终端：Windows 原生 ConPTY 自动发现 <strong>PowerShell 7 / Windows PowerShell / CMD / Git Bash / WSL</strong>；macOS / Linux 原生 POSIX PTY 支持 Zsh / Bash / Fish，与远程会话同屏多标签切换。
+    </td>
+    <td width="50%" valign="top">
+      <h3>🤖 原生本机 MCP 服务（AI 时代运维）</h3>
+      内置解耦的本机 Streamable HTTP MCP 服务，让 <strong>Claude / Cursor / Windsurf</strong> 等 AI 客户端在<strong>令牌隔离 + 逐次审批 / 5 分钟限时授权 + 审计日志</strong>下安全协同排查线上问题。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>☁️ WebDAV 端到端加密云同步</h3>
+      主机配置与命令片段库支持基于时间戳与删除墓碑的<strong>双向智能合并</strong>，兼容坚果云、Nextcloud、ownCloud、Alist/OpenList、群晖等，强制 <code>AES-256-GCM</code> 端到端加密，网盘零明文。
+    </td>
+    <td width="50%" valign="top">
+      <h3>🔐 零妥协安全与凭据隔离</h3>
+      凭据只写不回显 + Rust <code>zeroize</code> 内存零化 + 本地 <code>AES-256-GCM</code> 静态加密（DPAPI / Keychain / Secret Service）+ 跨平台生物识别应用锁 + <code>known_hosts</code> TOFU 可视化管理。
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🧩 三合一按需会话抽屉
+
+默认隐藏、按需展开，让终端画布始终保持呼吸感；需要传文件、看负载、跑常用脚本时，一键唤出三合一抽屉（上方主图已展示「状态监控」，下图为「SFTP」与「命令片段」真实界面）：
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/desktop-sftp.png" alt="Nexus SSH 可视化 SFTP 文件管理" width="100%" />
+      <br />
+      <sub><strong>可视化 SFTP 文件管理</strong> · 流式分块传输与权限管理</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/desktop-snippets.png" alt="Nexus SSH 动态变量命令片段库" width="100%" />
+      <br />
+      <sub><strong>动态变量命令片段库</strong> · <code>{{变量:默认值}}</code> 模板一键执行</sub>
+    </td>
+  </tr>
+</table>
+
+- **📁 可视化 SFTP 文件管理器**：支持远程目录浏览、路径直跳、终端工作目录同步、**64 KiB 流式分块上传/下载实时进度条**、新建文件夹、重命名、递归删除，以及可视化 `rwx` + 八进制权限修改（`Chmod`）。
+- **📊 轻量服务器状态监控（零 Agent）**：复用当前 SSH 连接独立采集，实时呈现主机名、内核与运行时长、CPU 使用率（双采样差值）与 LoadAvg、物理内存与 Swap、各磁盘挂载点空间以及网卡实时上下行速率（RX / TX）。
+- **⚡ 动态变量命令片段库（Snippets）**：支持分类检索与 `{{变量名}}` / `{{变量名:默认值}}` 动态模板（执行前自动弹窗填写并实时预览）；活动终端内一键发送执行，未连终端时一键复制。
+- **🧠 智能命令提示 & `sudo` 安全填入**：融合本机历史、远端 Shell 历史只读拉取（`~/.zsh_history` / `~/.bash_history`）、命令片段库与高频 Linux 词典，进入 `vim`/`top` 等全屏程序时自动隐身；检测到 `sudo` 密码提示时在底部浮出手动确认一键填入胶囊，绝不自动盲发密码。
+
+---
+
+## 🎨 极简工作区与多端交互打磨
+
+<div align="center">
+  <table>
+    <tr>
+      <td align="center">
+        <img src="docs/images/mobile-hosts.png" alt="Nexus SSH 移动端主机库与活动会话胶囊" width="270" />
+        <br />
+        <sub><strong>移动端主机库</strong> · 分组筛选与底部浮动返回终端胶囊</sub>
+      </td>
+      <td align="center">
+        <img src="docs/images/mobile-terminal.png" alt="Nexus SSH 移动端全屏终端与快捷扩展按键栏" width="270" />
+        <br />
+        <sub><strong>移动端沉浸式终端</strong> · 立体触感快捷扩展按键栏</sub>
+      </td>
+    </tr>
+  </table>
+</div>
+
+- **智能二合一指令栏**：同时承担主机检索与 `user@host` 快速直连；桌面端支持自动发现 `~/.ssh` 下私钥并生成快捷胶囊，实时校验密钥指纹与加密状态（支持 `Ed25519`、`ECDSA`、`RSA-SHA2-512/256` 及密码 / PAM `keyboard-interactive` 回退）。
+- **`Aa` 终端外观面板**：内置 4 套精选配色主题（**Termius Midnight** / **Tokyo Night** / **Catppuccin Mocha** / **Clean Light**）与字号无级缩放。
+- **桌面端顺手细节**：支持关闭窗口时退到系统托盘后台保活或直接退出；内置零学习成本「常规习惯」与「终端安全模式」两套快捷键预设，并支持自定义录制。
+- **移动端顺手细节**：全屏沉浸式终端、底部浮动活动终端胶囊条、立体触感快捷扩展按键栏（`ESC`、`TAB`、粘滞 `CTRL`/`ALT`、方向键、常用符号）以及双击终端画布快速发送 `Tab`。
+
+<details>
+<summary>⌨️ <strong>展开查看桌面端默认快捷键速查（支持在设置中心自定义或一键切换终端安全模式）</strong></summary>
+
+| 快捷键（常规预设） | 功能说明 | 终端安全模式 |
+| :--- | :--- | :--- |
+| `Ctrl + T` | 新建终端会话 | `Ctrl + Shift + T` |
+| `Ctrl + W` | 关闭当前标签页 | `Ctrl + Shift + W` |
+| `Ctrl + 1 ~ 9` | 快速切换对应序号标签页 | `Alt + 1 ~ 9` |
+| `Ctrl + K` | 聚焦「搜索 / 快速直连」指令栏 | `Ctrl + Shift + K` |
+| `Ctrl + B` | 展开 / 收起左侧边栏 | `Ctrl + Shift + B` |
+| `Ctrl + =` / `-` / `0` | 终端字号放大 / 缩小 / 重置 | `Ctrl + =` / `-` / `0` |
+| `Ctrl + ,` | 打开设置中心 | `Ctrl + ,` |
+| 智能 `Ctrl + C` / 右键 | 有选区时复制、无选区时发送中断；右键快捷粘贴 | 同左 |
+
+</details>
+
+---
+
+## 🛡️ 本机 MCP 服务与多层次安全
+
+### 🤖 本机 MCP 服务（面向 AI Agent 的受控终端桥梁）
+
+在 **「设置 → MCP 服务」** 中，可为不同的 AI 客户端（如 Claude Desktop、Cursor、Windsurf 等）分别签发独立令牌，并精细勾选允许共享的终端会话与 SFTP 根目录：
+
+- **客户端粒度隔离**：每个客户端仅可见分配给它的终端历史与输出，支持随时单独撤销某个客户端令牌；查询全部主机与申请打开本地终端默认关闭。
+- **默认逐次审批 + 可选 5 分钟限时授权**：所有写入与命令执行默认逐次弹窗审批（带倒计时徽章与风险提示），SFTP 文件覆盖必须逐次确认。开启「限时授权 SSH 命令」后，可在审批时授予当前 MCP 会话对当前 SSH 连接 5 分钟独立命令执行权限。
+- **一键急停与自动回收**：锁屏、断线重连、更换令牌或停止服务会自动清理全部临时授权；点击「立即停止」可立即阻断后续调用，所有调用均保留可展开的审计日志。令牌由系统安全存储保管。
+
+### 🔐 六重安全防线
+
+| 安全维度 | 实现机制 |
+| :--- | :--- |
+| **凭据只写不回显 & 内存零化** | 已保存的服务器密码、私钥、口令与 WebDAV 密钥绝不跨 FFI 回传至 UI 层明文展示；底层 Rust 使用 `zeroize` 及时擦除敏感内存。更换主机目标后需重新确认凭据。 |
+| **本地敏感数据静态加密** | 落盘全部采用 `AES-256-GCM` 密文存储；Windows 依托 DPAPI、macOS/iOS 依托 Keychain、Linux 依托 Secret Service（需 `libsecret-1-dev`）保护主密钥。 |
+| **跨平台应用锁 & 生物识别** | 主密码使用 `PBKDF2-HMAC-SHA256`（200,000 轮 + 随机盐）；支持 Windows Hello、Touch ID、Face ID、Android 生物识别、超时自动锁屏及多任务切换隐私遮罩。 |
+| **`known_hosts` TOFU 管理** | 首次连接弹出 `SHA256` 公钥指纹确认框，密钥变更时醒目告警；安全中心内置可视化检索与移除管理界面。 |
+| **高危操作与剪贴板防护** | 执行 `rm -rf`、`mkfs`、`dd of=/dev/...`、`shutdown`/`reboot`、`DROP TABLE` 等破坏性命令片段前弹出红色二次确认；支持敏感剪贴板 30 秒自动清空。 |
+| **WebDAV E2EE & 签名更新** | WebDAV 强制 HTTPS（仅本机回环允许 HTTP）与 `AES-256-GCM` 端到端加密，带强 ETag 冲突重试保护；应用内自动更新内置 **Ed25519 公钥验签**，杜绝篡改包。 |
+
+---
+
+## 🏗️ 系统架构
+
+```mermaid
+flowchart LR
+    subgraph UI["Flutter 跨五端 UI (Windows / macOS / Linux / Android / iOS)"]
+        WS["极简工作区 & xterm3 终端"]
+        DR["三合一抽屉 (SFTP / 监控 / 片段)"]
+        LOCK["应用锁 · 生物识别 · 隐私遮罩"]
+    end
+
+    subgraph CORE["Rust 异步核心 (Dart FFI · 零明文回传 · zeroize)"]
+        MUX["russh 单连接多路复用引擎"]
+        PTY["本地终端 (ConPTY / POSIX PTY)"]
+        VAULT["AES-256-GCM 静态加密 & TOFU"]
+        SYNC["WebDAV E2EE 双向智能合并"]
+    end
+
+    subgraph MCP["本机 Streamable HTTP MCP 网关"]
+        GATE["令牌隔离 · 逐次审批 / 5min 限时授权 · 审计日志"]
+    end
+
+    WS <--> MUX
+    WS <--> PTY
+    DR <--> MUX
+    LOCK --> VAULT
+    MUX <-->|"单条加密 SSH 通道<br/>(PTY + SFTP + Monitor)"| REMOTE[("远程 Linux / Unix 服务器")]
+    SYNC <-->|"HTTPS · AES-256-GCM 密文"| DAV[("坚果云 / Nextcloud / Alist / 群晖")]
+    AI["AI 客户端 (Claude / Cursor)"] <--> GATE
+    GATE <--> WS
+```
+
+---
+
+## 📥 下载与安装
+
+前往 [**GitHub Releases**](https://github.com/mox1206/NexusSSH/releases/latest) 下载对应平台的预编译安装包（支持应用内自动检查更新与 Ed25519 签名校验）：
+
+| 平台 | 发行包格式 | 说明 |
+| :--- | :--- | :--- |
+| **Windows (x64)** | `nexus_ssh-*-windows-x64.zip` | 免安装便携版，解压即用，内置应用内自动替换更新与 ConPTY 支持 |
+| **macOS (Universal)** | `nexus_ssh-*-macos-universal.zip` | 原生支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) |
+| **Linux (x64)** | `nexus_ssh-*-linux-x64.tar.gz` | 需系统提供可用的 Secret Service（如 `gnome-keyring` / `libsecret`）以保护主密钥 |
+| **Android** | `nexus_ssh-*-android-*.apk` | 提供按 ABI 拆分的精简安装包（`arm64-v8a` / `armeabi-v7a` / `x86_64`） |
+| **iOS** | 源码编译 | 克隆仓库后通过 Xcode + Flutter 签名构建 |
+
+> [!TIP]
+> 本地主密钥绑定当前系统安全存储（如 Windows DPAPI / Keychain），直接拷贝应用目录无法在新设备解密。迁移设备前，请在「设置 → WebDAV 同步」中开启端到端加密备份。
+
+---
+
+## 🛠️ 开发与源码构建
+
+### 环境要求
+
+- **Flutter**：`3.47.7`（Dart `3.13.5`）
+- **Rust**：稳定版工具链（`cargo` / `rustc`）
+- **Linux 额外依赖**：`libsecret-1-dev` 及可用的 Secret Service
+
+### 常用命令
 
 ```bash
-# 运行 Rust 单元测试、SSH2/SFTP/TOFU 回环测试与 WebDAV 加密同步测试
+# 1. 运行 Rust 单元测试、SSH2 / SFTP / TOFU 回环测试与 WebDAV 加密同步测试
 cargo test --manifest-path rust/Cargo.toml
 
-# 静态代码检查与 Flutter 组件测试
+# 2. 静态代码检查与 Flutter 组件测试
 flutter analyze
 flutter test
 
-# Windows 桌面端运行 / Release 打包
+# 3. Windows 桌面端运行 / Release 打包
 flutter run -d windows
 flutter build windows --release
 
-# Android 打包
+# 4. Android 分 ABI Release 打包
 flutter build apk --release --split-per-abi
 ```
+
+> [!NOTE]
+> 请按顺序执行 `cargo test` → `flutter analyze` → `flutter test`，避免并行执行导致 `rust/target` 下的 `.cargo-lock` 争用。
+
+<details>
+<summary>🔑 <strong>更新签名与自建发布配置（维护者指南）</strong></summary>
+
+GitHub Releases 的 `latest.json` 同时包含签名与原始字段。客户端内置 Ed25519 公钥用于验证 `signedPayload`，仅信任验签通过后的版本、平台与文件摘要；未配置公钥、缺签或签名无效时自动更新会停止。
+
+- 在受控环境生成一对专用 Ed25519 密钥并安全备份（不入库）：
+  - 将原始 32 字节私钥种子的标准 Base64 值写入 GitHub Actions Secret：`NEXUS_UPDATE_SIGNING_KEY`
+  - 将原始 32 字节公钥的标准 Base64 值写入仓库变量：`NEXUS_UPDATE_PUBLIC_KEY`（签名脚本不接受 PEM 文本）
+- 日常本地构建若需启用自动更新校验，请追加编译参数：
+  ```bash
+  flutter build windows --release --dart-define=NEXUS_UPDATE_PUBLIC_KEY=<公钥的Base64值>
+  ```
+- 首次启用签名校验请从可信渠道获取安装包；更换签名密钥前需先发布可验证的过渡版本，避免旧客户端失去升级路径。
+
+</details>
+
+---
+
+## 🤝 参与贡献与开源协议
+
+欢迎提交 [Issue](https://github.com/mox1206/NexusSSH/issues) 反馈 Bug 或提出新想法，也欢迎直接发起 Pull Request！如果 **Nexus SSH** 帮到了你，欢迎点一颗 **Star ⭐** 支持项目持续迭代。
+
+本项目基于 [MIT License](LICENSE) 开源。
