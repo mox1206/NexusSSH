@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/desktop/desktop_tray_service.dart';
+import 'package:nexus_ssh/src/mcp/ui/mcp_status_indicator.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_lock_settings_dialog.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 import 'package:nexus_ssh/src/ui/host_editor_dialog.dart';
 import 'package:nexus_ssh/src/ui/settings_dialog.dart';
 import 'package:nexus_ssh/src/ui/snippets_panel.dart';
@@ -119,9 +121,7 @@ class _HostsVaultViewState extends State<HostsVaultView> {
       }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(e.toString())));
+      AppToast.error(context, e.toString());
     }
   }
 
@@ -344,6 +344,12 @@ class _HostsVaultViewState extends State<HostsVaultView> {
                   ),
                 ),
                 const SizedBox(width: 8),
+                McpCompactStatusButton(
+                  controller: widget.controller,
+                  size: 38,
+                  filledBackground: true,
+                  margin: const EdgeInsets.only(right: 8),
+                ),
                 IconButton(
                   tooltip: widget.controller.hasUnignoredUpdate
                       ? '设置（发现新版本 v${widget.controller.updateState.manifest?.version ?? ''}）'

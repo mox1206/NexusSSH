@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 import 'package:nexus_ssh/src/ui/settings/settings_shared.dart';
 import 'package:nexus_ssh/src/ui/webdav_sync_dialog.dart';
 
@@ -14,20 +15,14 @@ class SettingsWebDavSection extends StatelessWidget {
     try {
       final res = await controller.syncWebDav(mode: mode);
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(res.message),
-          backgroundColor: res.ok ? NexusColors.bgElevated : NexusColors.rose,
-        ),
-      );
+      if (res.ok) {
+        AppToast.success(context, res.message);
+      } else {
+        AppToast.error(context, res.message);
+      }
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('同步失败: $e'),
-          backgroundColor: NexusColors.rose,
-        ),
-      );
+      AppToast.error(context, '同步失败: $e');
     }
   }
 

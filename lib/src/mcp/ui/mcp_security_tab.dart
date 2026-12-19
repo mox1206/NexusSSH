@@ -3,6 +3,7 @@ import 'package:nexus_ssh/src/mcp/mcp_models.dart';
 import 'package:nexus_ssh/src/mcp/mcp_service.dart';
 import 'package:nexus_ssh/src/mcp/ui/mcp_settings_widgets.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 
 class McpSecurityTab extends StatelessWidget {
   const McpSecurityTab({
@@ -56,7 +57,7 @@ class McpSecurityTab extends StatelessWidget {
               SizedBox(width: 7),
               Expanded(
                 child: Text(
-                  '以下安全策略、提醒方式与监听端口为全局配置，对所有 MCP 客户端统一生效。',
+                  '权限级别已按「客户端 × 主机/本地终端」在「客户端与共享」页独立配置；以下提醒方式、超时与监听端口为全局服务设置。',
                   style: TextStyle(
                     fontSize: 11.3,
                     color: NexusColors.textSecondary,
@@ -68,69 +69,7 @@ class McpSecurityTab extends StatelessWidget {
         ),
         const SizedBox(height: 12),
 
-        // 1. Access Policy
-        Container(
-          padding: const EdgeInsets.all(13),
-          decoration: BoxDecoration(
-            color: NexusColors.bgSurface,
-            borderRadius: BorderRadius.circular(13),
-            border: Border.all(color: NexusColors.borderSubtle),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '安全权限策略',
-                style: TextStyle(
-                  fontSize: 12.6,
-                  fontWeight: FontWeight.w600,
-                  color: NexusColors.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 9),
-              Row(
-                children: [
-                  for (var i = 0; i < McpAccessPolicy.values.length; i++) ...[
-                    if (i > 0) const SizedBox(width: 7),
-                    Expanded(
-                      child: McpCompactPolicyTile(
-                        policy: McpAccessPolicy.values[i],
-                        selected: config.policy == McpAccessPolicy.values[i],
-                        onTap: () =>
-                            service.setPolicy(McpAccessPolicy.values[i]),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-              const SizedBox(height: 9),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 7,
-                ),
-                decoration: BoxDecoration(
-                  color: NexusColors.bgCanvas,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: NexusColors.borderSubtle),
-                ),
-                child: Text(
-                  config.policy.description,
-                  style: const TextStyle(
-                    fontSize: 11.3,
-                    height: 1.4,
-                    color: NexusColors.textSecondary,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-
-        const SizedBox(height: 12),
-
-        // 2. Approval Notifications & Timeout
+        // 1. Approval Notifications & Timeout
         Container(
           padding: const EdgeInsets.all(13),
           decoration: BoxDecoration(
@@ -156,17 +95,17 @@ class McpSecurityTab extends StatelessWidget {
                     onPressed: () async {
                       await service.testApprovalNotification();
                       if (!context.mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            notif.hasAnyAlertEnabled
-                                ? '已发送测试提醒（当前：${notif.modeSummary}）'
-                                : '当前已关闭所有后台提醒，请先开启至少一项提醒方式',
-                          ),
-                          backgroundColor: NexusColors.bgElevated,
-                          duration: const Duration(seconds: 2),
-                        ),
-                      );
+                      if (notif.hasAnyAlertEnabled) {
+                        AppToast.info(
+                          context,
+                          '已发送测试提醒（当前：${notif.modeSummary}）',
+                        );
+                      } else {
+                        AppToast.warning(
+                          context,
+                          '当前已关闭所有后台提醒，请先开启至少一项提醒方式',
+                        );
+                      }
                     },
                     style: OutlinedButton.styleFrom(
                       visualDensity: VisualDensity.compact,

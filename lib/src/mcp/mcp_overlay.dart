@@ -6,12 +6,10 @@ import 'package:nexus_ssh/src/mcp/mcp_service.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
 
 /// Self-contained overlay widget mounted in [WorkspaceScreen]'s root Stack
-/// when [McpService] is active. Renders:
-/// 1. A subtle bottom-right emergency revoke pill when AI has active session trust.
-/// 2. A non-blocking bottom-right weak-guidance confirmation card whenever an
-///    MCP client requests a write/exec action that requires user approval, so
-///    the user can finish typing/running their own terminal commands first or
-///    click "清空输入并允许" to clear the current line and let MCP run.
+/// when [McpService] is active. Renders a non-blocking bottom-right weak-guidance
+/// confirmation card (with an emergency stop pill above it) ONLY when an MCP
+/// client requests an action that requires user approval, keeping the terminal
+/// canvas 100% unobstructed during normal use.
 class McpWorkspaceOverlay extends StatelessWidget {
   const McpWorkspaceOverlay({
     super.key,
@@ -29,84 +27,17 @@ class McpWorkspaceOverlay extends StatelessWidget {
       listenable: service,
       builder: (context, _) {
         final pending = service.nextApproval;
-        final trustedCount = service.activeGrantCount;
-        if (pending == null && trustedCount == 0 && !service.isRunning) {
+        if (pending == null) {
           return const SizedBox.shrink();
         }
+        final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
         return Stack(
           children: [
-            if ((service.isRunning || trustedCount > 0) && pending == null)
-              Positioned(
-                right: 16,
-                bottom: 16,
-                child: Material(
-                  color: NexusColors.bgCanvas.withValues(alpha: 0.94),
-                  elevation: 6,
-                  borderRadius: BorderRadius.circular(99),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(99),
-                      border: Border.all(
-                        color: NexusColors.emerald.withValues(alpha: 0.45),
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          decoration: const BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: NexusColors.emerald,
-                          ),
-                        ),
-                        const SizedBox(width: 7),
-                        Text(
-                          'MCP · 共享 ${service.sharedTerminalCount} · 命令授权 $trustedCount',
-                          style: const TextStyle(
-                            fontSize: 11.8,
-                            fontWeight: FontWeight.w600,
-                            color: NexusColors.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(99),
-                          onTap: () =>
-                              service.emergencyRevokeAll(stopServer: true),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: NexusColors.rose.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(99),
-                            ),
-                            child: const Text(
-                              '立即停止',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: NexusColors.rose,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            if (pending != null)
-              Positioned(
-                right: 16,
-                bottom: 16,
+            Positioned(
+              right: 16,
+              bottom: 16 + keyboardInset,
+              child: SafeArea(
+                top: false,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.end,
@@ -165,6 +96,7 @@ class McpWorkspaceOverlay extends StatelessWidget {
                   ],
                 ),
               ),
+            ),
           ],
         );
       },
@@ -182,7 +114,7 @@ class _McpApprovalCard extends StatefulWidget {
 
   final McpApprovalRequest request;
   final int pendingCount;
-  final ValueChanged<McpApprovalDecision> onDecision;
+  final String? Function(McpApprovalDecision) onDecision;
 
   @override
   State<_McpApprovalCard> createState() => _McpApprovalCardState();
@@ -192,6 +124,7 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
   Timer? _countdownTimer;
   late int _remainingSec;
   bool _collapsed = false;
+  String? _continueHint;
 
   int _computeRemainingSec() {
     final diffMs = widget.request.expiresAt
@@ -220,6 +153,7 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
     if (oldWidget.request.id != widget.request.id) {
       _remainingSec = _computeRemainingSec();
       _collapsed = false;
+      _continueHint = null;
     }
   }
 
@@ -245,12 +179,6 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
         : (request.hasPendingUserInput
               ? NexusColors.amber
               : NexusColors.emerald);
-    final canTrustSession =
-        request.canTrustExec &&
-        !request.isHighRisk &&
-        !request.alreadyAutoApproved &&
-        request.sessionId != null &&
-        request.sessionId!.isNotEmpty;
     final countdownColor = _remainingSec <= 10
         ? NexusColors.rose
         : (_remainingSec <= 25 ? NexusColors.amber : NexusColors.textSecondary);
@@ -504,13 +432,29 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
                       color: NexusColors.amber.withValues(alpha: 0.35),
                     ),
                   ),
-                  child: Text(
-                    '当前行有未提交输入「${_previewText(request.pendingUserInput!, 48)}」\n草稿变更后需要重新请求。可拒绝本次请求，或确认清空后再写入。',
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      height: 1.4,
-                      color: NexusColors.amber,
-                    ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '当前行有未提交输入「${_previewText(request.pendingUserInput!, 48)}」\n可先执行完你的命令后点「我已处理，继续执行」，或直接清空输入并执行。',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          height: 1.4,
+                          color: NexusColors.amber,
+                        ),
+                      ),
+                      if (_continueHint != null) ...[
+                        const SizedBox(height: 5),
+                        Text(
+                          _continueHint!,
+                          style: const TextStyle(
+                            fontSize: 11.2,
+                            fontWeight: FontWeight.w600,
+                            color: NexusColors.rose,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
               ],
@@ -560,27 +504,14 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
                     ),
                     child: const Text('拒绝', style: TextStyle(fontSize: 12.2)),
                   ),
-                  if (canTrustSession)
-                    TextButton(
-                      onPressed: () =>
-                          onDecision(McpApprovalDecision.allowSession),
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 8,
-                        ),
-                      ),
-                      child: const Text(
-                        '本连接命令授权 5 分钟',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                    ),
                   if (request.canClearInput)
                     OutlinedButton(
-                      onPressed: () => onDecision(
-                        McpApprovalDecision.allowOnceAndClearInput,
-                      ),
+                      onPressed: () {
+                        setState(() => _continueHint = null);
+                        onDecision(
+                          McpApprovalDecision.allowOnceAndClearInput,
+                        );
+                      },
                       style: OutlinedButton.styleFrom(
                         foregroundColor: request.hasPendingUserInput
                             ? NexusColors.amber
@@ -599,14 +530,17 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
                         ),
                       ),
                       child: const Text(
-                        '清空输入并允许',
+                        '清空输入并执行',
                         style: TextStyle(fontSize: 12.2),
                       ),
                     ),
                   FilledButton(
-                    onPressed: request.hasPendingUserInput
-                        ? null
-                        : () => onDecision(McpApprovalDecision.allowOnce),
+                    onPressed: () {
+                      final hint = onDecision(McpApprovalDecision.allowOnce);
+                      if (hint != null && mounted) {
+                        setState(() => _continueHint = hint);
+                      }
+                    },
                     style: FilledButton.styleFrom(
                       backgroundColor: request.isHighRisk
                           ? NexusColors.rose
@@ -618,9 +552,9 @@ class _McpApprovalCardState extends State<_McpApprovalCard> {
                         vertical: 8,
                       ),
                     ),
-                    child: const Text(
-                      '允许本次',
-                      style: TextStyle(
+                    child: Text(
+                      request.hasPendingUserInput ? '我已处理，继续执行' : '允许本次',
+                      style: const TextStyle(
                         fontSize: 12.2,
                         fontWeight: FontWeight.w600,
                       ),

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 import 'package:nexus_ssh/src/ui/known_hosts_dialog.dart';
 
 class AppLockSettingsDialog extends StatefulWidget {
@@ -123,12 +124,7 @@ class _AppLockSettingsDialogState extends State<AppLockSettingsDialog> {
       _confirmCtrl.clear();
       _currentCtrl.clear();
       setState(() => _changingPasscode = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(cfg.enabled ? '应用锁密码已更新' : '应用锁已开启'),
-          duration: const Duration(seconds: 2),
-        ),
-      );
+      AppToast.success(context, cfg.enabled ? '应用锁密码已更新' : '应用锁已开启');
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = e.toString());

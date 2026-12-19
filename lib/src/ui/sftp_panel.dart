@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -171,9 +172,7 @@ class _SftpPanelState extends State<SftpPanel> {
       await _loadDirectory(_currentPath);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('$e')));
+      AppToast.error(context, '$e');
     }
   }
 
@@ -212,14 +211,11 @@ class _SftpPanelState extends State<SftpPanel> {
       }
 
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('已上传 ${pickedList.length} 个文件')));
+      AppToast.success(context, '已上传 ${pickedList.length} 个文件');
       await _loadDirectory(_currentPath);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('上传失败: $e')));
+      AppToast.error(context, '上传失败: $e');
     }
   }
 
@@ -276,13 +272,10 @@ class _SftpPanelState extends State<SftpPanel> {
         );
         if (saved != true || !mounted) return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(isDesktop ? '已下载至 $savePath' : '已保存 $name')),
-      );
+      AppToast.success(context, isDesktop ? '已下载至 $savePath' : '已保存 $name');
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('下载失败: $e')));
+      AppToast.error(context, '下载失败: $e');
     } finally {
       await _deleteStagingDirectory(staging);
     }
@@ -322,9 +315,7 @@ class _SftpPanelState extends State<SftpPanel> {
       await _loadDirectory(_currentPath);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('$e')));
+      AppToast.error(context, '$e');
     }
   }
 
@@ -449,9 +440,7 @@ class _SftpPanelState extends State<SftpPanel> {
       await _loadDirectory(_currentPath);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('$e')));
+      AppToast.error(context, '$e');
     }
   }
 
@@ -485,9 +474,7 @@ class _SftpPanelState extends State<SftpPanel> {
       await _loadDirectory(_currentPath);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('$e')));
+      AppToast.error(context, '$e');
     }
   }
 

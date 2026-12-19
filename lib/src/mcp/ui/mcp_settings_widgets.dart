@@ -236,28 +236,149 @@ class McpCompactIconAction extends StatelessWidget {
   }
 }
 
+Color mcpPolicyColor(McpAccessPolicy policy) => switch (policy) {
+  McpAccessPolicy.readOnly => NexusColors.cyan,
+  McpAccessPolicy.confirmHighRisk => NexusColors.emerald,
+  McpAccessPolicy.allowAll => NexusColors.amber,
+};
+
+IconData mcpPolicyIcon(McpAccessPolicy policy) => switch (policy) {
+  McpAccessPolicy.readOnly => Icons.visibility_outlined,
+  McpAccessPolicy.confirmHighRisk => Icons.shield_outlined,
+  McpAccessPolicy.allowAll => Icons.bolt_rounded,
+};
+
+class McpPolicyDropdownButton extends StatelessWidget {
+  const McpPolicyDropdownButton({
+    super.key,
+    required this.policy,
+    required this.onChanged,
+  });
+
+  final McpAccessPolicy policy;
+  final ValueChanged<McpAccessPolicy> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = mcpPolicyColor(policy);
+    return Tooltip(
+      message: '${policy.label}：${policy.description}',
+      child: PopupMenuButton<McpAccessPolicy>(
+        padding: EdgeInsets.zero,
+        popUpAnimationStyle: NexusTheme.crispMenuAnimationStyle,
+        color: NexusColors.bgElevated,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(11),
+          side: const BorderSide(color: NexusColors.borderActive),
+        ),
+        onSelected: onChanged,
+        itemBuilder: (_) => [
+          for (final p in McpAccessPolicy.values)
+            PopupMenuItem<McpAccessPolicy>(
+              value: p,
+              height: 46,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Icon(mcpPolicyIcon(p), size: 15, color: mcpPolicyColor(p)),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          p.label,
+                          style: TextStyle(
+                            fontSize: 12.2,
+                            fontWeight: p == policy
+                                ? FontWeight.w700
+                                : FontWeight.w600,
+                            color: p == policy
+                                ? mcpPolicyColor(p)
+                                : NexusColors.textPrimary,
+                          ),
+                        ),
+                        Text(
+                          switch (p) {
+                            McpAccessPolicy.readOnly => '仅查看终端与读取文件，禁止执行与写入',
+                            McpAccessPolicy.confirmHighRisk =>
+                              '常规操作与文件写入放行，高危命令或冲突弹窗',
+                            McpAccessPolicy.allowAll => '全部直接放行（仅保护未提交终端草稿）',
+                          },
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 10.4,
+                            color: NexusColors.textMuted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (p == policy) ...[
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.check_rounded,
+                      size: 15,
+                      color: mcpPolicyColor(p),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+        ],
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 4),
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(color: color.withValues(alpha: 0.4)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(mcpPolicyIcon(policy), size: 12.5, color: color),
+              const SizedBox(width: 4),
+              Text(
+                policy.label,
+                style: TextStyle(
+                  fontSize: 10.8,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                ),
+              ),
+              const SizedBox(width: 2),
+              Icon(
+                Icons.arrow_drop_down_rounded,
+                size: 14,
+                color: color.withValues(alpha: 0.85),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class McpSharedHostRow extends StatelessWidget {
   const McpSharedHostRow({
     super.key,
     required this.item,
-    required this.onPickRoot,
+    required this.onPolicyChanged,
     required this.onReauthorize,
     required this.onRemove,
   });
 
   final McpSharedHostView item;
-  final VoidCallback onPickRoot;
+  final ValueChanged<McpAccessPolicy> onPolicyChanged;
   final VoidCallback onReauthorize;
   final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
     final host = item.host;
-    final root = item.grant.sftpRoot;
-    final hasRoot = root != null && root.isNotEmpty;
-    final cleanGrant = item.grantStatusText
-        .replaceFirst(RegExp(r'^\s*·\s*'), '')
-        .trim();
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
@@ -336,32 +457,15 @@ class McpSharedHostRow extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 1.5),
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        '${host.username}@${host.host}:${host.port}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontFamily: NexusTheme.monospaceFontFamily,
-                          fontSize: 10.6,
-                          color: NexusColors.textMuted,
-                        ),
-                      ),
-                    ),
-                    if (cleanGrant.isNotEmpty) ...[
-                      const SizedBox(width: 6),
-                      Text(
-                        cleanGrant,
-                        style: const TextStyle(
-                          fontSize: 10.2,
-                          fontWeight: FontWeight.w600,
-                          color: NexusColors.amber,
-                        ),
-                      ),
-                    ],
-                  ],
+                Text(
+                  '${host.username}@${host.host}:${host.port}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: NexusTheme.monospaceFontFamily,
+                    fontSize: 10.6,
+                    color: NexusColors.textMuted,
+                  ),
                 ),
               ],
             ),
@@ -383,65 +487,9 @@ class McpSharedHostRow extends StatelessWidget {
               ),
             )
           else
-            Tooltip(
-              message: hasRoot ? '点击修改或取消 SFTP 共享目录' : '为该主机授权 SFTP 读取目录',
-              child: Material(
-                color: hasRoot
-                    ? NexusColors.emerald.withValues(alpha: 0.12)
-                    : NexusColors.bgSurface,
-                borderRadius: BorderRadius.circular(7),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(7),
-                  onTap: onPickRoot,
-                  child: Container(
-                    constraints: const BoxConstraints(maxWidth: 155),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(7),
-                      border: Border.all(
-                        color: hasRoot
-                            ? NexusColors.emerald.withValues(alpha: 0.4)
-                            : NexusColors.borderActive,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          hasRoot
-                              ? Icons.folder_open_rounded
-                              : Icons.create_new_folder_outlined,
-                          size: 13,
-                          color: hasRoot
-                              ? NexusColors.emerald
-                              : NexusColors.textSecondary,
-                        ),
-                        const SizedBox(width: 5),
-                        Flexible(
-                          child: Text(
-                            hasRoot ? root : 'SFTP 目录',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: hasRoot
-                                  ? NexusTheme.monospaceFontFamily
-                                  : null,
-                              fontSize: 10.8,
-                              fontWeight: FontWeight.w500,
-                              color: hasRoot
-                                  ? NexusColors.emerald
-                                  : NexusColors.textSecondary,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+            McpPolicyDropdownButton(
+              policy: item.grant.policy,
+              onChanged: onPolicyChanged,
             ),
           const SizedBox(width: 4),
           Tooltip(
@@ -534,89 +582,6 @@ class McpCompactSwitchTile extends StatelessWidget {
   }
 }
 
-class McpCompactPolicyTile extends StatelessWidget {
-  const McpCompactPolicyTile({
-    super.key,
-    required this.policy,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final McpAccessPolicy policy;
-  final bool selected;
-  final VoidCallback onTap;
-
-  IconData get _icon => switch (policy) {
-    McpAccessPolicy.readOnly => Icons.visibility_outlined,
-    McpAccessPolicy.confirmWrites => Icons.verified_user_outlined,
-    McpAccessPolicy.sessionAutoApprove => Icons.shield_outlined,
-  };
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: selected
-          ? NexusColors.emerald.withValues(alpha: 0.12)
-          : NexusColors.bgCanvas,
-      borderRadius: BorderRadius.circular(10),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: selected
-                  ? NexusColors.emerald.withValues(alpha: 0.5)
-                  : NexusColors.borderSubtle,
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(
-                    _icon,
-                    size: 15.5,
-                    color: selected
-                        ? NexusColors.emerald
-                        : NexusColors.textSecondary,
-                  ),
-                  const Spacer(),
-                  Icon(
-                    selected
-                        ? Icons.radio_button_checked_rounded
-                        : Icons.radio_button_unchecked_rounded,
-                    size: 15,
-                    color: selected
-                        ? NexusColors.emerald
-                        : NexusColors.textMuted,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Text(
-                policy.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: selected
-                      ? NexusColors.emerald
-                      : NexusColors.textPrimary,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class McpTabChip extends StatelessWidget {
   const McpTabChip({
     super.key,
@@ -640,7 +605,8 @@ class McpTabChip extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+          height: 26,
+          padding: const EdgeInsets.symmetric(horizontal: 9),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(8),
             border: Border.all(
@@ -649,12 +615,23 @@ class McpTabChip extends StatelessWidget {
                   : NexusColors.borderSubtle,
             ),
           ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 11.4,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-              color: selected ? NexusColors.emerald : NexusColors.textSecondary,
+          child: Center(
+            widthFactor: 1,
+            child: Text(
+              label,
+              strutStyle: const StrutStyle(
+                fontSize: 11.4,
+                height: 1.2,
+                forceStrutHeight: true,
+              ),
+              style: TextStyle(
+                fontSize: 11.4,
+                height: 1.2,
+                fontWeight: FontWeight.w600,
+                color: selected
+                    ? NexusColors.emerald
+                    : NexusColors.textSecondary,
+              ),
             ),
           ),
         ),

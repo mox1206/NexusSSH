@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/mcp/mcp_gateway.dart';
-import 'package:nexus_ssh/src/mcp/mcp_service.dart';
 import 'package:nexus_ssh/src/mcp/ui/mcp_settings_widgets.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
 import 'package:nexus_ssh/src/ui/widgets/nexus_dialog_shell.dart';
@@ -19,7 +18,7 @@ Future<bool?> showRevokeMcpClientDialog(
       body: Padding(
         padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
         child: Text(
-          '将删除「$clientName」及其终端与目录共享权限，使用旧令牌的配置将立即无法连接。',
+          '将删除「$clientName」及其全部共享主机与本地终端权限，使用旧令牌的配置将立即无法连接。',
           style: const TextStyle(
             fontSize: 12.5,
             height: 1.5,
@@ -516,7 +515,7 @@ class _AddMcpClientDialogState extends State<AddMcpClientDialog> {
                   SizedBox(width: 7),
                   Expanded(
                     child: Text(
-                      '创建后自动生成专属 Bearer 令牌，默认不共享任何终端与目录。',
+                      '创建后自动生成专属 Bearer 令牌，默认不共享任何主机与本地终端。',
                       style: TextStyle(
                         fontSize: 11.2,
                         height: 1.35,
@@ -550,250 +549,6 @@ class _AddMcpClientDialogState extends State<AddMcpClientDialog> {
               ),
               child: const Text(
                 '创建客户端',
-                style: TextStyle(fontWeight: FontWeight.w600),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class ShareRemoteDirDialog extends StatefulWidget {
-  const ShareRemoteDirDialog({
-    super.key,
-    required this.clientName,
-    required this.sessionTitle,
-    required this.initialPath,
-    this.currentSftpPath,
-  });
-
-  final String clientName;
-  final String sessionTitle;
-  final String initialPath;
-  final String? currentSftpPath;
-
-  @override
-  State<ShareRemoteDirDialog> createState() => _ShareRemoteDirDialogState();
-}
-
-class _ShareRemoteDirDialogState extends State<ShareRemoteDirDialog> {
-  late final TextEditingController _ctrl;
-
-  @override
-  void initState() {
-    super.initState();
-    _ctrl = TextEditingController(text: widget.initialPath);
-  }
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  String get _trimmed => _ctrl.text.trim();
-  bool get _isValid => _trimmed.isNotEmpty && McpService.validPath(_trimmed);
-  bool get _showInvalidHint =>
-      _trimmed.isNotEmpty && !McpService.validPath(_trimmed);
-
-  void _submit() {
-    if (!_isValid) return;
-    Navigator.of(context).pop(_trimmed);
-  }
-
-  void _fillPath(String path) {
-    setState(() {
-      _ctrl.text = path;
-      _ctrl.selection = TextSelection.collapsed(offset: path.length);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final quickPaths = <String>[
-      if (widget.currentSftpPath != null && widget.currentSftpPath!.isNotEmpty)
-        widget.currentSftpPath!,
-      for (final p in const ['/app', '/srv', '/var/www', '/home', '/tmp'])
-        if (p != widget.currentSftpPath) p,
-    ];
-    final hadInitialShare = widget.initialPath.trim().isNotEmpty;
-
-    return NexusDialogShell(
-      icon: Icons.folder_shared_outlined,
-      title: '共享远程目录',
-      subtitle: '「${widget.clientName}」· ${widget.sessionTitle}',
-      maxWidth: 430,
-      body: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 15, 18, 14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              '远程绝对路径',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: NexusColors.textSecondary,
-              ),
-            ),
-            const SizedBox(height: 7),
-            TextField(
-              controller: _ctrl,
-              autofocus: true,
-              onChanged: (_) => setState(() {}),
-              onSubmitted: (_) => _submit(),
-              style: TextStyle(
-                fontFamily: NexusTheme.monospaceFontFamily,
-                fontSize: 12.8,
-                color: NexusColors.textPrimary,
-              ),
-              decoration: InputDecoration(
-                hintText: '/app',
-                hintStyle: TextStyle(
-                  fontFamily: NexusTheme.monospaceFontFamily,
-                  fontSize: 12.4,
-                  color: NexusColors.textMuted,
-                ),
-                prefixIcon: const Icon(
-                  Icons.folder_open_rounded,
-                  size: 16,
-                  color: NexusColors.textMuted,
-                ),
-                prefixIconConstraints: const BoxConstraints(
-                  minWidth: 36,
-                  minHeight: 36,
-                ),
-                filled: true,
-                fillColor: NexusColors.bgSurface,
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 11,
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: BorderSide(
-                    color: _showInvalidHint
-                        ? NexusColors.rose.withValues(alpha: 0.65)
-                        : NexusColors.borderSubtle,
-                  ),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  borderSide: BorderSide(
-                    color: _showInvalidHint
-                        ? NexusColors.rose
-                        : NexusColors.emerald.withValues(alpha: 0.7),
-                    width: 1.2,
-                  ),
-                ),
-              ),
-            ),
-            if (_showInvalidHint) ...[
-              const SizedBox(height: 5),
-              const Text(
-                '请输入以 / 开头的规范绝对路径，且不包含 .. 等相对段',
-                style: TextStyle(fontSize: 11, color: NexusColors.rose),
-              ),
-            ],
-            const SizedBox(height: 10),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Padding(
-                  padding: EdgeInsets.only(top: 5),
-                  child: Text(
-                    '快捷路径',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: NexusColors.textMuted,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final path in quickPaths)
-                        McpTabChip(
-                          label: path == widget.currentSftpPath
-                              ? '当前: $path'
-                              : path,
-                          selected: _trimmed == path,
-                          onTap: () => _fillPath(path),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              decoration: BoxDecoration(
-                color: NexusColors.bgSurface,
-                borderRadius: BorderRadius.circular(9),
-                border: Border.all(color: NexusColors.borderSubtle),
-              ),
-              child: const Row(
-                children: [
-                  Icon(
-                    Icons.verified_user_outlined,
-                    size: 14,
-                    color: NexusColors.textSecondary,
-                  ),
-                  SizedBox(width: 7),
-                  Expanded(
-                    child: Text(
-                      '授权后可直接读取此目录及子目录内容，任何文件写入操作仍需审批确认。',
-                      style: TextStyle(
-                        fontSize: 11.2,
-                        height: 1.35,
-                        color: NexusColors.textSecondary,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-      footer: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 2, 18, 16),
-        child: Row(
-          children: [
-            if (hadInitialShare)
-              TextButton.icon(
-                onPressed: () => Navigator.of(context).pop(''),
-                style: TextButton.styleFrom(
-                  foregroundColor: NexusColors.rose,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                ),
-                icon: const Icon(Icons.link_off_rounded, size: 15),
-                label: const Text('取消共享'),
-              ),
-            const Spacer(),
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('取消'),
-            ),
-            const SizedBox(width: 8),
-            FilledButton(
-              onPressed: _isValid ? _submit : null,
-              style: FilledButton.styleFrom(
-                backgroundColor: NexusColors.emerald,
-                foregroundColor: NexusColors.bgCanvas,
-                disabledBackgroundColor: NexusColors.bgSurface,
-                disabledForegroundColor: NexusColors.textMuted,
-              ),
-              child: const Text(
-                '确认授权',
                 style: TextStyle(fontWeight: FontWeight.w600),
               ),
             ),

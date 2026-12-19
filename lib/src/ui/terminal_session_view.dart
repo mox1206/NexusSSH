@@ -6,10 +6,12 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:nexus_ssh/src/mcp/ui/mcp_status_indicator.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/terminal/command_autocomplete.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 import 'package:nexus_ssh/src/ui/session_side_drawer.dart';
 import 'package:nexus_ssh/src/ui/terminal_palettes.dart';
 import 'package:xterm3/xterm.dart';
@@ -220,11 +222,10 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
   Future<void> _copySelectionOrNotify() async {
     final selection = widget.session.controller.selection;
     if (selection == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('在终端拖拽选中文本即可复制'),
-          duration: Duration(seconds: 1),
-        ),
+      AppToast.info(
+        context,
+        '在终端拖拽选中文本即可复制',
+        duration: const Duration(milliseconds: 1800),
       );
       return;
     }
@@ -232,15 +233,12 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
     await widget.controller.copySensitiveText(text);
     widget.session.controller.clearSelection();
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          widget.controller.clipboardAutoClearEnabled
-              ? '已复制到剪贴板（30 秒后自动清空）'
-              : '已复制到剪贴板',
-        ),
-        duration: const Duration(seconds: 1),
-      ),
+    AppToast.success(
+      context,
+      widget.controller.clipboardAutoClearEnabled
+          ? '已复制到剪贴板（30 秒后自动清空）'
+          : '已复制到剪贴板',
+      duration: const Duration(milliseconds: 1800),
     );
   }
 
@@ -995,6 +993,12 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                 ),
               ],
 
+              if (widget.isMobile)
+                McpCompactStatusButton(
+                  controller: widget.controller,
+                  size: 30,
+                  margin: const EdgeInsets.only(right: 4),
+                ),
               // Minimal Action Icons (Duplicate, Paste, Aa Appearance, Keybar toggle, Reconnect/Close)
               if (!widget.isMobile)
                 _topBarActionIcon(
@@ -1217,12 +1221,9 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                                         .openExternalUrl(url);
                                     if (!context.mounted) return;
                                     if (!opened) {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(
-                                          content: Text(
-                                            '已复制验证链接，请在浏览器中粘贴打开',
-                                          ),
-                                        ),
+                                      AppToast.info(
+                                        context,
+                                        '已复制验证链接，请在浏览器中粘贴打开',
                                       );
                                     }
                                   },
@@ -1232,10 +1233,11 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                                       ClipboardData(text: url),
                                     );
                                     if (!context.mounted) return;
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      const SnackBar(
-                                        content: Text('已复制浏览器验证链接'),
-                                        duration: Duration(seconds: 1),
+                                    AppToast.success(
+                                      context,
+                                      '已复制浏览器验证链接',
+                                      duration: const Duration(
+                                        milliseconds: 1800,
                                       ),
                                     );
                                   },

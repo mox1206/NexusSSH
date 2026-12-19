@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 import 'package:nexus_ssh/src/update/app_update_models.dart';
 
 /// Standalone dialog wrapper around [AppUpdatePanel].
@@ -157,16 +158,14 @@ class _AppUpdatePanelState extends State<AppUpdatePanel> {
   Future<void> _handleInstall() async {
     final msg = await widget.controller.installDownloadedUpdate();
     if (!mounted || msg == null || msg.isEmpty) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    AppToast.info(context, msg);
   }
 
   Future<void> _handleOpenReleasePage() async {
     final opened = await widget.controller.openUpdateReleasePage();
     if (!mounted) return;
     if (!opened) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已复制 GitHub Release 链接到剪贴板')),
-      );
+      AppToast.success(context, '已复制 GitHub Release 链接到剪贴板');
     }
   }
 
@@ -174,8 +173,7 @@ class _AppUpdatePanelState extends State<AppUpdatePanel> {
     try {
       widget.controller.setUpdateMirrorPrefix(_mirrorCtrl.text);
     } on FormatException catch (e) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(e.message)));
+      AppToast.error(context, e.message);
       return;
     }
     widget.controller.checkForUpdates();

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
@@ -42,7 +43,7 @@ class McpSessionSummary {
   final String? browserAuthUrl;
   final bool hasPendingHostKeyPrompt;
 
-  Map<String, dynamic> toJson({required bool trustedForAutoApprove}) {
+  Map<String, dynamic> toJson({required String accessPolicy}) {
     return {
       'session_id': id,
       'title': title,
@@ -55,7 +56,7 @@ class McpSessionSummary {
       'rows': rows,
       if (hostId != null && hostId!.isNotEmpty) 'host_id': hostId,
       if (hasPendingHostKeyPrompt) 'waiting_host_key_confirmation': true,
-      'trusted_for_auto_approve': trustedForAutoApprove,
+      'access_policy': accessPolicy,
     };
   }
 }
@@ -161,6 +162,48 @@ class McpTerminalInputState {
   bool get hasPendingInput => !isAltBuffer && pendingInput.trim().isNotEmpty;
 }
 
+/// Snapshot marker captured immediately before sending foreground terminal
+/// input so incremental command output can be extracted cleanly afterwards.
+class McpTerminalMarker {
+  const McpTerminalMarker({
+    required this.absY,
+    required this.cursorX,
+    required this.totalLines,
+    required this.isAltBuffer,
+    required this.signature,
+    this.anchorLines = const [],
+  });
+
+  final int absY;
+  final int cursorX;
+  final int totalLines;
+  final bool isAltBuffer;
+  final String signature;
+  final List<String> anchorLines;
+}
+
+/// Incremental rendered plain-text output extracted from `xterm3` relative to
+/// a pre-command [McpTerminalMarker].
+class McpTerminalDelta {
+  const McpTerminalDelta({
+    required this.output,
+    required this.lineCount,
+    required this.truncated,
+    required this.signature,
+    required this.absY,
+    required this.totalLines,
+    required this.isAltBuffer,
+  });
+
+  final String output;
+  final int lineCount;
+  final bool truncated;
+  final String signature;
+  final int absY;
+  final int totalLines;
+  final bool isAltBuffer;
+}
+
 /// Narrow, decoupled boundary between the MCP subsystem and the host app.
 /// `AppController` has zero knowledge of MCP; `AppControllerMcpGateway` adapts
 /// it from the outside.
@@ -174,13 +217,14 @@ abstract class McpTerminalGateway {
     int maxLines = 120,
   });
   McpTerminalInputState inspectTerminalInput(String sessionId);
-  void writeTerminal(String sessionId, String rawData);
-  Future<SshExecResult> execCommand(
+  McpTerminalMarker captureTerminalMarker(String sessionId);
+  McpTerminalDelta readTerminalDelta(
     String sessionId,
-    String command, {
-    int timeoutSecs = 30,
-    int maxOutputBytes = 262144,
+    McpTerminalMarker marker, {
+    int maxBytes = 262144,
+    bool trimTrailingPrompt = false,
   });
+  void writeTerminal(String sessionId, String rawData);
   List<McpHostSummary> listHosts();
   Future<McpSessionSummary> connectHost(
     String hostId, {
@@ -292,7 +336,7 @@ McpTerminalInputState inspectTerminalPendingInput(
   final fullLine = buf.lines[absY].getText().trimRight();
   final visible = buf.lines[absY].getText(0, cursorX);
   final promptOnly =
-      RegExp(r'[#%$❯λ➜>]\s*$').hasMatch(visible) &&
+      RegExp(r'(?:(?<!\d)[#%]|[\$❯λ➜>])\s*$').hasMatch(visible) &&
       fullLine == visible.trimRight();
   if (fullLine.isEmpty) {
     return McpTerminalInputState(clearLineSequence: clearSeq);
@@ -325,6 +369,140 @@ McpTerminalInputState inspectTerminalPendingInput(
     pendingInput: pending,
     isAltBuffer: false,
     clearLineSequence: clearSeq,
+  );
+}
+
+String _terminalStateSignature(Terminal terminal) {
+  final buf = terminal.buffer;
+  final total = buf.lines.length;
+  final absY = total == 0 ? 0 : buf.absoluteCursorY.clamp(0, total - 1);
+  final curLine = total == 0 ? '' : buf.lines[absY].getText().trimRight();
+  final prevLine = absY > 0 ? buf.lines[absY - 1].getText().trimRight() : '';
+  return '${buf.isAltBuffer}|$total|$absY|${buf.cursorX}|$prevLine|$curLine';
+}
+
+/// Captures a lightweight position marker before writing to [terminal].
+McpTerminalMarker captureTerminalStateMarker(Terminal terminal) {
+  final buf = terminal.buffer;
+  final total = buf.lines.length;
+  final absY = total == 0 ? 0 : buf.absoluteCursorY.clamp(0, total - 1);
+  final anchorStart = (absY - 3).clamp(0, absY);
+  final anchors = <String>[
+    for (var i = anchorStart; i < absY; i++)
+      buf.lines[i].getText().trimRight(),
+  ];
+  return McpTerminalMarker(
+    absY: absY,
+    cursorX: buf.cursorX,
+    totalLines: total,
+    isAltBuffer: buf.isAltBuffer,
+    signature: _terminalStateSignature(terminal),
+    anchorLines: anchors,
+  );
+}
+
+/// Extracts clean rendered plain text written to [terminal] since [marker].
+McpTerminalDelta extractTerminalDelta(
+  Terminal terminal,
+  McpTerminalMarker marker, {
+  int maxBytes = 262144,
+  bool trimTrailingPrompt = false,
+}) {
+  final buf = terminal.buffer;
+  final total = buf.lines.length;
+  final absY = total == 0 ? 0 : buf.absoluteCursorY.clamp(0, total - 1);
+  final sig = _terminalStateSignature(terminal);
+
+  if (total == 0) {
+    return McpTerminalDelta(
+      output: '',
+      lineCount: 0,
+      truncated: false,
+      signature: sig,
+      absY: 0,
+      totalLines: 0,
+      isAltBuffer: buf.isAltBuffer,
+    );
+  }
+
+  var startIdx = marker.absY.clamp(0, total - 1);
+  var truncated = false;
+
+  // If the scrollback ring buffer reached maxLines and evicted older lines,
+  // relocate the command start line via anchor lines captured before writing.
+  if (!buf.isAltBuffer && marker.anchorLines.isNotEmpty) {
+    final anchorLen = marker.anchorLines.length;
+    bool matchesAt(int start) {
+      if (start < 0 || start + anchorLen > total) return false;
+      for (var j = 0; j < anchorLen; j++) {
+        if (buf.lines[start + j].getText().trimRight() !=
+            marker.anchorLines[j]) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    final expectedAnchorStart = marker.absY - anchorLen;
+    if (!matchesAt(expectedAnchorStart)) {
+      var found = -1;
+      for (var s = (expectedAnchorStart - 1).clamp(0, total - anchorLen);
+          s >= 0;
+          s--) {
+        if (matchesAt(s)) {
+          found = s;
+          break;
+        }
+      }
+      if (found >= 0) {
+        startIdx = (found + anchorLen).clamp(0, total - 1);
+      } else {
+        startIdx = 0;
+        truncated = true;
+      }
+    }
+  }
+
+  var lastNonEmpty = absY;
+  for (var i = total - 1; i > lastNonEmpty; i--) {
+    if (buf.lines[i].getText().trimRight().isNotEmpty) {
+      lastNonEmpty = i;
+      break;
+    }
+  }
+  final endExclusive = (lastNonEmpty + 1).clamp(startIdx, total);
+  final lines = <String>[
+    for (var i = startIdx; i < endExclusive; i++)
+      buf.lines[i].getText().trimRight(),
+  ];
+
+  if (trimTrailingPrompt && lines.length >= 2) {
+    lines.removeLast();
+  }
+  while (lines.isNotEmpty && lines.last.isEmpty) {
+    lines.removeLast();
+  }
+
+  var text = lines.join('\n');
+  final encoded = utf8.encode(text);
+  if (encoded.length > maxBytes) {
+    truncated = true;
+    // Keep the tail bytes (most recent output / error summary) without splitting UTF-8.
+    var startByte = encoded.length - maxBytes;
+    while (startByte < encoded.length && (encoded[startByte] & 0xC0) == 0x80) {
+      startByte++;
+    }
+    text = utf8.decode(encoded.sublist(startByte), allowMalformed: true);
+  }
+
+  return McpTerminalDelta(
+    output: text,
+    lineCount: text.isEmpty ? 0 : text.split('\n').length,
+    truncated: truncated,
+    signature: sig,
+    absY: absY,
+    totalLines: total,
+    isAltBuffer: buf.isAltBuffer,
   );
 }
 
@@ -411,6 +589,28 @@ class AppControllerMcpGateway implements McpTerminalGateway {
   }
 
   @override
+  McpTerminalMarker captureTerminalMarker(String sessionId) {
+    final item = _requireSession(sessionId);
+    return captureTerminalStateMarker(item.terminal);
+  }
+
+  @override
+  McpTerminalDelta readTerminalDelta(
+    String sessionId,
+    McpTerminalMarker marker, {
+    int maxBytes = 262144,
+    bool trimTrailingPrompt = false,
+  }) {
+    final item = _requireSession(sessionId);
+    return extractTerminalDelta(
+      item.terminal,
+      marker,
+      maxBytes: maxBytes,
+      trimTrailingPrompt: trimTrailingPrompt,
+    );
+  }
+
+  @override
   void writeTerminal(String sessionId, String rawData) {
     final item = _requireSession(sessionId);
     if (item.phase == SessionPhase.disconnected ||
@@ -418,31 +618,6 @@ class AppControllerMcpGateway implements McpTerminalGateway {
       throw StateError('会话 ${item.id} 当前未连接 (${item.phase.name})，无法写入');
     }
     _controller.executeCommandInSession(sessionId, rawData, autoEnter: false);
-  }
-
-  @override
-  Future<SshExecResult> execCommand(
-    String sessionId,
-    String command, {
-    int timeoutSecs = 30,
-    int maxOutputBytes = 262144,
-  }) async {
-    final item = _requireSession(sessionId);
-    if (item.isLocal) {
-      throw StateError(
-        '会话 $sessionId 是本地终端（无 SSH exec 通道），请改用 write_terminal + read_terminal 控制',
-      );
-    }
-    if (item.phase != SessionPhase.connected &&
-        item.phase != SessionPhase.sftpProgress) {
-      throw StateError('SSH 会话 $sessionId 当前状态为 ${item.phase.name}，尚未就绪');
-    }
-    return _controller.execCommand(
-      sessionId,
-      command,
-      timeoutSecs: timeoutSecs,
-      maxOutputBytes: maxOutputBytes,
-    );
   }
 
   @override

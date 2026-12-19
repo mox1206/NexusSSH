@@ -1,22 +1,30 @@
 import 'dart:async';
 
-/// Permission policy controlling what MCP clients are allowed to do.
+/// Permission policy controlling what an MCP client is allowed to do on a
+/// specific shared host or local terminal.
 enum McpAccessPolicy {
-  /// Only read-only tools are permitted (list sessions/hosts, read terminal, SFTP list/read).
-  readOnly('read_only', '仅只读', '只允许查看手动共享的终端和已授权的 SFTP 目录，禁止执行命令或修改文件'),
-
-  /// Every write/exec/connect action requires an explicit in-app confirmation prompt.
-  confirmWrites(
-    'confirm_writes',
-    '写入与执行需确认（推荐）',
-    '仅开放手动共享的内容，所有执行、交互、建连与文件写入均逐次确认',
+  /// Only read-only tools are permitted (list sessions/hosts, read terminal,
+  /// SFTP list/read, and connecting whitelisted hosts).
+  readOnly(
+    'read_only',
+    '仅只读',
+    '仅允许查看终端与读取文件，禁止执行命令、输入与写入',
   ),
 
-  /// Normal writes proceed automatically on user-trusted sessions; untrusted sessions & high-risk commands still prompt.
-  sessionAutoApprove(
-    'session_auto_approve',
-    '限时授权 SSH 命令',
-    '可对当前客户端和连接授权 5 分钟的独立 SSH 命令。高危命令、终端输入、建连和文件写入仍逐次确认',
+  /// Normal commands, terminal input, and file writes proceed automatically;
+  /// high-risk commands and terminal input conflicts require confirmation.
+  confirmHighRisk(
+    'confirm_high_risk',
+    '高危弹窗',
+    '常规操作与文件写入直接放行，仅高危命令或冲突时弹窗',
+  ),
+
+  /// All commands, terminal input, and file writes proceed without prompts
+  /// (only uncommitted terminal input conflicts pause to protect user drafts).
+  allowAll(
+    'allow_all',
+    '完全放行',
+    '所有命令、终端输入与文件写入放行，仅保护未提交草稿',
   );
 
   const McpAccessPolicy(this.storageValue, this.label, this.description);
@@ -29,7 +37,7 @@ enum McpAccessPolicy {
     for (final p in values) {
       if (p.storageValue == raw) return p;
     }
-    return McpAccessPolicy.confirmWrites;
+    return McpAccessPolicy.confirmHighRisk;
   }
 }
 
@@ -124,8 +132,6 @@ class McpConfig {
     this.enabled = false,
     this.port = 47321,
     this.token = '',
-    this.policy = McpAccessPolicy.confirmWrites,
-    this.defaultExecTimeoutSec = 30,
     this.maxOutputBytes = 262144,
     this.approvalTimeoutSec = 90,
     this.notification = const McpNotificationConfig(),
@@ -134,8 +140,6 @@ class McpConfig {
   final bool enabled;
   final int port;
   final String token;
-  final McpAccessPolicy policy;
-  final int defaultExecTimeoutSec;
   final int maxOutputBytes;
   final int approvalTimeoutSec;
   final McpNotificationConfig notification;
@@ -146,8 +150,6 @@ class McpConfig {
     bool? enabled,
     int? port,
     String? token,
-    McpAccessPolicy? policy,
-    int? defaultExecTimeoutSec,
     int? maxOutputBytes,
     int? approvalTimeoutSec,
     McpNotificationConfig? notification,
@@ -156,9 +158,6 @@ class McpConfig {
       enabled: enabled ?? this.enabled,
       port: port ?? this.port,
       token: token ?? this.token,
-      policy: policy ?? this.policy,
-      defaultExecTimeoutSec:
-          defaultExecTimeoutSec ?? this.defaultExecTimeoutSec,
       maxOutputBytes: maxOutputBytes ?? this.maxOutputBytes,
       approvalTimeoutSec: approvalTimeoutSec ?? this.approvalTimeoutSec,
       notification: notification ?? this.notification,
@@ -169,8 +168,6 @@ class McpConfig {
     return {
       'enabled': enabled,
       'port': port,
-      'policy': policy.storageValue,
-      'default_exec_timeout_sec': defaultExecTimeoutSec,
       'max_output_bytes': maxOutputBytes,
       'approval_timeout_sec': approvalTimeoutSec,
       'notification': notification.toJson(),
@@ -179,8 +176,6 @@ class McpConfig {
 
   factory McpConfig.fromJson(Map<String, dynamic> json) {
     final rawPort = (json['port'] as num?)?.toInt() ?? 47321;
-    final rawTimeout =
-        (json['default_exec_timeout_sec'] as num?)?.toInt() ?? 30;
     final rawMaxBytes = (json['max_output_bytes'] as num?)?.toInt() ?? 262144;
     final rawApprovalTimeout =
         (json['approval_timeout_sec'] as num?)?.toInt() ?? 90;
@@ -188,8 +183,6 @@ class McpConfig {
       enabled: json['enabled'] == true,
       port: rawPort.clamp(1024, 65535),
       token: (json['token'] as String? ?? '').trim(),
-      policy: McpAccessPolicy.fromStorage(json['policy'] as String?),
-      defaultExecTimeoutSec: rawTimeout.clamp(3, 300),
       maxOutputBytes: rawMaxBytes.clamp(8192, 1024 * 1024),
       approvalTimeoutSec: rawApprovalTimeout.clamp(15, 600),
       notification: McpNotificationConfig.fromJson(json['notification']),
@@ -201,12 +194,11 @@ enum McpApprovalDecision {
   deny,
   allowOnce,
   allowOnceAndClearInput,
-  allowSession,
 
   /// 内部结果：用户在超时时间内未做任何确认。
   timedOut,
 
-  /// 内部结果：确认请求被系统取消（如 MCP 服务停止、策略变更或应用锁定）。
+  /// 内部结果：确认请求被系统取消（如 MCP 服务停止、权限变更或应用锁定）。
   cancelled,
 }
 
@@ -224,8 +216,6 @@ class McpApprovalRequest {
     this.riskReason,
     this.pendingUserInput,
     this.canClearInput = false,
-    this.alreadyAutoApproved = false,
-    this.canTrustExec = false,
     DateTime? createdAt,
     DateTime? expiresAt,
   }) : createdAt = createdAt ?? DateTime.now(),
@@ -252,11 +242,6 @@ class McpApprovalRequest {
   /// True when clearing the current shell input line before writing MCP input
   /// is supported (command write on non-alt-screen terminal).
   final bool canClearInput;
-
-  /// True when the request would normally have been auto-approved by policy or
-  /// session trust, and was paused specifically to avoid colliding with user input.
-  final bool alreadyAutoApproved;
-  final bool canTrustExec;
 
   final DateTime createdAt;
   final DateTime expiresAt;
@@ -339,31 +324,11 @@ class McpRiskAnalyzer {
     (RegExp(r':\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:'), '检测到 Fork 炸弹特征'),
   ];
 
-  static final List<(RegExp, String)> _sensitiveWritePathRules = [
-    (RegExp(r'^/etc/'), '修改系统配置目录 (/etc/)'),
-    (RegExp(r'^/boot/'), '修改引导目录 (/boot/)'),
-    (RegExp(r'^/(?:usr|bin|sbin|lib|lib64)/'), '修改系统二进制/库目录'),
-    (RegExp(r'(?:^|/)\.ssh/authorized_keys$'), '修改 SSH 授权密钥 (authorized_keys)'),
-    (RegExp(r'(?:^|/)\.ssh/id_'), '修改 SSH 私钥文件'),
-    (RegExp(r'^/etc/sudoers'), '修改 sudoers 权限配置'),
-  ];
-
   static McpRiskAssessment assessCommand(String command) {
     final trimmed = command.trim();
     if (trimmed.isEmpty) return McpRiskAssessment.safe;
     for (final (pattern, reason) in _commandRules) {
       if (pattern.hasMatch(trimmed)) {
-        return McpRiskAssessment(isHighRisk: true, reason: reason);
-      }
-    }
-    return McpRiskAssessment.safe;
-  }
-
-  static McpRiskAssessment assessWritePath(String remotePath) {
-    final normalized = remotePath.trim().replaceAll('\\', '/');
-    if (normalized.isEmpty) return McpRiskAssessment.safe;
-    for (final (pattern, reason) in _sensitiveWritePathRules) {
-      if (pattern.hasMatch(normalized)) {
         return McpRiskAssessment(isHighRisk: true, reason: reason);
       }
     }
@@ -378,22 +343,21 @@ class McpHostGrant {
   const McpHostGrant({
     required this.hostId,
     required this.targetHash,
-    this.sftpRoot,
+    this.policy = McpAccessPolicy.confirmHighRisk,
   });
 
   final String hostId;
   final String targetHash;
-  final String? sftpRoot;
+  final McpAccessPolicy policy;
 
   McpHostGrant copyWith({
     String? targetHash,
-    String? sftpRoot,
-    bool clearSftpRoot = false,
+    McpAccessPolicy? policy,
   }) {
     return McpHostGrant(
       hostId: hostId,
       targetHash: targetHash ?? this.targetHash,
-      sftpRoot: clearSftpRoot ? null : (sftpRoot ?? this.sftpRoot),
+      policy: policy ?? this.policy,
     );
   }
 
@@ -401,16 +365,15 @@ class McpHostGrant {
     return {
       'host_id': hostId,
       'target_hash': targetHash,
-      if (sftpRoot != null && sftpRoot!.isNotEmpty) 'sftp_root': sftpRoot,
+      'policy': policy.storageValue,
     };
   }
 
   factory McpHostGrant.fromJson(Map<String, dynamic> json) {
-    final rawRoot = (json['sftp_root'] as String?)?.trim();
     return McpHostGrant(
       hostId: (json['host_id'] as String? ?? '').trim(),
       targetHash: (json['target_hash'] as String? ?? '').trim(),
-      sftpRoot: (rawRoot != null && rawRoot.isNotEmpty) ? rawRoot : null,
+      policy: McpAccessPolicy.fromStorage(json['policy'] as String?),
     );
   }
 }

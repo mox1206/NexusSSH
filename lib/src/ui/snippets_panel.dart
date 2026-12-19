@@ -3,6 +3,7 @@ import 'package:nexus_ssh/src/models/snippet_template.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 
 class SnippetsPanel extends StatefulWidget {
   const SnippetsPanel({
@@ -156,11 +157,10 @@ class _SnippetsPanelState extends State<SnippetsPanel> {
       } else {
         await widget.controller.copySensitiveText(item.command);
         if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('已复制命令: ${item.title}'),
-            duration: const Duration(seconds: 1),
-          ),
+        AppToast.success(
+          context,
+          '已复制命令: ${item.title}',
+          duration: const Duration(milliseconds: 1800),
         );
       }
       return;
@@ -195,11 +195,10 @@ class _SnippetsPanelState extends State<SnippetsPanel> {
     } else {
       await widget.controller.copySensitiveText(result.renderedCommand);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('已复制渲染后的命令: ${item.title}'),
-          duration: const Duration(seconds: 1),
-        ),
+      AppToast.success(
+        context,
+        '已复制渲染后的命令: ${item.title}',
+        duration: const Duration(milliseconds: 1800),
       );
     }
   }

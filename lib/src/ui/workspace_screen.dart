@@ -6,10 +6,12 @@ import 'package:flutter/services.dart';
 import 'package:nexus_ssh/src/desktop/desktop_shortcuts.dart';
 import 'package:nexus_ssh/src/mcp/mcp_overlay.dart';
 import 'package:nexus_ssh/src/mcp/mcp_scope.dart';
+import 'package:nexus_ssh/src/mcp/ui/mcp_status_indicator.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_lock_settings_dialog.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 import 'package:nexus_ssh/src/ui/ssh_auth_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_editor_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_key_dialog.dart';
@@ -685,12 +687,14 @@ class _DesktopSidebar extends StatelessWidget {
     try {
       final res = await controller.syncWebDav();
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(res.message)));
+      if (res.ok) {
+        AppToast.success(context, res.message);
+      } else {
+        AppToast.error(context, res.message);
+      }
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('同步失败: $e')));
+      AppToast.error(context, '同步失败: $e');
     }
   }
 
@@ -986,6 +990,7 @@ class _ExpandedSidebarContent extends StatelessWidget {
         ),
 
         // 5. Equal-width Icon Utility Dock Footer
+        McpSidebarStatusBanner(controller: controller),
         const Divider(
           height: 1,
           thickness: 0.8,
@@ -1238,6 +1243,11 @@ class _CollapsedSidebarContent extends StatelessWidget {
           const Spacer(),
 
         // Compact vertical utility dock
+        McpCompactStatusButton(
+          controller: controller,
+          size: 32,
+          margin: const EdgeInsets.only(bottom: 6),
+        ),
         Container(width: 28, height: 0.8, color: NexusColors.borderSubtle),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 8),

@@ -8,6 +8,7 @@ import 'package:nexus_ssh/src/mcp/ui/mcp_security_tab.dart';
 import 'package:nexus_ssh/src/mcp/ui/mcp_settings_dialogs.dart';
 import 'package:nexus_ssh/src/mcp/ui/mcp_settings_widgets.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 
 enum _McpPanelTab { clients, security, audit }
 
@@ -51,13 +52,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
       } catch (_) {}
     });
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('已复制 $label'),
-        backgroundColor: NexusColors.bgElevated,
-        duration: const Duration(seconds: 2),
-      ),
-    );
+    AppToast.success(context, '已复制 $label');
   }
 
   Future<void> _addClient() async {
@@ -78,11 +73,9 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
     if (!mounted || value == null) return;
     final ok = await service.addClient(value);
     if (!mounted || ok) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(service.lastError ?? '请使用唯一的客户端名称，最多可添加 16 个客户端'),
-        backgroundColor: NexusColors.bgElevated,
-      ),
+    AppToast.warning(
+      context,
+      service.lastError ?? '请使用唯一的客户端名称，最多可添加 16 个客户端',
     );
   }
 
@@ -91,37 +84,6 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
     final confirm = await showRevokeMcpClientDialog(context, clientName: name);
     if (!mounted || confirm != true || name != service.selectedClient) return;
     await service.removeClient();
-  }
-
-  Future<void> _chooseHostRoot(McpSharedHostView item) async {
-    final name = service.selectedClient;
-    final initialPath = item.grant.sftpRoot ?? '';
-    final onlineSession = item.onlineSessionId != null
-        ? service.gateway.findSession(item.onlineSessionId!)
-        : null;
-    final currentSftp = onlineSession?.currentSftpPath.trim() ?? '';
-    final result = await showDialog<String>(
-      context: context,
-      builder: (ctx) => ShareRemoteDirDialog(
-        clientName: name,
-        sessionTitle: item.host.name,
-        initialPath: initialPath,
-        currentSftpPath: McpService.validPath(currentSftp) ? currentSftp : null,
-      ),
-    );
-    if (!mounted || result == null || name != service.selectedClient) {
-      return;
-    }
-    if (result.isNotEmpty && !McpService.validPath(result)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请输入规范的绝对路径，例如 /app'),
-          backgroundColor: NexusColors.bgElevated,
-        ),
-      );
-      return;
-    }
-    service.setHostSftpRoot(item.host.id, result.isEmpty ? null : result);
   }
 
   Future<void> _pickSharedHosts() async {
@@ -148,26 +110,18 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
   Future<void> _applyPort() async {
     final parsed = int.tryParse(_portCtrl.text.trim());
     if (parsed == null || parsed < 1024 || parsed > 65535) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请输入 1024 ~ 65535 之间的有效端口号'),
-          backgroundColor: NexusColors.rose,
-        ),
-      );
+      AppToast.error(context, '请输入 1024 ~ 65535 之间的有效端口号');
       return;
     }
     setState(() => _applyingPort = true);
     try {
       final ok = await service.updatePort(parsed);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            ok ? '已应用端口 127.0.0.1:$parsed' : (service.lastError ?? '端口绑定失败'),
-          ),
-          backgroundColor: ok ? NexusColors.bgElevated : NexusColors.rose,
-        ),
-      );
+      if (ok) {
+        AppToast.success(context, '已应用端口 127.0.0.1:$parsed');
+      } else {
+        AppToast.error(context, service.lastError ?? '端口绑定失败');
+      }
     } finally {
       if (mounted) setState(() => _applyingPort = false);
     }
@@ -193,7 +147,6 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                   onCopyText: _copyText,
                   onAddClient: _addClient,
                   onRemoveClient: _removeClient,
-                  onChooseHostRoot: _chooseHostRoot,
                   onPickSharedHosts: _pickSharedHosts,
                 ),
               _McpPanelTab.security => McpSecurityTab(

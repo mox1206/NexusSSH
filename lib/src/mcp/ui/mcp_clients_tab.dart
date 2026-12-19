@@ -3,6 +3,7 @@ import 'package:nexus_ssh/src/mcp/mcp_models.dart';
 import 'package:nexus_ssh/src/mcp/mcp_service.dart';
 import 'package:nexus_ssh/src/mcp/ui/mcp_settings_widgets.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 
 enum _ClientConfigTab { antigravity, claudeCli, claudeJson }
 
@@ -14,7 +15,6 @@ class McpClientsTab extends StatefulWidget {
     required this.onCopyText,
     required this.onAddClient,
     required this.onRemoveClient,
-    required this.onChooseHostRoot,
     required this.onPickSharedHosts,
   });
 
@@ -23,7 +23,6 @@ class McpClientsTab extends StatefulWidget {
   final Future<void> Function(String label, String text) onCopyText;
   final Future<void> Function() onAddClient;
   final Future<void> Function() onRemoveClient;
-  final Future<void> Function(McpSharedHostView item) onChooseHostRoot;
   final Future<void> Function() onPickSharedHosts;
 
   @override
@@ -66,7 +65,6 @@ class _McpClientsTabState extends State<McpClientsTab> {
     final sharedHosts = service.sharedHosts;
     final validHostCount = sharedHosts.where((h) => !h.targetChanged).length;
     final tempSessions = service.tempSharedSessions;
-    final trustedCount = service.trustedSessionIds.length;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -212,11 +210,9 @@ class _McpClientsTabState extends State<McpClientsTab> {
                                     setState(() => _revealToken = false);
                                     final ok = await service.regenerateToken();
                                     if (!context.mounted || !ok) return;
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      const SnackBar(
-                                        content: Text('已重新生成访问令牌，请更新客户端配置'),
-                                        backgroundColor: NexusColors.bgElevated,
-                                      ),
+                                    AppToast.success(
+                                      context,
+                                      '已重新生成访问令牌，请更新客户端配置',
                                     );
                                   },
                           ),
@@ -345,7 +341,7 @@ class _McpClientsTabState extends State<McpClientsTab> {
 
         const SizedBox(height: 12),
 
-        // Card 2: Persistent Shared Hosts & SFTP Roots
+        // Card 2: Persistent Shared Hosts
         Container(
           padding: const EdgeInsets.all(13),
           decoration: BoxDecoration(
@@ -359,7 +355,7 @@ class _McpClientsTabState extends State<McpClientsTab> {
               Row(
                 children: [
                   const Text(
-                    '共享主机与目录',
+                    '共享主机白名单',
                     style: TextStyle(
                       fontSize: 12.6,
                       fontWeight: FontWeight.w600,
@@ -395,53 +391,6 @@ class _McpClientsTabState extends State<McpClientsTab> {
                     ),
                   ),
                   const Spacer(),
-                  if (trustedCount > 0) ...[
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: NexusColors.amber.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(99),
-                        border: Border.all(
-                          color: NexusColors.amber.withValues(alpha: 0.35),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.gpp_maybe_rounded,
-                            size: 13,
-                            color: NexusColors.amber,
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '$trustedCount 个限时授权',
-                            style: const TextStyle(
-                              fontSize: 10.8,
-                              fontWeight: FontWeight.w600,
-                              color: NexusColors.amber,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          InkWell(
-                            onTap: service.revokeClientTrust,
-                            child: const Text(
-                              '撤销',
-                              style: TextStyle(
-                                fontSize: 10.8,
-                                fontWeight: FontWeight.w700,
-                                color: NexusColors.rose,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
                   TextButton.icon(
                     onPressed: service.savedHosts.isEmpty
                         ? null
@@ -492,7 +441,8 @@ class _McpClientsTabState extends State<McpClientsTab> {
                         final item = sharedHosts[index];
                         return McpSharedHostRow(
                           item: item,
-                          onPickRoot: () => widget.onChooseHostRoot(item),
+                          onPolicyChanged: (policy) =>
+                              service.setHostPolicy(item.host.id, policy),
                           onReauthorize: () =>
                               service.reauthorizeHostGrant(item.host.id),
                           onRemove: () =>
@@ -526,7 +476,7 @@ class _McpClientsTabState extends State<McpClientsTab> {
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
-                          '当前有 ${tempSessions.length} 个临时授权会话（仅本次有效，未加入白名单）',
+                          '当前有 ${tempSessions.length} 个临时授权会话（仅本次有效，按高危弹窗执行）',
                           style: const TextStyle(
                             fontSize: 11.1,
                             color: NexusColors.amber,
@@ -555,7 +505,7 @@ class _McpClientsTabState extends State<McpClientsTab> {
               ],
               const SizedBox(height: 7),
               const Text(
-                '共享白名单与目录经加密持久化保存；修改主机地址、端口或用户名后将自动暂停授权。',
+                '每个客户端可为每台白名单主机独立设置权限（仅只读 / 高危弹窗 / 完全放行），白名单主机直连无需弹窗；修改主机地址、端口或用户名后将自动暂停授权。',
                 style: TextStyle(fontSize: 11, color: NexusColors.textMuted),
               ),
             ],
@@ -572,14 +522,69 @@ class _McpClientsTabState extends State<McpClientsTab> {
           ),
           clipBehavior: Clip.antiAlias,
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               McpCompactSwitchTile(
                 icon: Icons.terminal_outlined,
                 title: '允许访问本地终端',
-                subtitle: '开启后「${service.selectedClient}」可直接打开与读写本地终端，无需确认打开',
+                subtitle: service.allowLocal
+                    ? '「${service.selectedClient}」可直接打开并访问本地终端，按下方权限级别控制执行'
+                    : '开启后可为「${service.selectedClient}」单独配置本地终端权限',
                 value: service.allowLocal,
                 onChanged: (v) => service.setDiscovery(local: v),
               ),
+              if (service.allowLocal)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(39, 0, 13, 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        alignment: WrapAlignment.start,
+                        spacing: 6,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          const Text(
+                            '本地终端权限：',
+                            style: TextStyle(
+                              fontSize: 11.2,
+                              color: NexusColors.textSecondary,
+                            ),
+                          ),
+                          for (final p in McpAccessPolicy.values)
+                            McpTabChip(
+                              label: p.label,
+                              selected: service.localPolicy == p,
+                              onTap: () => service.setLocalPolicy(p),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      SizedBox(
+                        height: 18,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            service.localPolicy.description,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            strutStyle: const StrutStyle(
+                              fontSize: 10.6,
+                              height: 1.35,
+                              forceStrutHeight: true,
+                            ),
+                            style: const TextStyle(
+                              fontSize: 10.6,
+                              height: 1.35,
+                              color: NexusColors.textMuted,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               const Divider(
                 height: 1,
                 thickness: 0.7,
@@ -588,7 +593,7 @@ class _McpClientsTabState extends State<McpClientsTab> {
               McpCompactSwitchTile(
                 icon: Icons.dns_outlined,
                 title: '允许申请临时连接未授权主机',
-                subtitle: '开启后可查询未在白名单内的主机并弹窗申请连接，同意后仅本次会话有效',
+                subtitle: '开启后可查询非白名单主机并弹窗申请连接，同意后仅本次会话有效（按高危弹窗执行）',
                 value: service.allowHostList,
                 onChanged: (v) => service.setDiscovery(hosts: v),
               ),

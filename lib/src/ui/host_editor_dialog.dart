@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 import 'package:path/path.dart' as p;
 
 class HostEditorResult {
@@ -379,8 +380,7 @@ class _HostEditorDialogState extends State<HostEditorDialog> {
         draft = await widget.controller.saveHost(draft);
       } catch (e) {
         if (!mounted) return;
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('保存失败: $e')));
+        AppToast.error(context, '保存失败: $e');
         return;
       }
     }

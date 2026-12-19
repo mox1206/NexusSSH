@@ -52,17 +52,17 @@ class McpProtocolHandler {
 
   static const String serverInstructions =
       'Nexus SSH local MCP server. '
-      'Call list_sessions first. Only explicitly shared terminals are visible. '
-      'SFTP requires a separately shared absolute directory. Do not request credentials. '
-      'For connected SSH sessions, prefer exec_command to run non-interactive commands '
-      'with exact stdout, stderr, and exit_code without disturbing the visible terminal. '
-      'Use write_terminal only with user approval. Authentication prompts are private. '
-      'Use sftp_list_dir, sftp_read_file, and sftp_write_file to inspect or edit remote files reliably.';
+      'Call list_sessions first. Only explicitly shared terminals are visible, each with its client-specific access_policy (read_only, confirm_high_risk, or allow_all). '
+      'Do not request credentials. '
+      'All command execution runs synchronously in the visible foreground terminal via write_terminal + read_terminal (unified for both SSH and local/WSL sessions). '
+      'When write_terminal sends a command with press_enter=true, it waits until the command settles back at a clean shell prompt (or wait_ms expires) and returns clean rendered incremental output plus completed/waiting_for_auth/in_alt_screen flags. '
+      'If waiting_for_auth is true, ask the user to complete password/SSO authentication in Nexus SSH before continuing. '
+      'Use sftp_list_dir, sftp_read_file, and sftp_write_file to inspect or edit remote files directly on shared SSH sessions.';
 
   static final List<Map<String, dynamic>> toolDefinitions = [
     {
       'name': 'list_sessions',
-      'description': 'List explicitly shared terminals, including session_id, phase, any shared_sftp_root and the command approval state.',
+      'description': 'List explicitly shared terminals, including session_id, phase, and the effective access_policy for this client.',
       'inputSchema': {
         'type': 'object',
         'properties': <String, dynamic>{},
@@ -100,7 +100,7 @@ class McpProtocolHandler {
     },
     {
       'name': 'write_terminal',
-      'description': 'Write text, a command, or a control key to an open visible terminal PTY (works for both SSH and local/WSL terminals). Optionally waits briefly and returns the updated terminal output.',
+      'description': 'Write a command, text, or control key to an open foreground terminal PTY (unified for both SSH and local/WSL terminals). For commands with press_enter=true, waits until the command returns to a clean prompt (or wait_ms expires) and returns rendered incremental output with completed/waiting_for_auth/in_alt_screen status.',
       'inputSchema': {
         'type': 'object',
         'properties': {
@@ -133,43 +133,17 @@ class McpProtocolHandler {
           'wait_ms': {
             'type': 'integer',
             'minimum': 0,
-            'maximum': 5000,
-            'description': 'Optional milliseconds to wait after writing before returning a terminal tail snapshot (default 300, set 0 to skip snapshot).',
+            'maximum': 30000,
+            'description': 'Maximum milliseconds to wait for foreground output / prompt completion (default 3000 for Enter commands, 300 otherwise; set 0 to return immediately without waiting).',
           },
           'read_lines': {
             'type': 'integer',
             'minimum': 1,
             'maximum': 400,
-            'description': 'Number of tail lines to include when wait_ms > 0 (default 60).',
+            'description': 'Number of viewport lines to include if the terminal enters full-screen alt-buffer mode (default 60).',
           },
         },
         'required': ['session_id'],
-        'additionalProperties': false,
-      },
-      'annotations': {'readOnlyHint': false, 'destructiveHint': true},
-    },
-    {
-      'name': 'exec_command',
-      'description': 'Execute a command on a connected SSH session over an independent SSH exec channel, returning exact stdout, stderr, exit_code, timed_out, and truncated flags without disturbing the interactive terminal UI.',
-      'inputSchema': {
-        'type': 'object',
-        'properties': {
-          'session_id': {
-            'type': 'string',
-            'description': 'Connected SSH session_id from list_sessions.',
-          },
-          'command': {
-            'type': 'string',
-            'description': 'Shell command to execute remotely.',
-          },
-          'timeout_secs': {
-            'type': 'integer',
-            'minimum': 1,
-            'maximum': 300,
-            'description': 'Execution timeout in seconds (default 30).',
-          },
-        },
-        'required': ['session_id', 'command'],
         'additionalProperties': false,
       },
       'annotations': {'readOnlyHint': false, 'destructiveHint': true},
@@ -250,7 +224,7 @@ class McpProtocolHandler {
           },
           'path': {
             'type': 'string',
-            'description': 'Absolute directory within shared_sftp_root. Omit to list the shared directory.',
+            'description': 'Remote directory path to list. Omit or leave empty to list the remote home/default directory.',
           },
         },
         'required': ['session_id'],
@@ -270,7 +244,7 @@ class McpProtocolHandler {
           },
           'path': {
             'type': 'string',
-            'description': 'Absolute file path within shared_sftp_root.',
+            'description': 'Remote file path to read.',
           },
           'max_bytes': {
             'type': 'integer',
@@ -296,7 +270,7 @@ class McpProtocolHandler {
           },
           'path': {
             'type': 'string',
-            'description': 'Absolute destination within shared_sftp_root.',
+            'description': 'Remote destination file path.',
           },
           'content': {
             'type': 'string',

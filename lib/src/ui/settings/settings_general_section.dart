@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/desktop/desktop_tray_service.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
+import 'package:nexus_ssh/src/ui/app_toast.dart';
 import 'package:nexus_ssh/src/ui/settings/settings_shared.dart';
 
 class SettingsGeneralSection extends StatelessWidget {
@@ -91,17 +92,16 @@ class SettingsGeneralSection extends StatelessWidget {
                       final err = await controller
                           .setExplorerContextMenuEnabled(enabled);
                       if (!context.mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            err != null
-                                ? '设置系统右键菜单失败: $err'
-                                : (enabled
-                                      ? '已添加到资源管理器右键菜单（在 Nexus SSH 中打开终端）'
-                                      : '已从资源管理器右键菜单移除'),
-                          ),
-                        ),
-                      );
+                      if (err != null) {
+                        AppToast.error(context, '设置系统右键菜单失败: $err');
+                      } else {
+                        AppToast.success(
+                          context,
+                          enabled
+                              ? '已添加到资源管理器右键菜单（在 Nexus SSH 中打开终端）'
+                              : '已从资源管理器右键菜单移除',
+                        );
+                      }
                     },
             ),
           ),
