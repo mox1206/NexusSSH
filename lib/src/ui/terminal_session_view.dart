@@ -803,8 +803,13 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
     final isConnected = session.phase == SessionPhase.connected;
     final canReconnect =
         !session.pendingLazyConnect &&
+        !session.autoReconnecting &&
         (session.phase == SessionPhase.disconnected ||
             session.phase == SessionPhase.error);
+    final showBottomReconnectBanner =
+        !session.pendingLazyConnect &&
+        (session.autoReconnecting ||
+            (canReconnect && session.showReconnectBanner));
 
     return Column(
       children: [
@@ -1057,13 +1062,17 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                 )
               else if (!session.isLocal)
                 _topBarActionIcon(
-                  tooltip: widget.isMobile ? '关闭当前会话' : '断开连接',
+                  tooltip: widget.isMobile
+                      ? '关闭当前会话'
+                      : (session.autoReconnecting ? '取消自动重连' : '断开连接'),
                   icon: Icons.power_settings_new_rounded,
                   size: 16.5,
                   color: NexusColors.rose,
                   onPressed: () {
                     if (widget.isMobile) {
                       widget.controller.closeSessionTab(session.id);
+                    } else if (session.autoReconnecting) {
+                      widget.controller.cancelAutoReconnect(session.id);
                     } else {
                       widget.controller.disconnectSession(session.id);
                     }
@@ -1175,7 +1184,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                               ),
                             ),
                           ),
-                        if (canReconnect)
+                        if (showBottomReconnectBanner)
                           Positioned(
                             left: 14,
                             right: 14,
@@ -1183,19 +1192,45 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                             child: Center(
                               child: ConstrainedBox(
                                 constraints: const BoxConstraints(
-                                  maxWidth: 520,
+                                  maxWidth: 540,
                                 ),
                                 child: _DisconnectedFloatingBanner(
                                   isError: session.phase == SessionPhase.error,
                                   isLocal: session.isLocal,
-                                  message: session.statusMessage.isNotEmpty
-                                      ? session.statusMessage
-                                      : '连接已断开',
+                                  isAutoReconnecting: session.autoReconnecting,
+                                  autoReconnectAttempt:
+                                      session.autoReconnectAttempt,
+                                  maxAutoReconnectAttempts:
+                                      widget.controller.maxAutoReconnectAttempts,
+                                  autoReconnectCountdownSeconds:
+                                      session.autoReconnectCountdownSeconds,
+                                  autoReconnectExhausted:
+                                      session.autoReconnectExhausted,
+                                  pausedForInteraction:
+                                      session.autoReconnectPausedForInteraction,
+                                  message: session.autoReconnecting
+                                      ? (session.autoReconnectReason.isNotEmpty
+                                            ? session.autoReconnectReason
+                                            : session.statusMessage)
+                                      : (session.statusMessage.isNotEmpty
+                                            ? session.statusMessage
+                                            : '连接已断开'),
                                   onReconnect: () {
                                     widget.controller.reconnectSession(
                                       session.id,
                                     );
                                     _activateKeyboard();
+                                  },
+                                  onRetryNow: () {
+                                    widget.controller.retryAutoReconnectNow(
+                                      session.id,
+                                    );
+                                    _activateKeyboard();
+                                  },
+                                  onCancelAutoReconnect: () {
+                                    widget.controller.cancelAutoReconnect(
+                                      session.id,
+                                    );
                                   },
                                   onClose: () => widget.controller
                                       .closeSessionTab(session.id),
@@ -1346,20 +1381,58 @@ class _DisconnectedFloatingBanner extends StatelessWidget {
   const _DisconnectedFloatingBanner({
     required this.isError,
     required this.isLocal,
+    required this.isAutoReconnecting,
+    required this.autoReconnectAttempt,
+    required this.maxAutoReconnectAttempts,
+    required this.autoReconnectCountdownSeconds,
+    required this.autoReconnectExhausted,
+    required this.pausedForInteraction,
     required this.message,
     required this.onReconnect,
+    required this.onRetryNow,
+    required this.onCancelAutoReconnect,
     required this.onClose,
   });
 
   final bool isError;
   final bool isLocal;
+  final bool isAutoReconnecting;
+  final int autoReconnectAttempt;
+  final int maxAutoReconnectAttempts;
+  final int autoReconnectCountdownSeconds;
+  final bool autoReconnectExhausted;
+  final bool pausedForInteraction;
   final String message;
   final VoidCallback onReconnect;
+  final VoidCallback onRetryNow;
+  final VoidCallback onCancelAutoReconnect;
   final VoidCallback onClose;
+
+  String get _title {
+    if (isAutoReconnecting) {
+      final progress = '$autoReconnectAttempt/$maxAutoReconnectAttempts';
+      if (pausedForInteraction) {
+        return '自动重连中 ($progress) · 等待验证';
+      }
+      if (autoReconnectCountdownSeconds > 0) {
+        return '连接已中断，${autoReconnectCountdownSeconds}s 后自动重连 ($progress)';
+      }
+      return '正在自动重连 ($progress)...';
+    }
+    if (autoReconnectExhausted) {
+      return '连接已断开（已自动重试 $maxAutoReconnectAttempts 次）';
+    }
+    if (isError) {
+      return isLocal ? '本地终端启动失败' : '连接异常';
+    }
+    return isLocal ? '本地终端已退出' : 'SSH 会话已断开';
+  }
 
   @override
   Widget build(BuildContext context) {
-    final accent = isError ? NexusColors.rose : NexusColors.amber;
+    final accent = isAutoReconnecting
+        ? NexusColors.amber
+        : (isError ? NexusColors.rose : NexusColors.amber);
     return Material(
       color: NexusColors.bgElevated.withValues(alpha: 0.96),
       elevation: 10,
@@ -1383,13 +1456,24 @@ class _DisconnectedFloatingBanner extends StatelessWidget {
                 color: accent.withValues(alpha: 0.14),
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: Icon(
-                isError
-                    ? Icons.error_outline_rounded
-                    : Icons.link_off_rounded,
-                size: 16.5,
-                color: accent,
-              ),
+              child: isAutoReconnecting
+                  ? Center(
+                      child: SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: accent,
+                        ),
+                      ),
+                    )
+                  : Icon(
+                      isError
+                          ? Icons.error_outline_rounded
+                          : Icons.link_off_rounded,
+                      size: 16.5,
+                      color: accent,
+                    ),
             ),
             const SizedBox(width: 10),
             Expanded(
@@ -1398,9 +1482,7 @@ class _DisconnectedFloatingBanner extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    isError
-                        ? '连接异常'
-                        : (isLocal ? '本地终端已退出' : 'SSH 会话已断开'),
+                    _title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -1411,7 +1493,7 @@ class _DisconnectedFloatingBanner extends StatelessWidget {
                   ),
                   const SizedBox(height: 1),
                   Text(
-                    message,
+                    message.isNotEmpty ? message : '连接已断开',
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -1423,39 +1505,83 @@ class _DisconnectedFloatingBanner extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 8),
-            FilledButton.icon(
-              onPressed: onReconnect,
-              style: FilledButton.styleFrom(
-                backgroundColor: NexusColors.emerald,
-                foregroundColor: const Color(0xFF042219),
-                minimumSize: const Size(0, 30),
-                padding: const EdgeInsets.symmetric(horizontal: 11),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
+            if (isAutoReconnecting) ...[
+              if (autoReconnectCountdownSeconds > 0 && !pausedForInteraction) ...[
+                FilledButton.icon(
+                  onPressed: onRetryNow,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: NexusColors.emerald,
+                    foregroundColor: const Color(0xFF042219),
+                    minimumSize: const Size(0, 30),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  icon: const Icon(Icons.refresh_rounded, size: 14.5),
+                  label: const Text(
+                    '立即重试',
+                    style: TextStyle(
+                      fontSize: 11.8,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
+              TextButton(
+                onPressed: onCancelAutoReconnect,
+                style: TextButton.styleFrom(
+                  foregroundColor: NexusColors.textSecondary,
+                  minimumSize: const Size(0, 30),
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                child: const Text(
+                  '取消',
+                  style: TextStyle(
+                    fontSize: 11.8,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-              icon: const Icon(Icons.refresh_rounded, size: 14.5),
-              label: Text(
-                isLocal ? '重启' : '重连',
-                style: const TextStyle(
-                  fontSize: 11.8,
-                  fontWeight: FontWeight.w700,
+            ] else ...[
+              FilledButton.icon(
+                onPressed: onReconnect,
+                style: FilledButton.styleFrom(
+                  backgroundColor: NexusColors.emerald,
+                  foregroundColor: const Color(0xFF042219),
+                  minimumSize: const Size(0, 30),
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                icon: const Icon(Icons.refresh_rounded, size: 14.5),
+                label: Text(
+                  isLocal ? '重启' : (isError ? '重试' : '重连'),
+                  style: const TextStyle(
+                    fontSize: 11.8,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(width: 2),
-            IconButton(
-              tooltip: '关闭标签页',
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-              padding: EdgeInsets.zero,
-              onPressed: onClose,
-              icon: const Icon(
-                Icons.close_rounded,
-                size: 16,
-                color: NexusColors.textMuted,
+              const SizedBox(width: 2),
+              IconButton(
+                tooltip: '关闭标签页',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                padding: EdgeInsets.zero,
+                onPressed: onClose,
+                icon: const Icon(
+                  Icons.close_rounded,
+                  size: 16,
+                  color: NexusColors.textMuted,
+                ),
               ),
-            ),
+            ],
           ],
         ),
       ),

@@ -19,7 +19,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::models::{ConnectionTestResult, HostProfile, SessionStatusEvent};
+use crate::models::{
+    ConnectErrorKind, ConnectionTestResult, DisconnectKind, HostProfile, SessionStatusEvent,
+};
 use crate::store::{self, KnownHostCheck};
 
 use auth::authenticate_session;
@@ -411,12 +413,70 @@ fn format_tofu_rejection(profile: &HostProfile, rejection: &TofuRejection) -> St
     }
 }
 
+#[derive(Debug, Clone)]
+struct ConnectFailure {
+    kind: ConnectErrorKind,
+    message: String,
+}
+
+impl ConnectFailure {
+    fn network(message: impl Into<String>) -> Self {
+        Self {
+            kind: ConnectErrorKind::NetworkOrServer,
+            message: message.into(),
+        }
+    }
+
+    fn auth(message: impl Into<String>) -> Self {
+        Self {
+            kind: ConnectErrorKind::Authentication,
+            message: message.into(),
+        }
+    }
+
+    fn host_key(message: impl Into<String>) -> Self {
+        Self {
+            kind: ConnectErrorKind::HostKey,
+            message: message.into(),
+        }
+    }
+
+    fn config(message: impl Into<String>) -> Self {
+        Self {
+            kind: ConnectErrorKind::Configuration,
+            message: message.into(),
+        }
+    }
+}
+
+fn classify_session_disconnect(
+    user_initiated: bool,
+    saw_exit_signal: bool,
+    exit_code: Option<u32>,
+    had_transport_disconnect: bool,
+    had_write_failure: bool,
+) -> DisconnectKind {
+    if user_initiated {
+        DisconnectKind::UserInitiated
+    } else if had_write_failure || saw_exit_signal {
+        DisconnectKind::NetworkOrServer
+    } else if exit_code == Some(0) {
+        DisconnectKind::ShellExited
+    } else if had_transport_disconnect {
+        DisconnectKind::NetworkOrServer
+    } else if exit_code.is_some() {
+        DisconnectKind::ShellExited
+    } else {
+        DisconnectKind::NetworkOrServer
+    }
+}
+
 async fn connect_tcp_hop(
     profile: &HostProfile,
     session_id_for_tofu: Option<String>,
     connect_timeout: Duration,
-) -> Result<HopConnection, String> {
-    profile.validate()?;
+) -> Result<HopConnection, ConnectFailure> {
+    profile.validate().map_err(ConnectFailure::config)?;
     let config = build_client_config();
     let fingerprint_slot = Arc::new(Mutex::new(None));
     let tofu_rejection = Arc::new(Mutex::new(None));
@@ -446,24 +506,28 @@ async fn connect_tcp_hop(
     let mut handle = tokio::time::timeout(effective_timeout, tcp_connect_and_handshake)
         .await
         .map_err(|_| {
-            format!(
+            ConnectFailure::network(format!(
                 "连接超时 ({}:{}，超过 {} 秒)",
                 profile.host,
                 profile.port,
                 connect_timeout.as_secs()
-            )
+            ))
         })?
         .map_err(|e| {
             if let Some(rejection) = tofu_rejection.lock().ok().and_then(|g| g.clone()) {
-                format_tofu_rejection(profile, &rejection)
+                ConnectFailure::host_key(format_tofu_rejection(profile, &rejection))
             } else {
-                format!("无法连接到 {}:{}: {e}", profile.host, profile.port)
+                ConnectFailure::network(format!(
+                    "无法连接到 {}:{}: {e}",
+                    profile.host, profile.port
+                ))
             }
         })?;
 
     let latency_ms = started.elapsed().as_millis() as u64;
-    let auth_used =
-        authenticate_session(&mut handle, profile, session_id_for_auth.as_deref()).await?;
+    let auth_used = authenticate_session(&mut handle, profile, session_id_for_auth.as_deref())
+        .await
+        .map_err(ConnectFailure::auth)?;
     let server_fingerprint = fingerprint_slot
         .lock()
         .ok()
@@ -484,11 +548,11 @@ async fn connect_stream_hop<S>(
     profile: &HostProfile,
     session_id_for_tofu: Option<String>,
     connect_timeout: Duration,
-) -> Result<HopConnection, String>
+) -> Result<HopConnection, ConnectFailure>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    profile.validate()?;
+    profile.validate().map_err(ConnectFailure::config)?;
     let config = build_client_config();
     let fingerprint_slot = Arc::new(Mutex::new(None));
     let tofu_rejection = Arc::new(Mutex::new(None));
@@ -512,27 +576,28 @@ where
     )
     .await
     .map_err(|_| {
-        format!(
+        ConnectFailure::network(format!(
             "隧道握手超时 ({}:{}，超过 {} 秒)",
             profile.host,
             profile.port,
             connect_timeout.as_secs()
-        )
+        ))
     })?
     .map_err(|e| {
         if let Some(rejection) = tofu_rejection.lock().ok().and_then(|g| g.clone()) {
-            format_tofu_rejection(profile, &rejection)
+            ConnectFailure::host_key(format_tofu_rejection(profile, &rejection))
         } else {
-            format!(
+            ConnectFailure::network(format!(
                 "经由 ProxyJump 握手 {}:{} 失败: {e}",
                 profile.host, profile.port
-            )
+            ))
         }
     })?;
 
     let latency_ms = started.elapsed().as_millis() as u64;
-    let auth_used =
-        authenticate_session(&mut handle, profile, session_id_for_auth.as_deref()).await?;
+    let auth_used = authenticate_session(&mut handle, profile, session_id_for_auth.as_deref())
+        .await
+        .map_err(ConnectFailure::auth)?;
     let server_fingerprint = fingerprint_slot
         .lock()
         .ok()
@@ -679,9 +744,9 @@ async fn establish_authenticated_chain(
     profile: &HostProfile,
     session_id_for_tofu: Option<String>,
     connect_timeout: Duration,
-) -> Result<EstablishedSshChain, String> {
-    profile.validate()?;
-    let mut jump_chain = store::resolve_jump_chain(profile)?;
+) -> Result<EstablishedSshChain, ConnectFailure> {
+    profile.validate().map_err(ConnectFailure::config)?;
+    let mut jump_chain = store::resolve_jump_chain(profile).map_err(ConnectFailure::config)?;
 
     if jump_chain.is_empty() {
         let hop = connect_tcp_hop(profile, session_id_for_tofu, connect_timeout).await?;
@@ -751,7 +816,7 @@ async fn establish_authenticated_chain(
                     connect_stream_hop(stream, &hop, session_id_for_tofu.clone(), connect_timeout)
                         .await
                 }
-                Err(e) => Err(e),
+                Err(e) => Err(ConnectFailure::network(e)),
             }
         };
 
@@ -769,7 +834,10 @@ async fn establish_authenticated_chain(
                     rest.passphrase.zeroize();
                 }
                 disconnect_jump_handles(jump_handles).await;
-                return Err(format!("ProxyJump ({hop_label}) 连接失败: {err}"));
+                return Err(ConnectFailure {
+                    kind: err.kind,
+                    message: format!("ProxyJump ({hop_label}) 连接失败: {}", err.message),
+                });
             }
         };
 
@@ -816,7 +884,7 @@ async fn establish_authenticated_chain(
         Ok(pair) => pair,
         Err(err) => {
             disconnect_jump_handles(jump_handles).await;
-            return Err(err);
+            return Err(ConnectFailure::network(err));
         }
     };
 
@@ -832,10 +900,13 @@ async fn establish_authenticated_chain(
         Err(err) => {
             disconnect_jump_handles(jump_handles).await;
             if transport == ProxyJumpTransport::StdioExec {
-                return Err(format!(
-                    "{err}（已通过跳板机 {prev_jump_name} 尝试 stdio 转发，请确认跳板机可连通目标 {}:{} 且已安装 nc/socat/python3）",
-                    profile.host, profile.port
-                ));
+                return Err(ConnectFailure {
+                    kind: err.kind,
+                    message: format!(
+                        "{}（已通过跳板机 {prev_jump_name} 尝试 stdio 转发，请确认跳板机可连通目标 {}:{} 且已安装 nc/socat/python3）",
+                        err.message, profile.host, profile.port
+                    ),
+                });
             }
             return Err(err);
         }
@@ -910,7 +981,7 @@ pub fn test_connection_blocking(
                 ok: false,
                 latency_ms: 0,
                 server_fingerprint: None,
-                message: err,
+                message: err.message,
             },
         };
         profile.password.zeroize();
@@ -1096,6 +1167,7 @@ pub fn start_session(
                         session_id,
                         exit_code: None,
                         reason: "已取消连接".to_string(),
+                        kind: Some(DisconnectKind::UserInitiated),
                     });
                 }
                 return;
@@ -1105,7 +1177,9 @@ pub fn start_session(
                 if cleanup_session_for_gen(&session_id, generation) {
                     emit_status(SessionStatusEvent::Error {
                         session_id,
-                        message: err,
+                        message: err.message,
+                        retryable: err.kind.is_retryable(),
+                        error_kind: Some(err.kind),
                     });
                 }
                 return;
@@ -1134,6 +1208,7 @@ pub fn start_session(
                         session_id,
                         exit_code: None,
                         reason: "已主动断开连接".to_string(),
+                        kind: Some(DisconnectKind::UserInitiated),
                     });
                 }
                 if !jump_handles.is_empty() {
@@ -1147,6 +1222,8 @@ pub fn start_session(
                     emit_status(SessionStatusEvent::Error {
                         session_id,
                         message: format!("打开 SSH 会话通道失败: {e}"),
+                        retryable: true,
+                        error_kind: Some(ConnectErrorKind::NetworkOrServer),
                     });
                 }
                 if !jump_handles.is_empty() {
@@ -1159,6 +1236,8 @@ pub fn start_session(
                     emit_status(SessionStatusEvent::Error {
                         session_id,
                         message: "打开 SSH 会话通道超时".to_string(),
+                        retryable: true,
+                        error_kind: Some(ConnectErrorKind::NetworkOrServer),
                     });
                 }
                 if !jump_handles.is_empty() {
@@ -1176,6 +1255,7 @@ pub fn start_session(
                     session_id,
                     exit_code: None,
                     reason: "已主动断开连接".to_string(),
+                    kind: Some(DisconnectKind::UserInitiated),
                 });
             }
             if !jump_handles.is_empty() {
@@ -1209,6 +1289,7 @@ pub fn start_session(
                         session_id,
                         exit_code: None,
                         reason: "已主动断开连接".to_string(),
+                        kind: Some(DisconnectKind::UserInitiated),
                     });
                 }
                 if !jump_handles.is_empty() {
@@ -1222,6 +1303,8 @@ pub fn start_session(
                     emit_status(SessionStatusEvent::Error {
                         session_id,
                         message: format!("请求 PTY 终端失败: {e}"),
+                        retryable: true,
+                        error_kind: Some(ConnectErrorKind::NetworkOrServer),
                     });
                 }
                 if !jump_handles.is_empty() {
@@ -1234,6 +1317,8 @@ pub fn start_session(
                     emit_status(SessionStatusEvent::Error {
                         session_id,
                         message: "请求 PTY 终端超时".to_string(),
+                        retryable: true,
+                        error_kind: Some(ConnectErrorKind::NetworkOrServer),
                     });
                 }
                 if !jump_handles.is_empty() {
@@ -1256,6 +1341,7 @@ pub fn start_session(
                         session_id,
                         exit_code: None,
                         reason: "已主动断开连接".to_string(),
+                        kind: Some(DisconnectKind::UserInitiated),
                     });
                 }
                 if !jump_handles.is_empty() {
@@ -1269,6 +1355,8 @@ pub fn start_session(
                     emit_status(SessionStatusEvent::Error {
                         session_id,
                         message: format!("启动远程 Shell 失败: {e}"),
+                        retryable: true,
+                        error_kind: Some(ConnectErrorKind::NetworkOrServer),
                     });
                 }
                 if !jump_handles.is_empty() {
@@ -1281,6 +1369,8 @@ pub fn start_session(
                     emit_status(SessionStatusEvent::Error {
                         session_id,
                         message: "启动远程 Shell 超时".to_string(),
+                        retryable: true,
+                        error_kind: Some(ConnectErrorKind::NetworkOrServer),
                     });
                 }
                 if !jump_handles.is_empty() {
@@ -1326,6 +1416,10 @@ pub fn start_session(
         let channel_id = channel.id();
         let mut exit_code: Option<u32> = None;
         let mut explicit_reason: Option<String> = None;
+        let mut user_initiated = false;
+        let mut saw_exit_signal = false;
+        let mut had_transport_disconnect = false;
+        let mut had_write_failure = false;
         let mut last_sent_pty_size = latest_pty_size;
         let mut queued_cmd: Option<SessionCommand> = None;
         // When a remote server executes `sudo shutdown now`, sshd often sends
@@ -1365,6 +1459,7 @@ pub fn start_session(
                                 });
                             }
                             Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                                saw_exit_signal = true;
                                 explicit_reason = Some(format!("远程进程因信号 {:?} 退出", signal_name));
                                 eof_grace_deadline.get_or_insert_with(|| {
                                     tokio::time::Instant::now() + Duration::from_millis(1200)
@@ -1383,6 +1478,7 @@ pub fn start_session(
                         continue;
                     }
                     transport_reason = wait_for_transport_disconnect(&mut disconnect_rx) => {
+                        had_transport_disconnect = true;
                         if explicit_reason.is_none() {
                             explicit_reason = transport_reason;
                         }
@@ -1399,6 +1495,7 @@ pub fn start_session(
                                     exit_code = Some(exit_status);
                                 }
                                 ChannelMsg::ExitSignal { signal_name, .. } => {
+                                    saw_exit_signal = true;
                                     explicit_reason = Some(format!("远程进程因信号 {:?} 退出", signal_name));
                                 }
                                 ChannelMsg::Close => break,
@@ -1432,10 +1529,12 @@ pub fn start_session(
                         {
                             Ok(Ok(())) => {}
                             Ok(Err(_)) => {
+                                had_write_failure = true;
                                 explicit_reason = Some("写入通道失败，连接已断开".to_string());
                                 break;
                             }
                             Err(_) => {
+                                had_write_failure = true;
                                 explicit_reason = Some("写入超时，远程主机可能已关机或失联".to_string());
                                 break;
                             }
@@ -1464,6 +1563,7 @@ pub fn start_session(
                     }
                 }
                 Some(SessionCommand::Disconnect) | None => {
+                    user_initiated = true;
                     explicit_reason = Some("已主动断开连接".to_string());
                     if !handle.is_closed() {
                         let _ = tokio::time::timeout(
@@ -1491,8 +1591,17 @@ pub fn start_session(
             }
         }
 
+        let transport_disconnect = disconnect_rx.borrow().clone();
+        had_transport_disconnect = had_transport_disconnect || transport_disconnect.is_some();
+        let disconnect_kind = classify_session_disconnect(
+            user_initiated,
+            saw_exit_signal,
+            exit_code,
+            had_transport_disconnect,
+            had_write_failure,
+        );
         let disconnect_reason = explicit_reason
-            .or_else(|| disconnect_rx.borrow().clone())
+            .or(transport_disconnect)
             .unwrap_or_else(|| "远程会话已关闭".to_string());
 
         let should_emit = cleanup_session_for_gen(&session_id, generation);
@@ -1502,6 +1611,7 @@ pub fn start_session(
                 session_id,
                 exit_code,
                 reason: disconnect_reason,
+                kind: Some(disconnect_kind),
             });
         }
         if !jump_handles.is_empty() {
@@ -1637,10 +1747,10 @@ fn cleanup_session_for_gen(session_id: &str, generation: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_stdio_forward_command, coalesce_pending_resize, format_tofu_rejection, PtyWindowSize,
-        SessionCommand, TofuRejection,
+        build_stdio_forward_command, classify_session_disconnect, coalesce_pending_resize,
+        format_tofu_rejection, PtyWindowSize, SessionCommand, TofuRejection,
     };
-    use crate::models::HostProfile;
+    use crate::models::{ConnectErrorKind, DisconnectKind, HostProfile, SessionStatusEvent};
     use tokio::sync::mpsc;
 
     #[test]
@@ -1716,5 +1826,77 @@ mod tests {
         assert!(mismatch.contains("已变更"));
         assert!(mismatch.contains("SHA256:oldfp"));
         assert!(mismatch.contains("SHA256:newfp"));
+    }
+
+    #[test]
+    fn classify_session_disconnect_separates_user_shell_and_network_drops() {
+        assert_eq!(
+            classify_session_disconnect(true, false, None, true, true),
+            DisconnectKind::UserInitiated
+        );
+        assert_eq!(
+            classify_session_disconnect(false, false, Some(0), false, false),
+            DisconnectKind::ShellExited
+        );
+        // Servers like Dropbear/Tailscale may close transport right after ExitStatus(0)
+        assert_eq!(
+            classify_session_disconnect(false, false, Some(0), true, false),
+            DisconnectKind::ShellExited
+        );
+        // Normal `false; exit` on OpenSSH exits with non-zero code and no transport drop
+        assert_eq!(
+            classify_session_disconnect(false, false, Some(1), false, false),
+            DisconnectKind::ShellExited
+        );
+        // Server reboot / keepalive timeout / TCP reset / write failure / signal kill
+        assert_eq!(
+            classify_session_disconnect(false, true, Some(0), false, false),
+            DisconnectKind::NetworkOrServer
+        );
+        assert_eq!(
+            classify_session_disconnect(false, false, Some(143), true, false),
+            DisconnectKind::NetworkOrServer
+        );
+        assert_eq!(
+            classify_session_disconnect(false, false, None, true, false),
+            DisconnectKind::NetworkOrServer
+        );
+        assert_eq!(
+            classify_session_disconnect(false, false, None, false, true),
+            DisconnectKind::NetworkOrServer
+        );
+        assert_eq!(
+            classify_session_disconnect(false, false, None, false, false),
+            DisconnectKind::NetworkOrServer
+        );
+    }
+
+    #[test]
+    fn status_events_serialize_disconnect_kind_and_error_retryability() {
+        assert!(ConnectErrorKind::NetworkOrServer.is_retryable());
+        assert!(!ConnectErrorKind::Authentication.is_retryable());
+        assert!(!ConnectErrorKind::HostKey.is_retryable());
+        assert!(!ConnectErrorKind::Configuration.is_retryable());
+
+        let disc_json = serde_json::to_value(SessionStatusEvent::Disconnected {
+            session_id: "s1".to_string(),
+            exit_code: None,
+            reason: "连接心跳超时".to_string(),
+            kind: Some(DisconnectKind::NetworkOrServer),
+        })
+        .unwrap();
+        assert_eq!(disc_json["type"], "disconnected");
+        assert_eq!(disc_json["kind"], "network_or_server");
+
+        let err_json = serde_json::to_value(SessionStatusEvent::Error {
+            session_id: "s1".to_string(),
+            message: "认证被拒绝".to_string(),
+            retryable: false,
+            error_kind: Some(ConnectErrorKind::Authentication),
+        })
+        .unwrap();
+        assert_eq!(err_json["type"], "error");
+        assert_eq!(err_json["retryable"], false);
+        assert_eq!(err_json["error_kind"], "authentication");
     }
 }

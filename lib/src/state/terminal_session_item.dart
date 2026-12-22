@@ -12,6 +12,15 @@ enum SessionDrawerTab { sftp, monitor, snippets }
 /// Per-session state holder and [ChangeNotifier] so session-scoped UI updates
 /// (status, sudo prompt, autocomplete, drawer state) can be observed granularly.
 class TerminalSessionItem extends ChangeNotifier {
+  static const int maxAutoReconnectAttempts = 5;
+  static const List<Duration> defaultAutoReconnectBackoff = <Duration>[
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+    Duration(seconds: 6),
+    Duration(seconds: 8),
+    Duration(seconds: 10),
+  ];
+
   int connectionRevision = 0;
   int inputRevision = 0;
 
@@ -49,6 +58,7 @@ class TerminalSessionItem extends ChangeNotifier {
   bool localShellReady;
   Timer? localConnectFallbackTimer;
   Timer? resizeDebounceTimer;
+  Timer? autoReconnectTimer;
   ({int cols, int rows, int pixelWidth, int pixelHeight})? pendingResize;
   int lastSentCols = 0;
   int lastSentRows = 0;
@@ -57,6 +67,16 @@ class TerminalSessionItem extends ChangeNotifier {
 
   SessionPhase phase = SessionPhase.connecting;
   String statusMessage = '正在建立 SSH 连接...';
+  bool hasConnectedOnce = false;
+  bool userDisconnectRequested = false;
+  DisconnectKind? lastDisconnectKind;
+  bool showReconnectBanner = false;
+  bool autoReconnecting = false;
+  int autoReconnectAttempt = 0;
+  int autoReconnectCountdownSeconds = 0;
+  bool autoReconnectExhausted = false;
+  bool autoReconnectPausedForInteraction = false;
+  String autoReconnectReason = '';
   String? serverFingerprint;
   String? authUsed;
   int? latencyMs;
@@ -128,6 +148,8 @@ class TerminalSessionItem extends ChangeNotifier {
     localConnectFallbackTimer = null;
     resizeDebounceTimer?.cancel();
     resizeDebounceTimer = null;
+    autoReconnectTimer?.cancel();
+    autoReconnectTimer = null;
     pendingResize = null;
     _utf8ByteSink.close();
     controller.dispose();

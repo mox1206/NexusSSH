@@ -695,6 +695,21 @@ class AuthChallenge {
   final List<({String label, bool echo})> prompts;
 }
 
+enum DisconnectKind {
+  userInitiated,
+  shellExited,
+  networkOrServer,
+}
+
+enum ConnectErrorKind {
+  networkOrServer,
+  authentication,
+  hostKey,
+  configuration;
+
+  bool get isRetryable => this == ConnectErrorKind.networkOrServer;
+}
+
 class SessionStatusEvent {
   const SessionStatusEvent({
     required this.sessionId,
@@ -704,6 +719,9 @@ class SessionStatusEvent {
     this.authUsed,
     this.latencyMs,
     this.exitCode,
+    this.disconnectKind,
+    this.retryable = false,
+    this.errorKind,
     this.hostKeyPrompt,
     this.authChallenge,
     this.sftpProgress,
@@ -716,9 +734,31 @@ class SessionStatusEvent {
   final String? authUsed;
   final int? latencyMs;
   final int? exitCode;
+  final DisconnectKind? disconnectKind;
+  final bool retryable;
+  final ConnectErrorKind? errorKind;
   final HostKeyPromptEvent? hostKeyPrompt;
   final AuthChallenge? authChallenge;
   final SftpTransferProgress? sftpProgress;
+
+  static DisconnectKind? _parseDisconnectKind(String? raw) {
+    return switch (raw) {
+      'user_initiated' => DisconnectKind.userInitiated,
+      'shell_exited' => DisconnectKind.shellExited,
+      'network_or_server' => DisconnectKind.networkOrServer,
+      _ => null,
+    };
+  }
+
+  static ConnectErrorKind? _parseConnectErrorKind(String? raw) {
+    return switch (raw) {
+      'network_or_server' => ConnectErrorKind.networkOrServer,
+      'authentication' => ConnectErrorKind.authentication,
+      'host_key' => ConnectErrorKind.hostKey,
+      'configuration' => ConnectErrorKind.configuration,
+      _ => null,
+    };
+  }
 
   factory SessionStatusEvent.fromJson(Map<String, dynamic> json) {
     final type = json['type'] as String? ?? '';
@@ -741,6 +781,7 @@ class SessionStatusEvent {
         sessionId: sid,
         phase: SessionPhase.disconnected,
         exitCode: (json['exit_code'] as num?)?.toInt(),
+        disconnectKind: _parseDisconnectKind(json['kind'] as String?),
         message: json['reason'] as String? ?? '连接已断开',
       ),
       'auth_prompt' => SessionStatusEvent(
@@ -783,6 +824,8 @@ class SessionStatusEvent {
         sessionId: sid,
         phase: SessionPhase.error,
         message: json['message'] as String? ?? '连接发生错误',
+        retryable: json['retryable'] as bool? ?? false,
+        errorKind: _parseConnectErrorKind(json['error_kind'] as String?),
       ),
     };
   }

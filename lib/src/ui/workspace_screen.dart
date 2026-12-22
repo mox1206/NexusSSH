@@ -1899,7 +1899,8 @@ Future<void> _showSessionContextMenu(
   final canDisconnect =
       !session.isLocal &&
       (session.phase == SessionPhase.connected ||
-          session.phase == SessionPhase.connecting);
+          session.phase == SessionPhase.connecting ||
+          session.autoReconnecting);
   final hasOtherTabs = controller.sessions.length > 1;
 
   final primaryActions = <_ContextMenuAction>[

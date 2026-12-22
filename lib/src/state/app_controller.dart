@@ -37,9 +37,15 @@ class AppController extends ChangeNotifier {
     AppUpdateService? updateService,
     this.autoAcceptHostKeys = false,
     this.resizeDebounceDuration = const Duration(milliseconds: 100),
+    List<Duration>? autoReconnectBackoff,
+    this.autoReconnectTickInterval = const Duration(seconds: 1),
   }) : _desktopAdapter = desktopAdapter ?? const NoopDesktopWindowAdapter(),
        _contextMenuService =
-           contextMenuService ?? const NoopDesktopContextMenuService() {
+           contextMenuService ?? const NoopDesktopContextMenuService(),
+       _autoReconnectBackoff =
+           (autoReconnectBackoff == null || autoReconnectBackoff.isEmpty)
+               ? TerminalSessionItem.defaultAutoReconnectBackoff
+               : List<Duration>.unmodifiable(autoReconnectBackoff) {
     appLockController = AppLockController(
       backend: backend,
       biometricService: biometricService ?? const NoopBiometricAuthService(),
@@ -67,6 +73,10 @@ class AppController extends ChangeNotifier {
   late final AppUpdateController updateController;
   final bool autoAcceptHostKeys;
   final Duration resizeDebounceDuration;
+  final List<Duration> _autoReconnectBackoff;
+  final Duration autoReconnectTickInterval;
+
+  int get maxAutoReconnectAttempts => _autoReconnectBackoff.length;
 
   DesktopShortcutConfig _shortcutConfig = DesktopShortcutConfig.defaults();
   int _searchFocusRevision = 0;
@@ -108,6 +118,14 @@ class AppController extends ChangeNotifier {
 
   void answerChallenge(AuthChallenge challenge, List<String>? answers) {
     if (!_challenges.remove(challenge)) return;
+    final item = _sessions
+        .where((s) => s.id == challenge.sessionId)
+        .firstOrNull;
+    if (item != null &&
+        !_challenges.any((c) => c.sessionId == item.id) &&
+        !_pendingHostKeyPrompts.any((p) => p.sessionId == item.id)) {
+      item.autoReconnectPausedForInteraction = false;
+    }
     final responder = backend;
     if (responder is InteractiveAuthBackend) {
       (responder as InteractiveAuthBackend).answerAuth(
@@ -1187,7 +1205,20 @@ class AppController extends ChangeNotifier {
     required bool accept,
     bool persist = true,
   }) async {
+    final removed = _pendingHostKeyPrompts
+        .where((p) => p.requestId == requestId)
+        .firstOrNull;
     _pendingHostKeyPrompts.removeWhere((p) => p.requestId == requestId);
+    if (removed != null) {
+      final item = _sessions
+          .where((s) => s.id == removed.sessionId)
+          .firstOrNull;
+      if (item != null &&
+          !_pendingHostKeyPrompts.any((p) => p.sessionId == item.id) &&
+          !_challenges.any((c) => c.sessionId == item.id)) {
+        item.autoReconnectPausedForInteraction = false;
+      }
+    }
     notifyListeners();
     try {
       await backend.respondHostKey(
@@ -1692,6 +1723,7 @@ class AppController extends ChangeNotifier {
       item.pendingRestoreCwd = null;
       item.phase = SessionPhase.error;
       item.statusMessage = e.toString();
+      item.showReconnectBanner = true;
       _writeBannerLine(item.terminal, '\x1b[1;31m✖ 恢复连接失败: $e\x1b[0m');
       notifyListeners();
     }
@@ -1745,6 +1777,7 @@ class AppController extends ChangeNotifier {
     } catch (e) {
       sessionItem.phase = SessionPhase.error;
       sessionItem.statusMessage = e.toString();
+      sessionItem.showReconnectBanner = true;
       _writeBannerLine(terminal, '\x1b[1;31m✖ 启动连接失败: $e\x1b[0m');
       notifyListeners();
     }
@@ -1953,19 +1986,45 @@ class AppController extends ChangeNotifier {
       if (_disposed) return;
       sessionItem.phase = SessionPhase.error;
       sessionItem.statusMessage = e.toString();
+      sessionItem.showReconnectBanner = true;
       _writeBannerLine(sessionItem.terminal, '\x1b[1;31m✖ 启动本地终端失败: $e\x1b[0m');
       notifyListeners();
     }
   }
 
-  Future<void> reconnectSession(String sessionId) async {
-    final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
-    if (item == null) return;
-    if (item.pendingLazyConnect) {
-      await _activateLazySessionIfNeeded(item);
-      return;
+  void _clearAutoReconnectState(
+    TerminalSessionItem item, {
+    bool clearExhausted = true,
+  }) {
+    item.autoReconnectTimer?.cancel();
+    item.autoReconnectTimer = null;
+    item.autoReconnecting = false;
+    item.autoReconnectAttempt = 0;
+    item.autoReconnectCountdownSeconds = 0;
+    item.autoReconnectPausedForInteraction = false;
+    item.autoReconnectReason = '';
+    if (clearExhausted) {
+      item.autoReconnectExhausted = false;
     }
+  }
 
+  bool _isUnexpectedDisconnect(
+    TerminalSessionItem item,
+    SessionStatusEvent event,
+  ) {
+    if (item.isLocal ||
+        item.pendingLazyConnect ||
+        item.userDisconnectRequested) {
+      return false;
+    }
+    return switch (event.disconnectKind) {
+      DisconnectKind.userInitiated || DisconnectKind.shellExited => false,
+      DisconnectKind.networkOrServer => true,
+      null => event.exitCode == null,
+    };
+  }
+
+  void _prepareSessionForDial(TerminalSessionItem item) {
     item.resetDecoder(_buildUtf8SinkForTerminal(item.terminal));
     item.resizeDebounceTimer?.cancel();
     item.resizeDebounceTimer = null;
@@ -1980,10 +2039,225 @@ class AppController extends ChangeNotifier {
     item.sudoPromptIgnoredLine = null;
     item.sudoPromptIgnoredMonotonicY = null;
     item.pendingRestoreCwd = null;
-    item.phase = SessionPhase.connecting;
     item.connectionRevision++;
+    _pendingHostKeyPrompts.removeWhere((p) => p.sessionId == item.id);
+    _challenges.removeWhere((c) => c.sessionId == item.id);
+    if (remoteAction?.sessionId == item.id) {
+      remoteAction = null;
+    }
+  }
+
+  void _scheduleAutoReconnect(
+    TerminalSessionItem item, {
+    required int attempt,
+    required String reason,
+  }) {
+    if (_disposed ||
+        !_sessions.any((s) => s.id == item.id) ||
+        item.userDisconnectRequested ||
+        item.isLocal) {
+      return;
+    }
+
+    item.autoReconnectTimer?.cancel();
+    item.autoReconnectTimer = null;
+
+    final delay =
+        _autoReconnectBackoff[(attempt - 1).clamp(
+          0,
+          _autoReconnectBackoff.length - 1,
+        )];
+    item.autoReconnecting = true;
+    item.autoReconnectAttempt = attempt;
+    item.autoReconnectExhausted = false;
+    item.autoReconnectPausedForInteraction = false;
+    item.autoReconnectReason = reason;
+    item.showReconnectBanner = true;
+    item.phase = SessionPhase.connecting;
+    item.statusMessage = reason;
+
+    if (delay <= Duration.zero) {
+      item.autoReconnectCountdownSeconds = 0;
+      notifyListeners();
+      unawaited(_executeAutoReconnectAttempt(item, attempt));
+      return;
+    }
+
+    var remaining = delay;
+    item.autoReconnectCountdownSeconds = (remaining.inMilliseconds / 1000)
+        .ceil();
+    notifyListeners();
+
+    final step = autoReconnectTickInterval <= Duration.zero
+        ? delay
+        : (delay < autoReconnectTickInterval
+              ? delay
+              : autoReconnectTickInterval);
+    item.autoReconnectTimer = Timer.periodic(step, (timer) {
+      if (_disposed ||
+          !_sessions.any((s) => s.id == item.id) ||
+          !item.autoReconnecting ||
+          item.userDisconnectRequested) {
+        timer.cancel();
+        if (identical(item.autoReconnectTimer, timer)) {
+          item.autoReconnectTimer = null;
+        }
+        return;
+      }
+      remaining -= step;
+      if (remaining <= Duration.zero) {
+        timer.cancel();
+        if (identical(item.autoReconnectTimer, timer)) {
+          item.autoReconnectTimer = null;
+        }
+        item.autoReconnectCountdownSeconds = 0;
+        notifyListeners();
+        unawaited(_executeAutoReconnectAttempt(item, attempt));
+      } else {
+        final nextSeconds = (remaining.inMilliseconds / 1000).ceil();
+        if (item.autoReconnectCountdownSeconds != nextSeconds) {
+          item.autoReconnectCountdownSeconds = nextSeconds;
+          notifyListeners();
+        }
+      }
+    });
+  }
+
+  Future<void> _executeAutoReconnectAttempt(
+    TerminalSessionItem item,
+    int attempt,
+  ) async {
+    if (_disposed ||
+        !_sessions.any((s) => s.id == item.id) ||
+        !item.autoReconnecting ||
+        item.userDisconnectRequested) {
+      return;
+    }
+
+    item.autoReconnectTimer?.cancel();
+    item.autoReconnectTimer = null;
+    item.autoReconnectCountdownSeconds = 0;
+    item.autoReconnectPausedForInteraction = false;
+    _prepareSessionForDial(item);
+    item.phase = SessionPhase.connecting;
+    item.statusMessage = '正在自动重连 ($attempt/$maxAutoReconnectAttempts)...';
+    _writeBannerLine(
+      item.terminal,
+      '\x1b[38;5;244m↻ 正在自动重连 ($attempt/$maxAutoReconnectAttempts) \x1b[1;36m${item.profile.addressLabel}\x1b[0m',
+    );
+    notifyListeners();
+
+    try {
+      await backend.connectSession(
+        sessionId: item.id,
+        profile: item.profile,
+        cols: item.lastCols,
+        rows: item.lastRows,
+      );
+    } catch (e) {
+      backend.disconnectSession(item.id);
+      if (_disposed ||
+          !_sessions.any((s) => s.id == item.id) ||
+          item.userDisconnectRequested ||
+          !item.autoReconnecting) {
+        return;
+      }
+      _handleAutoReconnectFailure(item, message: e.toString(), retryable: true);
+    }
+  }
+
+  void _handleAutoReconnectFailure(
+    TerminalSessionItem item, {
+    required String message,
+    required bool retryable,
+  }) {
+    if (!retryable) {
+      _clearAutoReconnectState(item, clearExhausted: true);
+      item.phase = SessionPhase.error;
+      item.statusMessage = message;
+      item.showReconnectBanner = true;
+      _writeBannerLine(item.terminal, '\r\n\x1b[1;31m✖ 连接错误: $message\x1b[0m');
+      notifyListeners();
+      return;
+    }
+
+    if (item.autoReconnectAttempt < maxAutoReconnectAttempts) {
+      final nextAttempt = item.autoReconnectAttempt + 1;
+      final nextDelay =
+          _autoReconnectBackoff[(nextAttempt - 1).clamp(
+            0,
+            _autoReconnectBackoff.length - 1,
+          )];
+      final waitSec = (nextDelay.inMilliseconds / 1000).ceil();
+      final waitLabel = waitSec > 0 ? '${waitSec}s 后' : '即将';
+      _writeBannerLine(
+        item.terminal,
+        '\x1b[38;5;244m   第 ${item.autoReconnectAttempt}/$maxAutoReconnectAttempts 次重连失败: $message（$waitLabel重试）\x1b[0m',
+      );
+      _scheduleAutoReconnect(item, attempt: nextAttempt, reason: message);
+      return;
+    }
+
+    _clearAutoReconnectState(item, clearExhausted: false);
+    item.autoReconnectExhausted = true;
+    item.phase = SessionPhase.error;
+    item.statusMessage = message;
+    item.showReconnectBanner = true;
+    _writeBannerLine(
+      item.terminal,
+      '\r\n\x1b[1;31m✖ 自动重连失败（已重试 $maxAutoReconnectAttempts 次）: $message\x1b[0m',
+    );
+    notifyListeners();
+  }
+
+  void retryAutoReconnectNow(String sessionId) {
+    final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    if (item == null ||
+        !item.autoReconnecting ||
+        item.autoReconnectCountdownSeconds <= 0) {
+      return;
+    }
+    item.autoReconnectTimer?.cancel();
+    item.autoReconnectTimer = null;
+    item.autoReconnectCountdownSeconds = 0;
+    notifyListeners();
+    unawaited(_executeAutoReconnectAttempt(item, item.autoReconnectAttempt));
+  }
+
+  void cancelAutoReconnect(String sessionId) {
+    final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    if (item == null) return;
+    final wasDialing =
+        item.autoReconnecting && item.autoReconnectCountdownSeconds == 0;
+    _clearAutoReconnectState(item, clearExhausted: true);
+    item.userDisconnectRequested = true;
+    item.lastDisconnectKind = DisconnectKind.userInitiated;
+    item.showReconnectBanner = false;
+    item.phase = SessionPhase.disconnected;
+    item.statusMessage = '已取消自动重连';
+    _pendingHostKeyPrompts.removeWhere((p) => p.sessionId == sessionId);
     _challenges.removeWhere((c) => c.sessionId == sessionId);
-    remoteAction = null;
+    if (wasDialing) {
+      backend.disconnectSession(sessionId);
+    }
+    _writeBannerLine(item.terminal, '\r\n\x1b[38;5;244m[已取消自动重连]\x1b[0m');
+    notifyListeners();
+  }
+
+  Future<void> reconnectSession(String sessionId) async {
+    final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    if (item == null) return;
+    if (item.pendingLazyConnect) {
+      await _activateLazySessionIfNeeded(item);
+      return;
+    }
+
+    _clearAutoReconnectState(item, clearExhausted: true);
+    item.userDisconnectRequested = false;
+    item.lastDisconnectKind = null;
+    item.showReconnectBanner = false;
+    _prepareSessionForDial(item);
+    item.phase = SessionPhase.connecting;
     item.statusMessage = item.isLocal ? '正在重新启动本地终端...' : '正在重新连接...';
     notifyListeners();
 
@@ -2005,6 +2279,7 @@ class AppController extends ChangeNotifier {
         backend.disconnectSession(sessionId);
         item.phase = SessionPhase.error;
         item.statusMessage = e.toString();
+        item.showReconnectBanner = true;
         _writeBannerLine(item.terminal, '\x1b[1;31m✖ 重启本地终端失败: $e\x1b[0m');
         notifyListeners();
       }
@@ -2028,6 +2303,7 @@ class AppController extends ChangeNotifier {
       backend.disconnectSession(sessionId);
       item.phase = SessionPhase.error;
       item.statusMessage = e.toString();
+      item.showReconnectBanner = true;
       _writeBannerLine(item.terminal, '\x1b[1;31m✖ 重连失败: $e\x1b[0m');
       notifyListeners();
     }
@@ -2035,11 +2311,31 @@ class AppController extends ChangeNotifier {
 
   void disconnectSession(String sessionId) {
     final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
-    if (item != null &&
-        (item.phase == SessionPhase.connected ||
-            item.phase == SessionPhase.connecting)) {
-      item.statusMessage = '正在断开连接...';
-      notifyListeners();
+    if (item != null) {
+      final wasWaitingAutoReconnect =
+          item.autoReconnecting && item.autoReconnectCountdownSeconds > 0;
+      _clearAutoReconnectState(item, clearExhausted: true);
+      item.userDisconnectRequested = true;
+      item.lastDisconnectKind = DisconnectKind.userInitiated;
+      item.showReconnectBanner = false;
+      _pendingHostKeyPrompts.removeWhere((p) => p.sessionId == sessionId);
+      _challenges.removeWhere((c) => c.sessionId == sessionId);
+      if (wasWaitingAutoReconnect) {
+        item.phase = SessionPhase.disconnected;
+        item.statusMessage = '已主动断开连接';
+        _writeBannerLine(
+          item.terminal,
+          '\r\n\x1b[38;5;244m[会话已断开: 已主动断开连接]\x1b[0m',
+        );
+        notifyListeners();
+        backend.disconnectSession(sessionId);
+        return;
+      }
+      if (item.phase == SessionPhase.connected ||
+          item.phase == SessionPhase.connecting) {
+        item.statusMessage = '正在断开连接...';
+        notifyListeners();
+      }
     }
     backend.disconnectSession(sessionId);
   }
@@ -2797,6 +3093,12 @@ class AppController extends ChangeNotifier {
         );
         return;
       }
+      final targetSession = _sessions
+          .where((s) => s.id == prompt.sessionId)
+          .firstOrNull;
+      if (targetSession != null && targetSession.autoReconnecting) {
+        targetSession.autoReconnectPausedForInteraction = true;
+      }
       _pendingHostKeyPrompts.add(prompt);
       notifyListeners();
       return;
@@ -2822,6 +3124,9 @@ class AppController extends ChangeNotifier {
 
     if (event.authChallenge case final challenge?) {
       _challenges.add(challenge);
+      if (item.autoReconnecting) {
+        item.autoReconnectPausedForInteraction = true;
+      }
     } else if (event.phase != SessionPhase.connecting) {
       _challenges.removeWhere((c) => c.sessionId == item.id);
     }
@@ -2830,8 +3135,6 @@ class AppController extends ChangeNotifier {
       item.connectionRevision++;
       if (remoteAction?.sessionId == item.id) remoteAction = null;
     }
-    item.phase = event.phase;
-    item.statusMessage = event.message;
     if (event.serverFingerprint != null) {
       item.serverFingerprint = event.serverFingerprint;
     }
@@ -2846,8 +3149,16 @@ class AppController extends ChangeNotifier {
       case SessionPhase.connecting:
       case SessionPhase.verifyHostKey:
       case SessionPhase.sftpProgress:
-        break;
+        item.phase = event.phase;
+        item.statusMessage = event.message;
       case SessionPhase.connected:
+        _clearAutoReconnectState(item, clearExhausted: true);
+        item.hasConnectedOnce = true;
+        item.userDisconnectRequested = false;
+        item.lastDisconnectKind = null;
+        item.showReconnectBanner = false;
+        item.phase = SessionPhase.connected;
+        item.statusMessage = event.message;
         final curCols = item.terminal.viewWidth;
         final curRows = item.terminal.viewHeight;
         if (curCols > 0 &&
@@ -2884,13 +3195,48 @@ class AppController extends ChangeNotifier {
         item.browserAuthUrl = null;
         item.autocompleteSuggestions = const [];
         item.remoteHistoryLoaded = false;
-        final codeSuffix = event.exitCode != null
-            ? ' (exit ${event.exitCode})'
-            : '';
-        _writeBannerLine(
-          item.terminal,
-          '\r\n\x1b[38;5;244m[会话已断开: ${event.message}$codeSuffix]\x1b[0m',
-        );
+        item.lastDisconnectKind = event.disconnectKind;
+
+        if (item.autoReconnecting) {
+          if (item.userDisconnectRequested ||
+              event.disconnectKind == DisconnectKind.userInitiated) {
+            _clearAutoReconnectState(item, clearExhausted: true);
+            item.phase = SessionPhase.disconnected;
+            item.statusMessage = event.message;
+            item.showReconnectBanner = false;
+            _writeBannerLine(
+              item.terminal,
+              '\r\n\x1b[38;5;244m[会话已断开: ${event.message}]\x1b[0m',
+            );
+          } else {
+            _handleAutoReconnectFailure(
+              item,
+              message: event.message,
+              retryable: true,
+            );
+            return;
+          }
+        } else if (item.hasConnectedOnce &&
+            _isUnexpectedDisconnect(item, event)) {
+          _writeBannerLine(
+            item.terminal,
+            '\r\n\x1b[38;5;244m[连接中断: ${event.message}，准备自动重连...]\x1b[0m',
+          );
+          _scheduleAutoReconnect(item, attempt: 1, reason: event.message);
+          return;
+        } else {
+          _clearAutoReconnectState(item, clearExhausted: true);
+          item.phase = SessionPhase.disconnected;
+          item.statusMessage = event.message;
+          item.showReconnectBanner = false;
+          final codeSuffix = event.exitCode != null
+              ? ' (exit ${event.exitCode})'
+              : '';
+          _writeBannerLine(
+            item.terminal,
+            '\r\n\x1b[38;5;244m[会话已断开: ${event.message}$codeSuffix]\x1b[0m',
+          );
+        }
       case SessionPhase.error:
         item.sudoPromptLabel = null;
         item.sudoPromptIgnoredLine = null;
@@ -2899,10 +3245,30 @@ class AppController extends ChangeNotifier {
         item.browserAuthUrl = null;
         item.autocompleteSuggestions = const [];
         item.remoteHistoryLoaded = false;
-        _writeBannerLine(
-          item.terminal,
-          '\r\n\x1b[1;31m✖ 连接错误: ${event.message}\x1b[0m',
-        );
+        if (item.autoReconnecting) {
+          if (item.userDisconnectRequested) {
+            _clearAutoReconnectState(item, clearExhausted: true);
+            item.phase = SessionPhase.disconnected;
+            item.statusMessage = '已主动断开连接';
+            item.showReconnectBanner = false;
+          } else {
+            _handleAutoReconnectFailure(
+              item,
+              message: event.message,
+              retryable: event.retryable,
+            );
+            return;
+          }
+        } else {
+          _clearAutoReconnectState(item, clearExhausted: true);
+          item.phase = SessionPhase.error;
+          item.statusMessage = event.message;
+          item.showReconnectBanner = true;
+          _writeBannerLine(
+            item.terminal,
+            '\r\n\x1b[1;31m✖ 连接错误: ${event.message}\x1b[0m',
+          );
+        }
     }
 
     notifyListeners();

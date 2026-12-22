@@ -506,6 +506,29 @@ pub struct ConnectionTestResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisconnectKind {
+    UserInitiated,
+    ShellExited,
+    NetworkOrServer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectErrorKind {
+    NetworkOrServer,
+    Authentication,
+    HostKey,
+    Configuration,
+}
+
+impl ConnectErrorKind {
+    pub fn is_retryable(self) -> bool {
+        matches!(self, Self::NetworkOrServer)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionStatusEvent {
@@ -523,10 +546,16 @@ pub enum SessionStatusEvent {
         session_id: String,
         exit_code: Option<u32>,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<DisconnectKind>,
     },
     Error {
         session_id: String,
         message: String,
+        #[serde(default)]
+        retryable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<ConnectErrorKind>,
     },
     AuthPrompt {
         request_id: String,

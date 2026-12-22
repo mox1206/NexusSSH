@@ -11,7 +11,7 @@ mod desktop_pty {
 
     use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
-    use crate::models::{LocalShellOption, SessionStatusEvent};
+    use crate::models::{DisconnectKind, LocalShellOption, SessionStatusEvent};
     use crate::ssh;
 
     struct LocalSessionEntry {
@@ -732,6 +732,7 @@ mod desktop_pty {
                         session_id: sid_for_waiter,
                         reason: "本地终端会话已结束".to_string(),
                         exit_code,
+                        kind: Some(DisconnectKind::ShellExited),
                     });
                 }
             })
