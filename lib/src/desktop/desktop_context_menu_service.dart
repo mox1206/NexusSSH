@@ -2,9 +2,10 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:nexus_ssh/src/desktop/desktop_launch_request.dart';
 
 /// Abstraction for desktop file-manager context menu integration and
-/// single-instance external launch forwarding (`--open-local <dir>`).
+/// single-instance external launch forwarding (`--open-local <dir>` and CLI args).
 abstract class DesktopContextMenuService {
   bool get isSupported;
   String get platformHint;
@@ -15,6 +16,12 @@ abstract class DesktopContextMenuService {
   /// Registers a callback invoked when a secondary launch forwards a directory
   /// to open a local terminal tab in the already-running desktop window.
   void setExternalOpenLocalHandler(void Function(String cwd)? handler);
+
+  /// Registers a callback invoked when a secondary launch forwards arbitrary
+  /// CLI launch arguments (e.g. `-H prod -- /test/myshell.sh`) to the running window.
+  void setExternalLaunchHandler(
+    void Function(DesktopLaunchRequest request)? handler,
+  );
 
   void dispose();
 
@@ -91,6 +98,11 @@ class NoopDesktopContextMenuService implements DesktopContextMenuService {
   void setExternalOpenLocalHandler(void Function(String cwd)? handler) {}
 
   @override
+  void setExternalLaunchHandler(
+    void Function(DesktopLaunchRequest request)? handler,
+  ) {}
+
+  @override
   void dispose() {}
 }
 
@@ -100,6 +112,7 @@ class NativeDesktopContextMenuService implements DesktopContextMenuService {
   );
 
   void Function(String cwd)? _openLocalHandler;
+  void Function(DesktopLaunchRequest request)? _launchHandler;
   bool _handlerBound = false;
 
   @override
@@ -120,21 +133,53 @@ class NativeDesktopContextMenuService implements DesktopContextMenuService {
   @override
   void setExternalOpenLocalHandler(void Function(String cwd)? handler) {
     _openLocalHandler = handler;
+    _syncMethodCallHandler();
+  }
+
+  @override
+  void setExternalLaunchHandler(
+    void Function(DesktopLaunchRequest request)? handler,
+  ) {
+    _launchHandler = handler;
+    _syncMethodCallHandler();
+  }
+
+  void _syncMethodCallHandler() {
     if (kIsWeb || !Platform.isWindows) return;
-    if (handler == null) {
+    if (_openLocalHandler == null && _launchHandler == null) {
       if (_handlerBound) {
         _channel.setMethodCallHandler(null);
         _handlerBound = false;
       }
       return;
     }
+    if (_handlerBound) return;
     _handlerBound = true;
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'openLocalTerminal') {
         final raw = call.arguments as String? ?? '';
         final cleaned = DesktopContextMenuService.sanitizeLaunchDirectory(raw);
         if (cleaned != null) {
-          _openLocalHandler?.call(cleaned);
+          if (_launchHandler != null) {
+            _launchHandler!.call(
+              DesktopLaunchRequest(openLocal: true, cwd: cleaned),
+            );
+          } else {
+            _openLocalHandler?.call(cleaned);
+          }
+        }
+      } else if (call.method == 'handleLaunchArgs') {
+        final rawList = call.arguments;
+        if (rawList is List) {
+          final args = rawList.map((e) => e.toString()).toList();
+          final req = DesktopLaunchRequest.parseFromArgs(args);
+          if (req != null) {
+            if (_launchHandler != null) {
+              _launchHandler!.call(req);
+            } else if (req.openLocal && req.cwd != null) {
+              _openLocalHandler?.call(req.cwd!);
+            }
+          }
         }
       }
       return null;

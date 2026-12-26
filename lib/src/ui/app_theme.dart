@@ -55,6 +55,63 @@ class NexusTheme {
     return 'monospace';
   }
 
+  /// Common monospace / Nerd Font presets selectable in Terminal Appearance.
+  /// Empty `family` means the platform default monospace font.
+  static const List<({String label, String family})> terminalFontPresets = [
+    (label: '系统默认', family: ''),
+    (label: 'Cascadia Mono', family: 'Cascadia Mono'),
+    (label: 'JetBrains Mono', family: 'JetBrains Mono'),
+    (label: 'JetBrainsMono NF', family: 'JetBrainsMono Nerd Font'),
+    (label: 'Fira Code', family: 'Fira Code'),
+    (label: 'Maple Mono', family: 'Maple Mono'),
+    (label: 'MesloLGS NF', family: 'MesloLGS NF'),
+  ];
+
+  /// Fallback chain ensuring CJK wide characters, box-drawing, Nerd Font icons,
+  /// and symbols render reliably regardless of the primary font choice.
+  static List<String> terminalFontFallbackFor(String? preferred) {
+    final cleaned = preferred?.trim() ?? '';
+    final list = <String>[
+      if (cleaned.isNotEmpty) cleaned,
+      if (!kIsWeb && Platform.isWindows) ...[
+        'Cascadia Mono',
+        'Consolas',
+      ] else if (!kIsWeb && (Platform.isMacOS || Platform.isIOS)) ...[
+        'SF Mono',
+        'Menlo',
+        'Monaco',
+      ],
+      'JetBrainsMono Nerd Font',
+      'MesloLGS NF',
+      'Symbols Nerd Font Mono',
+      'Symbols Nerd Font',
+      'Noto Sans Mono CJK SC',
+      'Noto Sans Mono CJK TC',
+      'Noto Sans Mono CJK JP',
+      'Noto Sans Mono CJK KR',
+      if (!kIsWeb && Platform.isWindows) ...[
+        'Microsoft YaHei UI',
+        'Segoe UI Symbol',
+        'Segoe UI Emoji',
+      ] else if (!kIsWeb && (Platform.isMacOS || Platform.isIOS)) ...[
+        'PingFang SC',
+        'STIX Two Math',
+        'Apple Color Emoji',
+      ] else ...[
+        'DejaVu Sans Mono',
+        'Liberation Mono',
+        'Noto Sans Symbols 2',
+        'Noto Color Emoji',
+      ],
+      'monospace',
+    ];
+    final seen = <String>{};
+    return [
+      for (final f in list)
+        if (seen.add(f)) f,
+    ];
+  }
+
   static ThemeData dark() {
     final base = ThemeData.dark(useMaterial3: true);
     return base.copyWith(

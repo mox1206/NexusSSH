@@ -204,6 +204,7 @@ class _AutoReconnectBackend implements SshBackend {
     required HostProfile profile,
     required int cols,
     required int rows,
+    String initialCwd = '',
   }) async {
     connectCalls.add(sessionId);
     onConnect?.call(sessionId, connectCalls.length);

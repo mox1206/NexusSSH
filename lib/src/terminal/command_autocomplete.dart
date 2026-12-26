@@ -45,8 +45,11 @@ class CommandAutocompleteEngine {
   static final RegExp _primaryPromptRegex = RegExp(
     r'^.*?(?:[\$#%]|[❯λ])\s+',
   );
+  // Require a non-whitespace prompt prefix before `>` (e.g. `~/app> `, `host> `)
+  // so inline TUI option/input rows starting with bare `> ` never trigger shell
+  // command autocomplete and hijack ArrowRight / Esc / Enter.
   static final RegExp _anglePromptRegex = RegExp(
-    r'^[^|&;]*?>\s+',
+    r'^\S[^|&;]*?>\s+',
   );
   static final RegExp _psPromptRegex = RegExp(
     r'^PS\s+[^>]*>\s+',

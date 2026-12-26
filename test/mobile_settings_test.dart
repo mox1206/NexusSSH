@@ -202,6 +202,7 @@ class _MobileSettingsTestBackend implements SshBackend {
     required HostProfile profile,
     required int cols,
     required int rows,
+    String initialCwd = '',
   }) async {}
 
   @override

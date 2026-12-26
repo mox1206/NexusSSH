@@ -127,6 +127,7 @@ abstract interface class SessionBackend {
     required HostProfile profile,
     required int cols,
     required int rows,
+    String initialCwd = '',
   });
   Future<List<LocalShellOption>> listLocalShells();
   Future<String> connectLocalSession({
@@ -782,11 +783,15 @@ class RustSshBackend implements SshBackend, InteractiveAuthBackend {
     required HostProfile profile,
     required int cols,
     required int rows,
+    String initialCwd = '',
   }) async {
     using((arena) {
       final cSid = sessionId.toNativeUtf8(allocator: arena);
       final cJson = jsonEncode(profile.toJson()).toNativeUtf8(allocator: arena);
-      _consumeJsonResponse(nexus_session_connect(cSid, cJson, cols, rows));
+      final cCwd = initialCwd.toNativeUtf8(allocator: arena);
+      _consumeJsonResponse(
+        nexus_session_connect(cSid, cJson, cols, rows, cCwd),
+      );
     });
   }
 

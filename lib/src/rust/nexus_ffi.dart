@@ -259,12 +259,21 @@ external Pointer<Utf8> nexus_test_connection(
   int timeoutSecs,
 );
 
-@Native<Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Uint32, Uint32)>()
+@Native<
+  Pointer<Utf8> Function(
+    Pointer<Utf8>,
+    Pointer<Utf8>,
+    Uint32,
+    Uint32,
+    Pointer<Utf8>,
+  )
+>()
 external Pointer<Utf8> nexus_session_connect(
   Pointer<Utf8> sessionId,
   Pointer<Utf8> profileJson,
   int cols,
   int rows,
+  Pointer<Utf8> initialCwd,
 );
 
 @Native<Pointer<Utf8> Function()>()

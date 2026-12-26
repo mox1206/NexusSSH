@@ -6,6 +6,8 @@ pub mod ssh;
 pub mod store;
 pub mod vault_crypto;
 pub mod webdav;
+#[cfg(windows)]
+pub mod win_conpty;
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -706,13 +708,20 @@ pub extern "C" fn nexus_session_connect(
     profile_json: *const c_char,
     cols: u32,
     rows: u32,
+    initial_cwd: *const c_char,
 ) -> *mut c_char {
     let result = (|| {
         let sid = cstr_to_str(session_id)?.to_string();
         let raw_profile = cstr_to_str(profile_json)?;
         let profile = serde_json::from_str::<HostProfile>(raw_profile)
             .map_err(|e| format!("无效的主机参数: {e}"))?;
-        ssh::start_session(sid, profile, cols, rows)?;
+        let cwd = if initial_cwd.is_null() {
+            None
+        } else {
+            let trimmed = cstr_to_str(initial_cwd)?.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        ssh::start_session_with_cwd(sid, profile, cols, rows, cwd)?;
         Ok::<bool, String>(true)
     })();
 

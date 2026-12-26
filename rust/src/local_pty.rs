@@ -9,16 +9,40 @@ mod desktop_pty {
     use std::sync::{Arc, Mutex, OnceLock, Weak};
     use std::time::Duration;
 
+    #[cfg(not(windows))]
     use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+    #[cfg(windows)]
+    use crate::win_conpty::{self, ConPtyMaster, ConPtyProcessKiller};
 
     use crate::models::{DisconnectKind, LocalShellOption, SessionStatusEvent};
     use crate::ssh;
 
+    #[cfg(windows)]
+    type PlatformMaster = ConPtyMaster;
+    #[cfg(not(windows))]
+    type PlatformMaster = Box<dyn MasterPty + Send>;
+
+    #[cfg(windows)]
+    type PlatformKiller = ConPtyProcessKiller;
+    #[cfg(not(windows))]
+    type PlatformKiller = Box<dyn ChildKiller + Send + Sync>;
+
     struct LocalSessionEntry {
-        master: Mutex<Box<dyn MasterPty + Send>>,
+        master: Mutex<PlatformMaster>,
         writer: Mutex<Box<dyn Write + Send>>,
-        killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+        killer: Mutex<PlatformKiller>,
         last_size: Mutex<(u16, u16)>,
+    }
+
+    fn kill_session_process(killer: &mut PlatformKiller) {
+        #[cfg(windows)]
+        {
+            killer.kill();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = killer.kill();
+        }
     }
 
     static LOCAL_SESSIONS: OnceLock<Mutex<HashMap<String, Arc<LocalSessionEntry>>>> =
@@ -583,68 +607,100 @@ mod desktop_pty {
             }
         };
 
-        let pty_size = PtySize {
-            rows: rows.clamp(5, 500) as u16,
-            cols: cols.clamp(10, 500) as u16,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
+        let init_cols = cols.clamp(10, 500) as u16;
+        let init_rows = rows.clamp(5, 500) as u16;
 
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(pty_size)
-            .map_err(|e| format!("初始化本地 PTY 失败: {e}"))?;
-
-        let mut cmd = CommandBuilder::new(&program);
-        for a in &launch_args {
-            cmd.arg(a);
-        }
         let trimmed_cwd = cwd.trim();
         let is_wsl_program = Path::new(&program)
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl"));
-        if is_wsl_program && (trimmed_cwd.starts_with('/') || trimmed_cwd == "~" || trimmed_cwd.starts_with("~/")) {
-            cmd.arg("--cd");
-            cmd.arg(trimmed_cwd);
-            if let Some(home) = default_home_dir() {
-                cmd.cwd(home);
-            }
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl")
+            });
+        let mut effective_args = launch_args;
+        let effective_cwd: Option<PathBuf> = if is_wsl_program
+            && (trimmed_cwd.starts_with('/')
+                || trimmed_cwd == "~"
+                || trimmed_cwd.starts_with("~/"))
+        {
+            effective_args.push("--cd".to_string());
+            effective_args.push(trimmed_cwd.to_string());
+            default_home_dir()
         } else if !trimmed_cwd.is_empty() && Path::new(trimmed_cwd).is_dir() {
-            cmd.cwd(trimmed_cwd);
-        } else if let Some(home) = default_home_dir() {
-            cmd.cwd(home);
-        }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("启动本地终端 ({program}) 失败: {e}"))?;
-        // Drop slave end immediately so EOF is observed cleanly when the child exits.
-        drop(pair.slave);
+            Some(PathBuf::from(trimmed_cwd))
+        } else {
+            default_home_dir()
+        };
 
         #[cfg(windows)]
-        if let Some(child_pid) = child.process_id() {
-            assign_child_to_pty_job(child_pid);
-        }
+        let (master, mut reader, writer, killer, mut child) = {
+            let spawned = win_conpty::spawn_conpty(
+                &program,
+                &effective_args,
+                effective_cwd.as_deref(),
+                init_cols,
+                init_rows,
+                &[
+                    ("TERM", "xterm-256color"),
+                    ("COLORTERM", "truecolor"),
+                    ("TERM_PROGRAM", "NexusSSH"),
+                ],
+            )?;
+            assign_child_to_pty_job(spawned.child.process_id());
+            let killer = spawned.child.clone_killer()?;
+            let reader: Box<dyn Read + Send> = Box::new(spawned.reader);
+            let writer: Box<dyn Write + Send> = Box::new(spawned.writer);
+            (spawned.master, reader, writer, killer, spawned.child)
+        };
 
-        let killer = child.clone_killer();
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("创建 PTY 输出流失败: {e}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("创建 PTY 输入流失败: {e}"))?;
+        #[cfg(not(windows))]
+        let (master, mut reader, writer, killer, mut child) = {
+            let pty_size = PtySize {
+                rows: init_rows,
+                cols: init_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            };
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(pty_size)
+                .map_err(|e| format!("初始化本地 PTY 失败: {e}"))?;
+
+            let mut cmd = CommandBuilder::new(&program);
+            for a in &effective_args {
+                cmd.arg(a);
+            }
+            if let Some(dir) = effective_cwd.as_deref() {
+                cmd.cwd(dir);
+            }
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            cmd.env("TERM_PROGRAM", "NexusSSH");
+
+            let child = pair
+                .slave
+                .spawn_command(cmd)
+                .map_err(|e| format!("启动本地终端 ({program}) 失败: {e}"))?;
+            // Drop slave end immediately so EOF is observed cleanly when the child exits.
+            drop(pair.slave);
+
+            let killer = child.clone_killer();
+            let reader = pair
+                .master
+                .try_clone_reader()
+                .map_err(|e| format!("创建 PTY 输出流失败: {e}"))?;
+            let writer = pair
+                .master
+                .take_writer()
+                .map_err(|e| format!("创建 PTY 输入流失败: {e}"))?;
+            (pair.master, reader, writer, killer, child)
+        };
 
         let entry = Arc::new(LocalSessionEntry {
-            master: Mutex::new(pair.master),
+            master: Mutex::new(master),
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
-            last_size: Mutex::new((pty_size.cols, pty_size.rows)),
+            last_size: Mutex::new((init_cols, init_rows)),
         });
 
         let weak_for_reader = Arc::downgrade(&entry);
@@ -660,7 +716,7 @@ mod desktop_pty {
                 .name("nexus-pty-close".to_string())
                 .spawn(move || {
                     if let Ok(mut killer) = old_entry.killer.lock() {
-                        let _ = killer.kill();
+                        kill_session_process(&mut killer);
                     }
                     drop(old_entry);
                 });
@@ -712,6 +768,9 @@ mod desktop_pty {
         std::thread::Builder::new()
             .name(format!("nexus-pty-wait-{session_id}"))
             .spawn(move || {
+                #[cfg(windows)]
+                let exit_code = child.wait();
+                #[cfg(not(windows))]
                 let exit_code = child.wait().ok().map(|s| s.exit_code());
                 // Brief grace window so the reader thread flushes final shell output.
                 std::thread::sleep(Duration::from_millis(60));
@@ -794,14 +853,22 @@ mod desktop_pty {
             .master
             .lock()
             .map_err(|_| "本地 PTY 尺寸锁异常".to_string())?;
-        master
-            .resize(PtySize {
-                rows: next_rows,
-                cols: next_cols,
-                pixel_width: pixel_width.min(u16::MAX as u32) as u16,
-                pixel_height: pixel_height.min(u16::MAX as u32) as u16,
-            })
-            .map_err(|e| format!("调整本地终端尺寸失败: {e}"))?;
+        #[cfg(windows)]
+        {
+            let _ = (pixel_width, pixel_height);
+            master.resize(next_cols, next_rows)?;
+        }
+        #[cfg(not(windows))]
+        {
+            master
+                .resize(PtySize {
+                    rows: next_rows,
+                    cols: next_cols,
+                    pixel_width: pixel_width.min(u16::MAX as u32) as u16,
+                    pixel_height: pixel_height.min(u16::MAX as u32) as u16,
+                })
+                .map_err(|e| format!("调整本地终端尺寸失败: {e}"))?;
+        }
         Ok(true)
     }
 
@@ -821,7 +888,7 @@ mod desktop_pty {
             .name("nexus-pty-close".to_string())
             .spawn(move || {
                 if let Ok(mut killer) = entry.killer.lock() {
-                    let _ = killer.kill();
+                    kill_session_process(&mut killer);
                 }
                 drop(entry);
             });
@@ -843,7 +910,7 @@ mod desktop_pty {
         // master handles (ClosePseudoConsole) off the UI thread.
         for entry in &entries {
             if let Ok(mut killer) = entry.killer.lock() {
-                let _ = killer.kill();
+                kill_session_process(&mut killer);
             }
         }
         let _ = std::thread::Builder::new()

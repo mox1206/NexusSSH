@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nexus_ssh/src/desktop/desktop_context_menu_service.dart';
+import 'package:nexus_ssh/src/desktop/desktop_launch_request.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/rust/ssh_bridge.dart';
 import 'package:nexus_ssh/src/state/app_controller.dart';
@@ -15,6 +16,7 @@ class _MockContextMenuService implements DesktopContextMenuService {
   bool enabledState = false;
   int setEnabledCalls = 0;
   void Function(String cwd)? _handler;
+  void Function(DesktopLaunchRequest request)? _launchHandler;
 
   @override
   bool get isSupported => true;
@@ -37,6 +39,13 @@ class _MockContextMenuService implements DesktopContextMenuService {
     _handler = handler;
   }
 
+  @override
+  void setExternalLaunchHandler(
+    void Function(DesktopLaunchRequest request)? handler,
+  ) {
+    _launchHandler = handler;
+  }
+
   void simulateExternalOpenLocal(String rawCwd) {
     final cleaned = DesktopContextMenuService.sanitizeLaunchDirectory(rawCwd);
     if (cleaned != null) {
@@ -44,9 +53,14 @@ class _MockContextMenuService implements DesktopContextMenuService {
     }
   }
 
+  void simulateExternalLaunch(DesktopLaunchRequest request) {
+    _launchHandler?.call(request);
+  }
+
   @override
   void dispose() {
     _handler = null;
+    _launchHandler = null;
   }
 }
 
@@ -191,6 +205,7 @@ class _ContextMenuTestBackend implements SshBackend {
     required HostProfile profile,
     required int cols,
     required int rows,
+    String initialCwd = '',
   }) async {
     sshConnectedHostIds.add(profile.id);
     _statusCtrl.add(

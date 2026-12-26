@@ -220,6 +220,7 @@ class _RecordingSshBackend implements SshBackend {
     required HostProfile profile,
     required int cols,
     required int rows,
+    String initialCwd = '',
   }) async {
     connectCalls.add((sessionId: sessionId, cols: cols, rows: rows));
   }

@@ -6,8 +6,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:nexus_ssh/src/desktop/desktop_context_menu_service.dart';
+import 'package:nexus_ssh/src/desktop/desktop_launch_request.dart';
 import 'package:nexus_ssh/src/desktop/desktop_shortcuts.dart';
 import 'package:nexus_ssh/src/desktop/desktop_tray_service.dart';
+import 'package:nexus_ssh/src/models/snippet_template.dart';
 import 'package:nexus_ssh/src/models/ssh_models.dart';
 import 'package:nexus_ssh/src/models/workspace_snapshot.dart';
 import 'package:nexus_ssh/src/rust/ssh_bridge.dart';
@@ -19,6 +21,7 @@ import 'package:nexus_ssh/src/terminal/command_autocomplete.dart';
 import 'package:nexus_ssh/src/terminal/desktop_ime_backspace_guard.dart';
 import 'package:nexus_ssh/src/terminal/sudo_prompt_detector.dart';
 import 'package:nexus_ssh/src/terminal/working_directory_tracker.dart';
+import 'package:nexus_ssh/src/ui/app_theme.dart';
 import 'package:nexus_ssh/src/ui/terminal_palettes.dart';
 import 'package:nexus_ssh/src/update/app_update_models.dart';
 import 'package:nexus_ssh/src/update/app_update_service.dart';
@@ -39,6 +42,7 @@ class AppController extends ChangeNotifier {
     this.resizeDebounceDuration = const Duration(milliseconds: 100),
     List<Duration>? autoReconnectBackoff,
     this.autoReconnectTickInterval = const Duration(seconds: 1),
+    this.startupCommandFallbackDelay = const Duration(milliseconds: 4000),
   }) : _desktopAdapter = desktopAdapter ?? const NoopDesktopWindowAdapter(),
        _contextMenuService =
            contextMenuService ?? const NoopDesktopContextMenuService(),
@@ -75,6 +79,7 @@ class AppController extends ChangeNotifier {
   final Duration resizeDebounceDuration;
   final List<Duration> _autoReconnectBackoff;
   final Duration autoReconnectTickInterval;
+  final Duration startupCommandFallbackDelay;
 
   int get maxAutoReconnectAttempts => _autoReconnectBackoff.length;
 
@@ -98,7 +103,7 @@ class AppController extends ChangeNotifier {
   bool _restoreSessionsOnStartup = true;
   bool _explorerContextMenuEnabled = false;
   bool _updatingExplorerContextMenu = false;
-  String? _pendingExternalLocalCwd;
+  DesktopLaunchRequest? _pendingExternalLaunchRequest;
   Timer? _workspaceSaveDebounceTimer;
   String? _preferredLocalShellId;
   List<HostProfile> _hosts = const [];
@@ -199,6 +204,7 @@ class AppController extends ChangeNotifier {
 
   String _paletteId = NexusTerminalPalettes.all.first.id;
   double _fontSize = 14.0;
+  String _terminalFontFamily = '';
   bool _showVirtualKeys = false;
   bool _autocompleteEnabled = true;
   bool _ctrlArmed = false;
@@ -261,6 +267,12 @@ class AppController extends ChangeNotifier {
   String? get activeSessionId => _activeSessionId;
   TerminalPalettePreset get palette => NexusTerminalPalettes.byId(_paletteId);
   double get fontSize => _fontSize;
+  String get terminalFontFamily => _terminalFontFamily;
+  String get effectiveTerminalFontFamily => _terminalFontFamily.trim().isEmpty
+      ? NexusTheme.monospaceFontFamily
+      : _terminalFontFamily.trim();
+  List<String> get terminalFontFamilyFallback =>
+      NexusTheme.terminalFontFallbackFor(_terminalFontFamily);
   bool get showVirtualKeys => _showVirtualKeys;
   bool get autocompleteEnabled => _autocompleteEnabled;
   bool get ctrlArmed => _ctrlArmed;
@@ -310,15 +322,25 @@ class AppController extends ChangeNotifier {
     }).toList();
   }
 
-  Future<void> initialize(String dataDir, {String? initialLocalCwd}) async {
+  Future<void> initialize(
+    String dataDir, {
+    String? initialLocalCwd,
+    DesktopLaunchRequest? initialLaunchRequest,
+  }) async {
     _dataDir = dataDir;
     _loadDesktopPrefs();
     _contextMenuService.setExternalOpenLocalHandler(
       handleExternalOpenLocalTerminal,
     );
+    _contextMenuService.setExternalLaunchHandler(handleExternalLaunchRequest);
     final cleanedInitialCwd = initialLocalCwd != null
         ? DesktopContextMenuService.sanitizeLaunchDirectory(initialLocalCwd)
         : null;
+    final effectiveLaunch =
+        initialLaunchRequest ??
+        (cleanedInitialCwd != null
+            ? DesktopLaunchRequest(openLocal: true, cwd: cleanedInitialCwd)
+            : null);
     try {
       _hosts = await backend.init(dataDir);
       _snippets = await backend.listSnippets();
@@ -345,14 +367,16 @@ class AppController extends ChangeNotifier {
       _initError = null;
       if (_restoreSessionsOnStartup) {
         _restoreSavedWorkspaceSessions(
-          autoConnectFirst: cleanedInitialCwd == null,
+          autoConnectFirst: effectiveLaunch == null,
         );
       }
-      if (cleanedInitialCwd != null && isLocalTerminalSupported) {
+      if (effectiveLaunch != null) {
         if (isAppLocked) {
-          _pendingExternalLocalCwd = cleanedInitialCwd;
+          _pendingExternalLaunchRequest = effectiveLaunch;
         } else {
-          unawaited(openLocalSession(cwd: cleanedInitialCwd));
+          try {
+            await _executeLaunchRequest(effectiveLaunch);
+          } catch (_) {}
         }
       }
       if (_webDavConfig.isConfigured && _webDavConfig.autoSync) {
@@ -369,21 +393,157 @@ class AppController extends ChangeNotifier {
   /// Handles an external desktop launch request (e.g. File Explorer right-click
   /// menu) to open a local terminal tab directly in [rawCwd].
   void handleExternalOpenLocalTerminal(String rawCwd) {
-    if (_disposed ||
-        !_initialized ||
-        _initError != null ||
-        !isLocalTerminalSupported) {
-      return;
-    }
     final cleaned = DesktopContextMenuService.sanitizeLaunchDirectory(rawCwd);
     if (cleaned == null || cleaned.isEmpty) return;
+    handleExternalLaunchRequest(
+      DesktopLaunchRequest(openLocal: true, cwd: cleaned),
+    );
+  }
+
+  /// Handles a structured CLI launch request from either a cold start or a
+  /// warm single-instance activation (e.g. `nexus-ssh -H prod -- /test/run.sh`).
+  void handleExternalLaunchRequest(DesktopLaunchRequest request) {
+    if (_disposed || !_initialized || _initError != null) {
+      return;
+    }
+    if (!request.isValidTarget) return;
     appLockController.checkAutoLockOnResume();
     if (isAppLocked) {
-      _pendingExternalLocalCwd = cleaned;
+      _pendingExternalLaunchRequest = request;
       notifyListeners();
       return;
     }
-    unawaited(openLocalSession(cwd: cleaned));
+    unawaited(_executeLaunchRequest(request));
+  }
+
+  String? _resolveLaunchCommand(
+    DesktopLaunchRequest request, {
+    required AutocompleteShellKind shellKind,
+  }) {
+    final explicit = request.formatCommandForShell(shellKind)?.trim();
+    if (explicit != null && explicit.isNotEmpty) {
+      return explicit;
+    }
+    final snippetQuery = request.snippet?.trim();
+    if (snippetQuery == null || snippetQuery.isEmpty) return null;
+    final lower = snippetQuery.toLowerCase();
+    SnippetItem? matched;
+    for (final s in _snippets) {
+      if (s.id == snippetQuery || s.title == snippetQuery) {
+        matched = s;
+        break;
+      }
+    }
+    matched ??= _snippets
+        .where((s) => s.title.toLowerCase() == lower)
+        .firstOrNull;
+    if (matched == null) return null;
+    final cmd = matched.command.trim();
+    if (cmd.isEmpty || SnippetTemplate.hasVariables(cmd)) {
+      return null;
+    }
+    return cmd;
+  }
+
+  LocalShellOption? _resolveLocalShellSelector(String? selector) {
+    final raw = selector?.trim();
+    if (raw == null || raw.isEmpty) return null;
+    final lower = raw.toLowerCase();
+    for (final sh in _localShells) {
+      if (sh.id.toLowerCase() == lower ||
+          sh.name.toLowerCase() == lower ||
+          sh.program.toLowerCase() == lower) {
+        return sh;
+      }
+    }
+    for (final sh in _localShells) {
+      if (sh.name.toLowerCase().contains(lower) ||
+          sh.program.toLowerCase().endsWith(lower)) {
+        return sh;
+      }
+    }
+    return null;
+  }
+
+  Future<HostProfile?> _resolveLaunchHostProfile(String rawHost) async {
+    final query = rawHost.trim();
+    if (query.isEmpty) return null;
+    final lower = query.toLowerCase();
+
+    // 1. Exact ID or exact name
+    for (final h in _hosts) {
+      if (h.id == query || h.name == query) return h;
+    }
+    // 2. Case-insensitive name or addressLabel (`user@host:port`)
+    for (final h in _hosts) {
+      if (h.name.toLowerCase() == lower ||
+          h.addressLabel.toLowerCase() == lower ||
+          '${h.username}@${h.host}'.toLowerCase() == lower ||
+          h.host.toLowerCase() == lower) {
+        return h;
+      }
+    }
+    // 3. Fallback to quick-connect expression (`user@host[:port]`, `ssh ...`)
+    try {
+      final target = await parseQuickConnect(query);
+      for (final h in _hosts) {
+        if (h.host.toLowerCase() == target.host.toLowerCase() &&
+            h.port == target.port &&
+            h.username.toLowerCase() == target.username.toLowerCase()) {
+          return h;
+        }
+      }
+      return HostProfile(
+        id: 'cli_${DateTime.now().millisecondsSinceEpoch}',
+        name: '${target.username}@${target.host}',
+        host: target.host,
+        port: target.port,
+        username: target.username,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> _executeLaunchRequest(DesktopLaunchRequest request) async {
+    if (_disposed) return null;
+
+    if (request.openLocal) {
+      if (!isLocalTerminalSupported) return null;
+      final shell = _resolveLocalShellSelector(request.shell);
+      final chosen = shell ?? preferredLocalShell;
+      final localKind = CommandAutocompleteEngine.detectShellKind(
+        isLocal: true,
+        shellProgram: chosen?.program ?? '',
+        shellName: chosen?.name ?? '',
+      );
+      final startupCmd = _resolveLaunchCommand(request, shellKind: localKind);
+      return openLocalSession(
+        shell: shell,
+        cwd: request.cwd ?? '',
+        startupCommand: startupCmd,
+        closeOnStartupCommandExit: request.closeOnExit && startupCmd != null,
+      );
+    }
+
+    final rawHost = request.host?.trim();
+    if (rawHost == null || rawHost.isEmpty) return null;
+    final profile = await _resolveLaunchHostProfile(rawHost);
+    if (profile == null || _disposed) return null;
+
+    final startupCmd = _resolveLaunchCommand(
+      request,
+      shellKind: AutocompleteShellKind.linuxPosix,
+    );
+    final normalizedCwd = request.cwd != null
+        ? (WorkingDirectoryTracker.normalizeRemoteSftpPath(request.cwd!) ?? '')
+        : '';
+    return openSession(
+      profile,
+      initialCwd: normalizedCwd == '~' ? '' : normalizedCwd,
+      startupCommand: startupCmd,
+      closeOnStartupCommandExit: request.closeOnExit && startupCmd != null,
+    );
   }
 
   Future<String?> setExplorerContextMenuEnabled(bool enabled) async {
@@ -765,13 +925,11 @@ class AppController extends ChangeNotifier {
 
   void _activateCurrentLazySessionIfNeeded() {
     if (isAppLocked) return;
-    if (_pendingExternalLocalCwd != null) {
-      final cwd = _pendingExternalLocalCwd!;
-      _pendingExternalLocalCwd = null;
-      if (isLocalTerminalSupported) {
-        unawaited(openLocalSession(cwd: cwd));
-        return;
-      }
+    if (_pendingExternalLaunchRequest != null) {
+      final req = _pendingExternalLaunchRequest!;
+      _pendingExternalLaunchRequest = null;
+      unawaited(_executeLaunchRequest(req));
+      return;
     }
     final active = activeSession;
     if (active != null && active.pendingLazyConnect) {
@@ -813,6 +971,19 @@ class AppController extends ChangeNotifier {
           _preferredLocalShellId = (raw['preferred_local_shell_id'] as String)
               .trim();
         }
+        if (raw['terminal_palette_id'] is String &&
+            (raw['terminal_palette_id'] as String).trim().isNotEmpty) {
+          _paletteId = (raw['terminal_palette_id'] as String).trim();
+        }
+        if (raw['terminal_font_size'] is num) {
+          _fontSize = (raw['terminal_font_size'] as num).toDouble().clamp(
+            10.0,
+            26.0,
+          );
+        }
+        if (raw['terminal_font_family'] is String) {
+          _terminalFontFamily = (raw['terminal_font_family'] as String).trim();
+        }
         final savedIgnoredVersion = raw['ignored_update_version'] is String
             ? (raw['ignored_update_version'] as String).trim()
             : '';
@@ -849,6 +1020,10 @@ class AppController extends ChangeNotifier {
           if (_preferredLocalShellId != null &&
               _preferredLocalShellId!.isNotEmpty)
             'preferred_local_shell_id': _preferredLocalShellId,
+          'terminal_palette_id': _paletteId,
+          'terminal_font_size': _fontSize,
+          if (_terminalFontFamily.isNotEmpty)
+            'terminal_font_family': _terminalFontFamily,
           if (updateController.state.ignoredVersion.isNotEmpty)
             'ignored_update_version': updateController.state.ignoredVersion,
           if (updateController.state.mirrorPrefix.isNotEmpty)
@@ -1088,17 +1263,28 @@ class AppController extends ChangeNotifier {
 
   void setPalette(String id) {
     _paletteId = id;
+    _saveDesktopPrefs();
+    notifyListeners();
+  }
+
+  void setTerminalFontFamily(String family) {
+    final cleaned = family.trim();
+    if (_terminalFontFamily == cleaned) return;
+    _terminalFontFamily = cleaned;
+    _saveDesktopPrefs();
     notifyListeners();
   }
 
   void adjustFontSize(double delta) {
     _fontSize = (_fontSize + delta).clamp(10.0, 26.0);
+    _saveDesktopPrefs();
     notifyListeners();
   }
 
   void resetFontSize() {
     if (_fontSize == 14.0) return;
     _fontSize = 14.0;
+    _saveDesktopPrefs();
     notifyListeners();
   }
 
@@ -1488,7 +1674,7 @@ class AppController extends ChangeNotifier {
           title,
           isLocal: false,
         );
-        if (parsedDir != null && sessionItem.pendingRestoreCwd == null) {
+        if (parsedDir != null) {
           _updateSessionWorkingDirectory(sessionItem, parsedDir);
         }
         notifyListeners();
@@ -1511,7 +1697,7 @@ class AppController extends ChangeNotifier {
     );
     terminal.onCurrentDirectoryChange = (String uri) {
       final parsedDir = WorkingDirectoryTracker.parseOscDirectory(uri);
-      if (parsedDir != null && sessionItem.pendingRestoreCwd == null) {
+      if (parsedDir != null) {
         _updateSessionWorkingDirectory(sessionItem, parsedDir);
       }
     };
@@ -1687,9 +1873,9 @@ class AppController extends ChangeNotifier {
     final restoreDir = WorkingDirectoryTracker.normalizeRemoteSftpPath(
       item.workingDirectory,
     );
-    item.pendingRestoreCwd = (restoreDir != null && restoreDir != '~')
+    final initialCwd = (restoreDir != null && restoreDir != '~')
         ? restoreDir
-        : null;
+        : '';
     if (item.profile.usesProxyJump) {
       final chain = resolveProxyJumpChain(item.profile);
       final hopNames = chain.isEmpty
@@ -1718,9 +1904,9 @@ class AppController extends ChangeNotifier {
         profile: item.profile,
         cols: item.lastCols,
         rows: item.lastRows,
+        initialCwd: initialCwd,
       );
     } catch (e) {
-      item.pendingRestoreCwd = null;
       item.phase = SessionPhase.error;
       item.statusMessage = e.toString();
       item.showReconnectBanner = true;
@@ -1729,8 +1915,22 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<String> openSession(HostProfile profile, {int? insertIndex}) async {
-    final sessionItem = _createSshSessionItem(profile: profile);
+  Future<String> openSession(
+    HostProfile profile, {
+    int? insertIndex,
+    String initialCwd = '',
+    String? startupCommand,
+    bool closeOnStartupCommandExit = false,
+  }) async {
+    final sessionItem = _createSshSessionItem(
+      profile: profile,
+      initialWorkingDirectory: initialCwd,
+    );
+    final trimmedStartup = startupCommand?.trim();
+    if (trimmedStartup != null && trimmedStartup.isNotEmpty) {
+      sessionItem.pendingStartupCommand = trimmedStartup;
+      sessionItem.closeOnStartupCommandExit = closeOnStartupCommandExit;
+    }
     final sessionId = sessionItem.id;
     final terminal = sessionItem.terminal;
 
@@ -1773,8 +1973,10 @@ class AppController extends ChangeNotifier {
         profile: profile,
         cols: sessionItem.lastCols,
         rows: sessionItem.lastRows,
+        initialCwd: initialCwd,
       );
     } catch (e) {
+      _cancelPendingStartupCommand(sessionItem);
       sessionItem.phase = SessionPhase.error;
       sessionItem.statusMessage = e.toString();
       sessionItem.showReconnectBanner = true;
@@ -1789,6 +1991,8 @@ class AppController extends ChangeNotifier {
     LocalShellOption? shell,
     String cwd = '',
     int? insertIndex,
+    String? startupCommand,
+    bool closeOnStartupCommandExit = false,
   }) async {
     final chosen = shell ?? preferredLocalShell;
     if (shell != null) {
@@ -1808,6 +2012,11 @@ class AppController extends ChangeNotifier {
       shellName: shellName,
       cwd: cwd,
     );
+    final trimmedStartup = startupCommand?.trim();
+    if (trimmedStartup != null && trimmedStartup.isNotEmpty) {
+      sessionItem.pendingStartupCommand = trimmedStartup;
+      sessionItem.closeOnStartupCommandExit = closeOnStartupCommandExit;
+    }
     final sessionId = sessionItem.id;
     sessionItem.pendingLocalConnect = true;
 
@@ -2038,7 +2247,6 @@ class AppController extends ChangeNotifier {
     item.sudoPromptLabel = null;
     item.sudoPromptIgnoredLine = null;
     item.sudoPromptIgnoredMonotonicY = null;
-    item.pendingRestoreCwd = null;
     item.connectionRevision++;
     _pendingHostKeyPrompts.removeWhere((p) => p.sessionId == item.id);
     _challenges.removeWhere((c) => c.sessionId == item.id);
@@ -2432,7 +2640,11 @@ class AppController extends ChangeNotifier {
     _activateCurrentLazySessionIfNeeded();
   }
 
-  void sendVirtualKey(String sessionId, TerminalKey key) {
+  void sendVirtualKey(
+    String sessionId,
+    TerminalKey key, {
+    bool shift = false,
+  }) {
     final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
     if (item == null) return;
     final ctrl = _ctrlArmed;
@@ -2445,10 +2657,11 @@ class AppController extends ChangeNotifier {
 
     final popupVisible =
         !ctrl &&
+        !shift &&
         item.phase == SessionPhase.connected &&
         _autocompleteEnabled &&
         item.sudoPromptLabel == null &&
-        !item.terminal.buffer.isAltBuffer &&
+        !item.isInteractiveTuiActive &&
         item.autocompleteSuggestions.isNotEmpty;
 
     if (popupVisible) {
@@ -2505,10 +2718,10 @@ class AppController extends ChangeNotifier {
     }
     if (key == TerminalKey.backspace) {
       item.imeBackspaceGuard.allowDuring(() {
-        item.terminal.keyInput(key, ctrl: ctrl, alt: alt);
+        item.terminal.keyInput(key, ctrl: ctrl, alt: alt, shift: shift);
       });
     } else {
-      item.terminal.keyInput(key, ctrl: ctrl, alt: alt);
+      item.terminal.keyInput(key, ctrl: ctrl, alt: alt, shift: shift);
     }
   }
 
@@ -2563,7 +2776,7 @@ class AppController extends ChangeNotifier {
 
   bool isAutocompleteCursorAtLineEnd(String sessionId) {
     final item = _sessions.where((s) => s.id == sessionId).firstOrNull;
-    if (item == null || item.terminal.buffer.isAltBuffer) return false;
+    if (item == null || item.isInteractiveTuiActive) return false;
     final buf = item.terminal.buffer;
     final y = buf.absoluteCursorY;
     if (y < 0 || y >= buf.lines.length) return false;
@@ -2617,7 +2830,7 @@ class AppController extends ChangeNotifier {
   void _recordCurrentCommandIfAny(TerminalSessionItem item) {
     if (item.phase != SessionPhase.connected ||
         item.sudoPromptLabel != null ||
-        item.terminal.buffer.isAltBuffer) {
+        item.isInteractiveTuiActive) {
       return;
     }
     final buf = item.terminal.buffer;
@@ -2659,7 +2872,7 @@ class AppController extends ChangeNotifier {
     if (_autocompleteEnabled &&
         item.phase == SessionPhase.connected &&
         item.sudoPromptLabel == null &&
-        !item.terminal.buffer.isAltBuffer) {
+        !item.isInteractiveTuiActive) {
       final buf = item.terminal.buffer;
       final y = buf.absoluteCursorY;
       final monotonicY = _monotonicCursorY(buf);
@@ -2779,7 +2992,7 @@ class AppController extends ChangeNotifier {
     if (item.isLocal ||
         item.phase != SessionPhase.connected ||
         !item.profile.hasStoredPassword ||
-        item.terminal.buffer.isAltBuffer) {
+        item.isInteractiveTuiActive) {
       if (item.sudoPromptLabel != null) {
         item.sudoPromptLabel = null;
         notifyListeners();
@@ -2825,9 +3038,11 @@ class AppController extends ChangeNotifier {
             item.phase == SessionPhase.error)) {
       return;
     }
-    if (item != null) item.inputRevision++;
-    if (item != null && item.pendingRestoreCwd != null) {
-      item.pendingRestoreCwd = null;
+    if (item != null) {
+      item.inputRevision++;
+      if (item.pendingStartupCommand != null) {
+        _cancelPendingStartupCommand(item);
+      }
     }
 
     if (data == '\x1b' ||
@@ -2968,9 +3183,51 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  void _cancelPendingStartupCommand(TerminalSessionItem item) {
+    item.pendingStartupCommand = null;
+    item.startupCommandFallbackTimer?.cancel();
+    item.startupCommandFallbackTimer = null;
+  }
+
+  void _scheduleStartupCommandFallback(TerminalSessionItem item) {
+    if (item.pendingStartupCommand == null) return;
+    item.startupCommandFallbackTimer?.cancel();
+    item.startupCommandFallbackTimer = Timer(
+      startupCommandFallbackDelay,
+      () {
+        item.startupCommandFallbackTimer = null;
+        if (_disposed ||
+            item.pendingStartupCommand == null ||
+            item.phase != SessionPhase.connected ||
+            !item.sawStartupOutput ||
+            item.isInteractiveTuiActive ||
+            item.sudoPromptLabel != null ||
+            item.browserAuthUrl != null ||
+            _challenges.any((c) => c.sessionId == item.id) ||
+            !_sessions.any((s) => s.id == item.id)) {
+          return;
+        }
+        _dispatchPendingStartupCommand(item);
+      },
+    );
+  }
+
+  void _dispatchPendingStartupCommand(TerminalSessionItem item) {
+    final rawCmd = item.pendingStartupCommand?.trim();
+    _cancelPendingStartupCommand(item);
+    if (rawCmd == null || rawCmd.isEmpty) return;
+
+    final line = item.closeOnStartupCommandExit
+        ? (item.shellKind == AutocompleteShellKind.cmd
+              ? '$rawCmd & exit\r'
+              : '$rawCmd; exit\r')
+        : '$rawCmd\r';
+    backend.writeSession(item.id, Uint8List.fromList(utf8.encode(line)));
+  }
+
   void _inspectWorkingDirectoryAndRestore(TerminalSessionItem item) {
     if (item.phase != SessionPhase.connected ||
-        item.terminal.buffer.isAltBuffer) {
+        item.isInteractiveTuiActive) {
       return;
     }
     final buf = item.terminal.buffer;
@@ -2978,34 +3235,24 @@ class AppController extends ChangeNotifier {
     if (y < 0 || y >= buf.lines.length) return;
     final lineText = buf.lines[y].getText(0, buf.cursorX);
 
-    // 1. If a restored SSH session is waiting for the first ready shell prompt,
-    // send its saved `cd` command once (without clearing the terminal).
-    if (!item.isLocal &&
-        item.pendingRestoreCwd != null &&
+    // 1. If a CLI-launched session has a startup command waiting, send it as
+    // soon as the first ready interactive shell prompt appears (Mode B).
+    if (item.pendingStartupCommand != null &&
         item.sudoPromptLabel == null &&
+        item.browserAuthUrl == null &&
         WorkingDirectoryTracker.looksLikeReadyShellPrompt(lineText)) {
-      final targetDir = item.pendingRestoreCwd!;
-      item.pendingRestoreCwd = null;
-      final cdCmd = WorkingDirectoryTracker.buildRemoteRestoreCdCommand(
-        targetDir,
-      );
-      if (cdCmd != null) {
-        backend.writeSession(
-          item.id,
-          Uint8List.fromList(utf8.encode('$cdCmd\r')),
-        );
-      }
+      _dispatchPendingStartupCommand(item);
       return;
     }
 
-    // 2. Otherwise passively extract unambiguous working directories from prompts.
+    // 2. Passively extract unambiguous working directories from prompts.
     final parsedDir = WorkingDirectoryTracker.parseFromPromptLine(
       lineText,
       isLocal: item.isLocal,
       shellKind: item.shellKind,
       isWindowsLocal: _isWindowsHost,
     );
-    if (parsedDir != null && item.pendingRestoreCwd == null) {
+    if (parsedDir != null) {
       _updateSessionWorkingDirectory(item, parsedDir);
     }
   }
@@ -3061,13 +3308,18 @@ class AppController extends ChangeNotifier {
     for (final s in _sessions) {
       if (s.id == chunk.sessionId) {
         s.appendRawBytes(chunk.bytes);
-        if (s.isLocal &&
-            !s.localShellReady &&
-            _containsVisibleTerminalOutput(chunk.bytes)) {
-          s.localShellReady = true;
-          notifyListeners();
+        final hasVisible =
+            (!s.sawStartupOutput || (s.isLocal && !s.localShellReady)) &&
+            _containsVisibleTerminalOutput(chunk.bytes);
+        if (hasVisible) {
+          s.sawStartupOutput = true;
+          if (s.isLocal && !s.localShellReady) {
+            s.localShellReady = true;
+            notifyListeners();
+          }
         }
-        if (!s.isLocal) {
+        if (!s.isLocal &&
+            (!s.terminal.buffer.isAltBuffer || s.browserAuthUrl != null)) {
           final text = utf8.decode(chunk.bytes, allowMalformed: true);
           _inspectBrowserAuthPrompt(s, text);
         }
@@ -3158,6 +3410,7 @@ class AppController extends ChangeNotifier {
         item.lastDisconnectKind = null;
         item.showReconnectBanner = false;
         item.phase = SessionPhase.connected;
+        item.sawStartupOutput = false;
         item.statusMessage = event.message;
         final curCols = item.terminal.viewWidth;
         final curRows = item.terminal.viewHeight;
@@ -3183,15 +3436,21 @@ class AppController extends ChangeNotifier {
           unawaited(refreshHosts());
           unawaited(_loadRemoteHistoryInBackground(item));
         }
+        if (item.pendingStartupCommand != null) {
+          _scheduleStartupCommandFallback(item);
+        }
       case SessionPhase.disconnected:
-        if (item.isLocal && !item.pendingLazyConnect) {
+        _cancelPendingStartupCommand(item);
+        if ((item.isLocal ||
+                (item.closeOnStartupCommandExit &&
+                    event.disconnectKind == DisconnectKind.shellExited)) &&
+            !item.pendingLazyConnect) {
           closeSessionTab(item.id);
           return;
         }
         item.sudoPromptLabel = null;
         item.sudoPromptIgnoredLine = null;
         item.sudoPromptIgnoredMonotonicY = null;
-        item.pendingRestoreCwd = null;
         item.browserAuthUrl = null;
         item.autocompleteSuggestions = const [];
         item.remoteHistoryLoaded = false;
@@ -3238,10 +3497,10 @@ class AppController extends ChangeNotifier {
           );
         }
       case SessionPhase.error:
+        _cancelPendingStartupCommand(item);
         item.sudoPromptLabel = null;
         item.sudoPromptIgnoredLine = null;
         item.sudoPromptIgnoredMonotonicY = null;
-        item.pendingRestoreCwd = null;
         item.browserAuthUrl = null;
         item.autocompleteSuggestions = const [];
         item.remoteHistoryLoaded = false;

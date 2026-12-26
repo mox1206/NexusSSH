@@ -1089,11 +1089,54 @@ fn coalesce_pending_resize(
     }
 }
 
+fn posix_single_quote(raw: &str) -> String {
+    let escaped = raw.replace('\'', r"'\''");
+    format!("'{escaped}'")
+}
+
+/// Builds a shell-safe SSH `exec` command that silently changes into
+/// `remote_dir` before replacing itself with the user's interactive login shell.
+/// Works across `sh`/`bash`/`zsh`/`dash`/`ash`/`ksh`/`fish` without echoing a
+/// `cd` command into the terminal or polluting shell history.
+pub fn build_silent_cwd_exec_command(remote_dir: &str) -> Option<String> {
+    let dir = remote_dir.trim();
+    if dir.is_empty()
+        || dir == "~"
+        || dir == "."
+        || dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let cd_target = if let Some(suffix) = dir.strip_prefix("~/") {
+        if suffix.is_empty() {
+            return None;
+        }
+        format!(r#""$HOME"/{}"#, posix_single_quote(suffix))
+    } else if dir.starts_with('/') {
+        posix_single_quote(dir)
+    } else {
+        return None;
+    };
+    Some(format!(
+        r#"cd {cd_target} 2>/dev/null; exec "$SHELL" -l || exec /bin/sh -l"#
+    ))
+}
+
 pub fn start_session(
+    session_id: String,
+    profile: HostProfile,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    start_session_with_cwd(session_id, profile, cols, rows, None)
+}
+
+pub fn start_session_with_cwd(
     session_id: String,
     mut profile: HostProfile,
     cols: u32,
     rows: u32,
+    initial_cwd: Option<String>,
 ) -> Result<(), String> {
     store::hydrate_host_secrets(&mut profile);
     profile.validate()?;
@@ -1328,9 +1371,44 @@ pub fn start_session(
             }
         }
 
-        let shell_res = tokio::select! {
-            res = tokio::time::timeout(Duration::from_secs(10), channel.request_shell(true)) => Some(res),
-            _ = wait_for_disconnect_cmd(&mut cmd_rx, &mut latest_pty_size) => None,
+        // Best-effort truecolor hint for remote TUIs (e.g. Textual, btop, lazygit).
+        // `want_reply = false` avoids stalling or failing when sshd's AcceptEnv
+        // does not whitelist COLORTERM.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            channel.set_env(false, "COLORTERM", "truecolor"),
+        )
+        .await;
+
+        let silent_cwd_cmd = initial_cwd
+            .as_deref()
+            .and_then(build_silent_cwd_exec_command);
+
+        let shell_res = if let Some(ref exec_cmd) = silent_cwd_cmd {
+            let exec_res = tokio::select! {
+                res = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    channel.exec(true, exec_cmd.as_bytes()),
+                ) => Some(res),
+                _ = wait_for_disconnect_cmd(&mut cmd_rx, &mut latest_pty_size) => None,
+            };
+            match exec_res {
+                // If the server explicitly rejects `exec` (e.g. restricted bastion
+                // or appliance), fall back cleanly to an ordinary interactive shell.
+                Some(Ok(Err(_))) => tokio::select! {
+                    res = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        channel.request_shell(true),
+                    ) => Some(res),
+                    _ = wait_for_disconnect_cmd(&mut cmd_rx, &mut latest_pty_size) => None,
+                },
+                other => other,
+            }
+        } else {
+            tokio::select! {
+                res = tokio::time::timeout(Duration::from_secs(10), channel.request_shell(true)) => Some(res),
+                _ = wait_for_disconnect_cmd(&mut cmd_rx, &mut latest_pty_size) => None,
+            }
         };
         match shell_res {
             None => {
@@ -1747,8 +1825,9 @@ fn cleanup_session_for_gen(session_id: &str, generation: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_stdio_forward_command, classify_session_disconnect, coalesce_pending_resize,
-        format_tofu_rejection, PtyWindowSize, SessionCommand, TofuRejection,
+        build_silent_cwd_exec_command, build_stdio_forward_command, classify_session_disconnect,
+        coalesce_pending_resize, format_tofu_rejection, PtyWindowSize, SessionCommand,
+        TofuRejection,
     };
     use crate::models::{ConnectErrorKind, DisconnectKind, HostProfile, SessionStatusEvent};
     use tokio::sync::mpsc;
@@ -1898,5 +1977,25 @@ mod tests {
         assert_eq!(err_json["type"], "error");
         assert_eq!(err_json["retryable"], false);
         assert_eq!(err_json["error_kind"], "authentication");
+    }
+
+    #[test]
+    fn silent_cwd_exec_command_quotes_paths_and_rejects_unsafe_input() {
+        assert_eq!(
+            build_silent_cwd_exec_command("/var/log/nginx").as_deref(),
+            Some(r#"cd '/var/log/nginx' 2>/dev/null; exec "$SHELL" -l || exec /bin/sh -l"#)
+        );
+        assert_eq!(
+            build_silent_cwd_exec_command("/var/www/it's here").as_deref(),
+            Some(r#"cd '/var/www/it'\''s here' 2>/dev/null; exec "$SHELL" -l || exec /bin/sh -l"#)
+        );
+        assert_eq!(
+            build_silent_cwd_exec_command("~/deploy/my app").as_deref(),
+            Some(r#"cd "$HOME"/'deploy/my app' 2>/dev/null; exec "$SHELL" -l || exec /bin/sh -l"#)
+        );
+        assert_eq!(build_silent_cwd_exec_command("~"), None);
+        assert_eq!(build_silent_cwd_exec_command(""), None);
+        assert_eq!(build_silent_cwd_exec_command("relative/path"), None);
+        assert_eq!(build_silent_cwd_exec_command("/tmp\nrm -rf /"), None);
     }
 }

@@ -178,7 +178,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
     if (!widget.isMobile) return;
     final session = widget.session;
     if (session.phase != SessionPhase.connected) return;
-    if (session.terminal.buffer.isAltBuffer) return;
+    if (session.isInteractiveTuiActive) return;
 
     if (session.terminal.hyperlinkAt(offset) != null ||
         session.terminal.urlAt(offset) != null) {
@@ -258,7 +258,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
         builder: (context, _) {
           final currentPalette = widget.controller.palette;
           return SafeArea(
-            child: Padding(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -386,6 +386,93 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                   const SizedBox(height: 14),
                   Row(
                     children: [
+                      const Text(
+                        '终端字体',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: NexusColors.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          widget.controller.terminalFontFamily.isEmpty
+                              ? '系统默认 (${NexusTheme.monospaceFontFamily})'
+                              : widget.controller.terminalFontFamily,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily:
+                                widget.controller.effectiveTerminalFontFamily,
+                            fontSize: 11.5,
+                            color: NexusColors.textMuted,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => _openCustomFontDialog(ctx),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          foregroundColor: NexusColors.emerald,
+                        ),
+                        child: const Text(
+                          '自定义',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  SizedBox(
+                    height: 32,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: NexusTheme.terminalFontPresets.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 8),
+                      itemBuilder: (context, idx) {
+                        final preset = NexusTheme.terminalFontPresets[idx];
+                        final selected =
+                            widget.controller.terminalFontFamily ==
+                            preset.family;
+                        return ChoiceChip(
+                          label: Text(
+                            preset.label,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                              color: selected
+                                  ? NexusColors.emerald
+                                  : NexusColors.textSecondary,
+                            ),
+                          ),
+                          selected: selected,
+                          showCheckmark: false,
+                          visualDensity: VisualDensity.compact,
+                          backgroundColor: NexusColors.bgSurface,
+                          selectedColor: NexusColors.emerald.withValues(
+                            alpha: 0.16,
+                          ),
+                          side: BorderSide(
+                            color: selected
+                                ? NexusColors.emerald.withValues(alpha: 0.65)
+                                : NexusColors.borderSubtle,
+                          ),
+                          onSelected: (_) => widget.controller
+                              .setTerminalFontFamily(preset.family),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
                       const Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -433,6 +520,18 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
       height: 9,
       decoration: BoxDecoration(color: c, shape: BoxShape.circle),
     );
+  }
+
+  Future<void> _openCustomFontDialog(BuildContext sheetContext) async {
+    final result = await showDialog<String>(
+      context: sheetContext,
+      builder: (_) => _CustomFontDialog(
+        initialFontFamily: widget.controller.terminalFontFamily,
+      ),
+    );
+    if (result != null && mounted) {
+      widget.controller.setTerminalFontFamily(result);
+    }
   }
 
   Color _phaseColor(SessionPhase phase) {
@@ -608,7 +707,7 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
         session.phase == SessionPhase.connected &&
         widget.controller.autocompleteEnabled &&
         session.sudoPromptLabel == null &&
-        !session.terminal.buffer.isAltBuffer &&
+        !session.isInteractiveTuiActive &&
         session.autocompleteSuggestions.isNotEmpty;
 
     if (!popupVisible) {
@@ -1121,7 +1220,12 @@ class _TerminalSessionViewState extends State<TerminalSessionView> {
                               vertical: 8,
                             ),
                             textStyle: TerminalStyle(
-                              fontFamily: NexusTheme.monospaceFontFamily,
+                              fontFamily: widget
+                                  .controller
+                                  .effectiveTerminalFontFamily,
+                              fontFamilyFallback: widget
+                                  .controller
+                                  .terminalFontFamilyFallback,
                               fontSize: widget.controller.fontSize,
                               height: 1.28,
                             ),
@@ -2077,9 +2181,9 @@ class _TermiusKeyToolbar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    void tapKey(TerminalKey key) {
+    void tapKey(TerminalKey key, {bool shift = false}) {
       HapticFeedback.selectionClick();
-      controller.sendVirtualKey(sessionId, key);
+      controller.sendVirtualKey(sessionId, key, shift: shift);
       onRefocus();
     }
 
@@ -2103,6 +2207,10 @@ class _TermiusKeyToolbar extends StatelessWidget {
         children: [
           _TactileKeycap(label: 'ESC', onTap: () => tapKey(TerminalKey.escape)),
           _TactileKeycap(label: 'TAB', onTap: () => tapKey(TerminalKey.tab)),
+          _TactileKeycap(
+            label: 'S-TAB',
+            onTap: () => tapKey(TerminalKey.tab, shift: true),
+          ),
           _TactileKeycap(
             label: 'CTRL',
             active: controller.ctrlArmed,
@@ -2134,10 +2242,92 @@ class _TermiusKeyToolbar extends StatelessWidget {
           _TactileKeycap(label: '~', onTap: () => tapBytes(utf8.encode('~'))),
           _TactileKeycap(label: '^C', onTap: () => tapBytes(const [0x03])),
           _TactileKeycap(label: '^D', onTap: () => tapBytes(const [0x04])),
+          _TactileKeycap(label: 'DEL', onTap: () => tapKey(TerminalKey.delete)),
           _TactileKeycap(label: 'HOME', onTap: () => tapKey(TerminalKey.home)),
           _TactileKeycap(label: 'END', onTap: () => tapKey(TerminalKey.end)),
+          _TactileKeycap(
+            label: 'PGUP',
+            onTap: () => tapKey(TerminalKey.pageUp),
+          ),
+          _TactileKeycap(
+            label: 'PGDN',
+            onTap: () => tapKey(TerminalKey.pageDown),
+          ),
+          _TactileKeycap(label: 'F1', onTap: () => tapKey(TerminalKey.f1)),
+          _TactileKeycap(label: 'F2', onTap: () => tapKey(TerminalKey.f2)),
+          _TactileKeycap(label: 'F3', onTap: () => tapKey(TerminalKey.f3)),
+          _TactileKeycap(label: 'F4', onTap: () => tapKey(TerminalKey.f4)),
+          _TactileKeycap(label: 'F5', onTap: () => tapKey(TerminalKey.f5)),
+          _TactileKeycap(label: 'F6', onTap: () => tapKey(TerminalKey.f6)),
+          _TactileKeycap(label: 'F7', onTap: () => tapKey(TerminalKey.f7)),
+          _TactileKeycap(label: 'F8', onTap: () => tapKey(TerminalKey.f8)),
+          _TactileKeycap(label: 'F9', onTap: () => tapKey(TerminalKey.f9)),
+          _TactileKeycap(label: 'F10', onTap: () => tapKey(TerminalKey.f10)),
+          _TactileKeycap(label: 'F11', onTap: () => tapKey(TerminalKey.f11)),
+          _TactileKeycap(label: 'F12', onTap: () => tapKey(TerminalKey.f12)),
         ],
       ),
+    );
+  }
+}
+
+class _CustomFontDialog extends StatefulWidget {
+  const _CustomFontDialog({required this.initialFontFamily});
+
+  final String initialFontFamily;
+
+  @override
+  State<_CustomFontDialog> createState() => _CustomFontDialogState();
+}
+
+class _CustomFontDialogState extends State<_CustomFontDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialFontFamily);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('自定义终端字体', style: TextStyle(fontSize: 15.5)),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '输入本机已安装的等宽或 Nerd Font 字体名称（留空则恢复系统默认）',
+            style: TextStyle(fontSize: 12, color: NexusColors.textSecondary),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _controller,
+            autofocus: true,
+            decoration: const InputDecoration(
+              hintText: '例如：JetBrainsMono Nerd Font / Maple Mono',
+            ),
+            onSubmitted: (value) => Navigator.of(context).pop(value),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_controller.text),
+          child: const Text('应用'),
+        ),
+      ],
     );
   }
 }

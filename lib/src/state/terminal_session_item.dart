@@ -53,12 +53,15 @@ class TerminalSessionItem extends ChangeNotifier {
   final String localCwd;
   String workingDirectory;
   bool pendingLazyConnect;
-  String? pendingRestoreCwd;
   bool pendingLocalConnect = false;
   bool localShellReady;
   Timer? localConnectFallbackTimer;
+  Timer? startupCommandFallbackTimer;
   Timer? resizeDebounceTimer;
   Timer? autoReconnectTimer;
+  String? pendingStartupCommand;
+  bool closeOnStartupCommandExit = false;
+  bool sawStartupOutput = false;
   ({int cols, int rows, int pixelWidth, int pixelHeight})? pendingResize;
   int lastSentCols = 0;
   int lastSentRows = 0;
@@ -116,6 +119,13 @@ class TerminalSessionItem extends ChangeNotifier {
         shellName: localShellName,
       );
 
+  /// True while the session is hosting a full-screen or mouse-capturing TUI
+  /// (alternate screen buffer or active mouse reporting). Intentionally omits
+  /// transient cursor-visibility toggles (`?25l`/`?25h`), which shells such as
+  /// PowerShell/PSReadLine and zsh emit during normal line redraws.
+  bool get isInteractiveTuiActive =>
+      terminal.buffer.isAltBuffer || terminal.mouseMode != MouseMode.none;
+
   String get tabTitle {
     if (remoteTitle != null && remoteTitle!.trim().isNotEmpty) {
       return remoteTitle!.trim();
@@ -146,6 +156,8 @@ class TerminalSessionItem extends ChangeNotifier {
     _disposed = true;
     localConnectFallbackTimer?.cancel();
     localConnectFallbackTimer = null;
+    startupCommandFallbackTimer?.cancel();
+    startupCommandFallbackTimer = null;
     resizeDebounceTimer?.cancel();
     resizeDebounceTimer = null;
     autoReconnectTimer?.cancel();

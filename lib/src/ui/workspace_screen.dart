@@ -12,6 +12,7 @@ import 'package:nexus_ssh/src/state/app_controller.dart';
 import 'package:nexus_ssh/src/ui/app_lock_settings_dialog.dart';
 import 'package:nexus_ssh/src/ui/app_theme.dart';
 import 'package:nexus_ssh/src/ui/app_toast.dart';
+import 'package:nexus_ssh/src/ui/desktop_session_tab_bar.dart';
 import 'package:nexus_ssh/src/ui/ssh_auth_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_editor_dialog.dart';
 import 'package:nexus_ssh/src/ui/host_key_dialog.dart';
@@ -377,7 +378,18 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                 child: Column(
                   children: [
                     if (controller.sessions.isNotEmpty)
-                      _DesktopSessionTabBar(controller: controller),
+                      DesktopSessionTabBar(
+                        controller: controller,
+                        phaseDotColor: WorkspaceScreen._phaseDotColor,
+                        onSessionContextMenu:
+                            (ctx, session, globalPosition) =>
+                                _showSessionContextMenu(
+                                  ctx,
+                                  controller: controller,
+                                  session: session,
+                                  globalPosition: globalPosition,
+                                ),
+                      ),
                     Expanded(
                       child: activeSession == null
                           ? HostsVaultView(controller: controller)
@@ -2156,162 +2168,6 @@ class _SidebarItemState extends State<_SidebarItem> {
                   ),
                 ],
               ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _DesktopSessionTabBar extends StatelessWidget {
-  const _DesktopSessionTabBar({required this.controller});
-
-  final AppController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    final inVault = controller.activeSessionId == null;
-
-    return Container(
-      height: 42,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      decoration: const BoxDecoration(
-        color: NexusColors.bgSidebar,
-        border: Border(
-          bottom: BorderSide(color: NexusColors.borderSubtle, width: 0.8),
-        ),
-      ),
-      child: Row(
-        children: [
-          _TabPill(
-            icon: Icons.dns_rounded,
-            label: 'Hosts',
-            active: inVault,
-            onTap: controller.showHostsVault,
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: controller.sessions.length,
-              separatorBuilder: (_, _) => const SizedBox(width: 6),
-              itemBuilder: (context, index) {
-                final session = controller.sessions[index];
-                return Center(
-                  child: _TabPill(
-                    icon: session.isLocal ? Icons.terminal_rounded : null,
-                    statusColor: session.isLocal
-                        ? null
-                        : WorkspaceScreen._phaseDotColor(session.phase),
-                    label: session.tabTitle,
-                    active: controller.activeSessionId == session.id,
-                    onTap: () => controller.selectSession(session.id),
-                    onClose: () => controller.closeSessionTab(session.id),
-                    onSecondaryTapUp: (details) => _showSessionContextMenu(
-                      context,
-                      controller: controller,
-                      session: session,
-                      globalPosition: details.globalPosition,
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _TabPill extends StatelessWidget {
-  const _TabPill({
-    this.icon,
-    this.statusColor,
-    required this.label,
-    required this.active,
-    required this.onTap,
-    this.onClose,
-    this.onSecondaryTapUp,
-  });
-
-  final IconData? icon;
-  final Color? statusColor;
-  final String label;
-  final bool active;
-  final VoidCallback onTap;
-  final VoidCallback? onClose;
-  final GestureTapUpCallback? onSecondaryTapUp;
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onSecondaryTapUp: onSecondaryTapUp,
-      child: Material(
-        color: active ? NexusColors.bgSurface : Colors.transparent,
-        borderRadius: BorderRadius.circular(9),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(9),
-          onTap: onTap,
-          child: Container(
-            height: 30,
-            constraints: const BoxConstraints(maxWidth: 190),
-            padding: const EdgeInsets.symmetric(horizontal: 11),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (icon != null) ...[
-                  Icon(
-                    icon,
-                    size: 14,
-                    color: active
-                        ? NexusColors.emerald
-                        : NexusColors.textSecondary,
-                  ),
-                  const SizedBox(width: 6),
-                ] else if (statusColor != null) ...[
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: statusColor,
-                    ),
-                  ),
-                  const SizedBox(width: 7),
-                ],
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12.2,
-                      fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                      color: active
-                          ? NexusColors.textPrimary
-                          : NexusColors.textSecondary,
-                    ),
-                  ),
-                ),
-                if (onClose != null) ...[
-                  const SizedBox(width: 6),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(4),
-                    onTap: onClose,
-                    child: const Padding(
-                      padding: EdgeInsets.all(2),
-                      child: Icon(
-                        Icons.close_rounded,
-                        size: 13,
-                        color: NexusColors.textMuted,
-                      ),
-                    ),
-                  ),
-                ],
-              ],
             ),
           ),
         ),

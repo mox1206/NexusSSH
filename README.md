@@ -26,6 +26,7 @@
   <p>
     <a href="#-为什么选择-nexus-ssh">核心亮点</a> ·
     <a href="#-三合一按需会话抽屉">SFTP / 监控 / 片段</a> ·
+    <a href="#-命令行启动与自动化cli">CLI 命令行</a> ·
     <a href="#-本机-mcp-服务与多层次安全">MCP &amp; 安全架构</a> ·
     <a href="#-下载与安装">下载安装</a> ·
     <a href="#-开发与源码构建">源码构建</a>
@@ -136,14 +137,67 @@
 | :--- | :--- | :--- |
 | `Ctrl + T` | 新建终端会话 | `Ctrl + Shift + T` |
 | `Ctrl + W` | 关闭当前标签页 | `Ctrl + Shift + W` |
-| `Ctrl + 1 ~ 9` | 快速切换对应序号标签页 | `Alt + 1 ~ 9` |
+| `Ctrl + Tab` / `Ctrl + Shift + Tab` | 下一个 / 上一个标签页 | `Ctrl + Shift + PgDn` / `PgUp` |
+| `Ctrl + 1 ~ 9` | 快速切换对应序号标签页 | `Ctrl + Shift + 1 ~ 9` |
 | `Ctrl + K` | 聚焦「搜索 / 快速直连」指令栏 | `Ctrl + Shift + K` |
 | `Ctrl + B` | 展开 / 收起左侧边栏 | `Ctrl + Shift + B` |
-| `Ctrl + =` / `-` / `0` | 终端字号放大 / 缩小 / 重置 | `Ctrl + =` / `-` / `0` |
-| `Ctrl + ,` | 打开设置中心 | `Ctrl + ,` |
+| `Ctrl + =` / `-` / `0` | 终端字号放大 / 缩小 / 重置 | `Ctrl + Shift + =` / `-` / `0` |
+| `Ctrl + ,` | 打开设置中心 | `Ctrl + Shift + ,` |
 | 智能 `Ctrl + C` / 右键 | 有选区时复制、无选区时发送中断；右键快捷粘贴 | 同左 |
 
 </details>
+
+---
+
+## 💻 命令行启动与自动化（CLI）
+
+桌面端支持通过命令行参数直接打开指定 SSH 主机或本地终端、定位初始目录并自动执行远端脚本或命令，适合与快捷方式、自动化脚本、构建工具或快捷键启动器联动。
+
+- **冷启动 / 热启动一致**：应用未运行时自动冷启动；应用已在运行（含最小化到托盘）时会自动唤醒窗口并在新标签页打开目标会话，不会产生多开进程。
+- **快捷命令 `nexus-ssh`**：Windows 发行包目录内置了 `nexus-ssh.cmd`（也可直接调用 `nexus_ssh.exe`），将 Nexus SSH 安装目录添加到系统或用户 `PATH` 后，即可在任意 PowerShell / CMD 中直接执行 `nexus-ssh ...`。
+
+### 参数说明
+
+| 参数 | 别名 | 说明 |
+| :--- | :--- | :--- |
+| `--host <目标>` | `-H`, `--connect` | 指定目标 SSH 会话，按 **主机 ID → 精确名称 → `user@host[:port]` → 快速直连地址** 依次匹配（命中已保存主机时自动复用凭据与 ProxyJump 配置） |
+| `--local` | `-L` | 打开本地终端会话（不传 `--host` 时生效） |
+| `--shell <名称>` | `-s` | 指定本地终端 Shell（如 `pwsh`、`powershell`、`cmd`、`wsl`、`git-bash`、`zsh`、`bash`），自动隐含 `--local` |
+| `--cwd <路径>` | `-d` | 指定初始工作目录（SSH 远程路径如 `/srv/app`、`~/deploy` 会在建连时静默切换，不回显 `cd` 命令；本地终端直接以该目录启动） |
+| `--cmd <命令>` | `-c`, `--command` | 会话进入交互式 Shell 后自动发送并执行的命令或远端脚本路径 |
+| `-- <命令与参数...>` | 位置参数 | 将 `--` 之后（或 `-H <目标>` 之后首个位置参数起）的所有参数作为要执行的命令/脚本，并按目标终端类型（POSIX / PowerShell / CMD）自动适配引号转义 |
+| `--snippet <名称或ID>` | — | 直接执行片段库中已保存的无变量命令片段 |
+| `--close-on-exit` | `--exit-on-done` | 命令/脚本执行完成后自动退出 Shell 并关闭当前标签页（默认**不关闭**，保留交互式 Shell 方便继续操作与查看输出） |
+| `--open-local <目录>` | — | 快捷打开指定目录的本地终端（等同于 `--local --cwd <目录>`，用于文件管理器右键菜单集成） |
+
+### 常用示例
+
+```bash
+# 1. 打开已保存的 SSH 主机并执行远端脚本（推荐用 -- 分隔脚本及参数）
+nexus-ssh -H "Prod API" -- /test/myshell.sh
+nexus-ssh -H "Prod API" -- /test/myshell.sh --env prod --verbose
+
+# 2. 简洁写法：在 -H <主机> 后直接跟脚本与参数，或使用 -c 传入完整命令串
+nexus-ssh -H "Prod API" /test/myshell.sh --env staging
+nexus-ssh --host "Prod API" --cwd /srv/app -c "bash ./deploy.sh && tail -n 50 app.log"
+
+# 3. 执行完脚本后自动退出并关闭该标签页
+nexus-ssh -H "Prod API" --close-on-exit -- /test/myshell.sh
+
+# 4. 打开指定主机并运行已保存的命令片段（Snippet）
+nexus-ssh -H "Prod API" --snippet "重启服务"
+
+# 5. 通过地址直连（若主机库已保存同 user@host:port 则自动复用其凭据）
+nexus-ssh -H ubuntu@10.0.1.10:22 -- "tail -f /var/log/nginx/access.log"
+
+# 6. 打开指定本地终端、目录并运行命令
+nexus-ssh --local --shell pwsh --cwd D:\work -- "python app.py"
+nexus-ssh --local --shell cmd --cwd D:\work --close-on-exit -- echo ok
+```
+
+> [!NOTE]
+> - 命令会在交互式 Shell 就绪后以正常输入方式自动发送执行，完整加载 `~/.bashrc` / `~/.zshrc`、alias 与自定义环境，并记入命令历史方便按 `↑` 重跑。
+> - 若启用了 **应用锁（App Lock）** 且当前处于锁屏状态，CLI 启动请求会被安全暂存，完成解锁后自动继续连接与执行。
 
 ---
 

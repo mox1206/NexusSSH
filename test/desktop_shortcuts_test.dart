@@ -128,7 +128,111 @@ void main() {
       safeWin.bindingFor(ShortcutAction.closeTab)?.displayLabel,
       equals('Ctrl + Shift + W'),
     );
-    expect(safeWin.quickTabSwitchLabel(isMacOs: false), equals('Alt + 1~9'));
+    expect(
+      safeWin.bindingFor(ShortcutAction.zoomIn)?.displayLabel,
+      equals('Ctrl + Shift + ='),
+    );
+    expect(
+      safeWin.bindingFor(ShortcutAction.zoomOut)?.displayLabel,
+      equals('Ctrl + Shift + -'),
+    );
+    expect(
+      safeWin.bindingFor(ShortcutAction.zoomReset)?.displayLabel,
+      equals('Ctrl + Shift + 0'),
+    );
+    expect(
+      safeWin.bindingFor(ShortcutAction.openSettings)?.displayLabel,
+      equals('Ctrl + Shift + ,'),
+    );
+    expect(
+      safeWin.bindingFor(ShortcutAction.nextTab)?.displayLabel,
+      equals('Ctrl + Shift + PgDn'),
+    );
+    expect(
+      safeWin.bindingFor(ShortcutAction.previousTab)?.displayLabel,
+      equals('Ctrl + Shift + PgUp'),
+    );
+    expect(
+      safeWin.quickTabSwitchLabel(isMacOs: false),
+      equals('Ctrl + Shift + 1~9'),
+    );
+    // Every default action in terminalSafe must include Shift on Win/Linux so
+    // single Ctrl+key and single Alt+key are 100% preserved for TUI / Vim / Tmux.
+    for (final entry in safeWin.bindings.entries) {
+      expect(
+        entry.value?.ctrl,
+        isTrue,
+        reason: '${entry.key} should require Ctrl in terminalSafe',
+      );
+      expect(
+        entry.value?.shift,
+        isTrue,
+        reason: '${entry.key} should require Shift in terminalSafe',
+      );
+      expect(
+        entry.value?.alt,
+        isFalse,
+        reason: '${entry.key} should not capture Alt in terminalSafe',
+      );
+    }
+
+    // Legacy v1 terminal_safe JSON automatically upgrades unmodified single-Ctrl
+    // defaults while preserving user-customized bindings.
+    final legacySafeJson = {
+      'preset': 'terminal_safe',
+      'smart_ctrl_c_copy': true,
+      'right_click_quick_paste': true,
+      'bindings': {
+        'close_tab': {
+          'key_id': LogicalKeyboardKey.f4.keyId,
+          'ctrl': true,
+          'shift': false,
+          'alt': false,
+          'meta': false,
+        },
+        'zoom_out': {
+          'key_id': LogicalKeyboardKey.minus.keyId,
+          'ctrl': true,
+          'shift': false,
+          'alt': false,
+          'meta': false,
+        },
+        'open_settings': {
+          'key_id': LogicalKeyboardKey.comma.keyId,
+          'ctrl': true,
+          'shift': false,
+          'alt': false,
+          'meta': false,
+        },
+        'next_tab': {
+          'key_id': LogicalKeyboardKey.tab.keyId,
+          'ctrl': true,
+          'shift': false,
+          'alt': false,
+          'meta': false,
+        },
+      },
+    };
+    final migratedSafe = DesktopShortcutConfig.fromJson(
+      legacySafeJson,
+      isMacOs: false,
+    );
+    expect(
+      migratedSafe.bindingFor(ShortcutAction.closeTab)?.displayLabel,
+      equals('Ctrl + F4'),
+    );
+    expect(
+      migratedSafe.bindingFor(ShortcutAction.zoomOut)?.displayLabel,
+      equals('Ctrl + Shift + -'),
+    );
+    expect(
+      migratedSafe.bindingFor(ShortcutAction.openSettings)?.displayLabel,
+      equals('Ctrl + Shift + ,'),
+    );
+    expect(
+      migratedSafe.bindingFor(ShortcutAction.nextTab)?.displayLabel,
+      equals('Ctrl + Shift + PgDn'),
+    );
 
     final custom = standardWin.copyWith(
       smartCtrlCCopy: false,

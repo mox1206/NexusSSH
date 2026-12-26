@@ -17,6 +17,7 @@ inline constexpr const wchar_t kNexusWindowTitle[] = L"Nexus SSH";
 inline constexpr const wchar_t kNexusWindowClassName[] =
     L"FLUTTER_RUNNER_WIN32_WINDOW";
 inline constexpr ULONG_PTR kNexusCopyDataOpenLocalCwd = 0x4E585348;
+inline constexpr ULONG_PTR kNexusCopyDataLaunchArgs = 0x4E585349;
 inline constexpr const char kNexusDesktopLaunchChannelName[] =
     "dev.nexusssh/desktop_launch";
 inline constexpr const char kNexusDesktopAlertsChannelName[] =

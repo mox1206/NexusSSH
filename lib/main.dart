@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:nexus_ssh/src/desktop/desktop_context_menu_service.dart';
+import 'package:nexus_ssh/src/desktop/desktop_launch_request.dart';
 import 'package:nexus_ssh/src/desktop/desktop_tray_service.dart';
 import 'package:nexus_ssh/src/mcp/mcp_approval_notifier.dart';
 import 'package:nexus_ssh/src/mcp/mcp_gateway.dart';
@@ -45,10 +46,11 @@ Future<void> main(List<String> args) async {
     );
     return;
   }
-  final initialLocalCwd = DesktopContextMenuService.parseOpenLocalCwdFromArgs(
-    args,
+  final initialLaunchRequest = DesktopLaunchRequest.parseFromArgs(args);
+  await controller.initialize(
+    supportDir,
+    initialLaunchRequest: initialLaunchRequest,
   );
-  await controller.initialize(supportDir, initialLocalCwd: initialLocalCwd);
 
   McpService? mcpService;
   if (isDesktopHostPlatform && controller.initError == null) {

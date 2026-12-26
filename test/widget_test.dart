@@ -464,6 +464,7 @@ class _LoopbackMockBackend implements SshBackend {
     required HostProfile profile,
     required int cols,
     required int rows,
+    String initialCwd = '',
   }) async {
     if (requireTofuOnConnect) {
       _tofuCompleter = Completer<bool>();

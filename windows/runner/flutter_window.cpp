@@ -506,6 +506,32 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       }
       return TRUE;
     }
+    if (cds != nullptr && cds->dwData == kNexusCopyDataLaunchArgs &&
+        cds->lpData != nullptr && cds->cbData > 0 && cds->cbData < 32768) {
+      const char* raw = reinterpret_cast<const char*>(cds->lpData);
+      const size_t total = static_cast<size_t>(cds->cbData);
+      flutter::EncodableList args_list;
+      size_t start = 0;
+      while (start <= total) {
+        size_t end = start;
+        while (end < total && raw[end] != '\0') {
+          ++end;
+        }
+        args_list.push_back(
+            flutter::EncodableValue(std::string(raw + start, end - start)));
+        if (end >= total) {
+          break;
+        }
+        start = end + 1;
+      }
+      RestoreAndFocusWindow(hwnd);
+      if (desktop_launch_channel_) {
+        desktop_launch_channel_->InvokeMethod(
+            "handleLaunchArgs",
+            std::make_unique<flutter::EncodableValue>(std::move(args_list)));
+      }
+      return TRUE;
+    }
   }
 
   // Give Flutter, including plugins, an opportunity to handle window messages.

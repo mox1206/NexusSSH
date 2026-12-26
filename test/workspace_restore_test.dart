@@ -34,7 +34,8 @@ class _RestoreTestBackend implements SshBackend {
     ),
   ];
 
-  final List<({String sessionId, String hostId})> sshConnectCalls = [];
+  final List<({String sessionId, String hostId, String initialCwd})>
+      sshConnectCalls = [];
   final List<({String sessionId, String program, String cwd})> localConnectCalls =
       [];
   final List<({String sessionId, String data})> writtenInputs = [];
@@ -194,8 +195,13 @@ class _RestoreTestBackend implements SshBackend {
     required HostProfile profile,
     required int cols,
     required int rows,
+    String initialCwd = '',
   }) async {
-    sshConnectCalls.add((sessionId: sessionId, hostId: profile.id));
+    sshConnectCalls.add((
+      sessionId: sessionId,
+      hostId: profile.id,
+      initialCwd: initialCwd,
+    ));
     _statusCtrl.add(
       SessionStatusEvent(
         sessionId: sessionId,
@@ -527,39 +533,30 @@ void main() {
       expect(ctrl2.sessions[2].pendingLazyConnect, isTrue);
       expect(backend2.sshConnectCalls.length, equals(1));
       expect(backend2.sshConnectCalls.single.hostId, equals('host-a'));
+      expect(
+        backend2.sshConnectCalls.single.initialCwd,
+        equals('/var/log/nginx'),
+      );
       expect(backend2.localConnectCalls, isEmpty);
 
-      // Once tab 0 receives its initial shell prompt, it sends `cd` (without `clear`)
-      backend2.emitOutput(ctrl2.sessions[0].id, 'ubuntu@prod:~\$ ');
+      // Restored SSH session navigates silently at connect time and never
+      // types a visible `cd` command into the terminal session.
+      backend2.emitOutput(ctrl2.sessions[0].id, 'ubuntu@prod:/var/log/nginx\$ ');
       await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(
-        backend2.writtenInputs.any(
-          (w) =>
-              w.sessionId == ctrl2.sessions[0].id &&
-              w.data == "cd -- '/var/log/nginx'\r",
-        ),
-        isTrue,
-      );
-      expect(
-        backend2.writtenInputs.any((w) => w.data.contains('clear')),
-        isFalse,
-      );
+      expect(backend2.writtenInputs, isEmpty);
 
-      // Switching to lazy tab #2 triggers SSH connect & restores ~/deploy/app
+      // Switching to lazy tab #2 triggers SSH connect & silently restores ~/deploy/app
       ctrl2.selectSession(ctrl2.sessions[1].id);
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(backend2.sshConnectCalls.length, equals(2));
       expect(backend2.sshConnectCalls.last.hostId, equals('host-b'));
-      backend2.emitOutput(ctrl2.sessions[1].id, 'ops@build:~\$ ');
-      await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(
-        backend2.writtenInputs.any(
-          (w) =>
-              w.sessionId == ctrl2.sessions[1].id &&
-              w.data == 'cd -- "\$HOME"/\'deploy/app\'\r',
-        ),
-        isTrue,
+        backend2.sshConnectCalls.last.initialCwd,
+        equals('~/deploy/app'),
       );
+      backend2.emitOutput(ctrl2.sessions[1].id, 'ops@build:~/deploy/app\$ ');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(backend2.writtenInputs, isEmpty);
 
       // Switching to lazy tab #3 spawns local shell in saved cwd
       ctrl2.selectSession(ctrl2.sessions[2].id);

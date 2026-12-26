@@ -77,6 +77,10 @@ set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
 install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/runner/nexus-ssh.cmd"
+  DESTINATION "${CMAKE_INSTALL_PREFIX}"
+  COMPONENT Runtime)
+
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   COMPONENT Runtime)
 
@@ -97,11 +101,11 @@ install(DIRECTORY "${NATIVE_ASSETS_DIR}"
 
 # Bundle Microsoft's redistributable ConPTY (conpty.dll + OpenConsole.exe, MIT).
 # Windows 10's inbox conhost.exe swallows alternate screen (?1049h), SGR mouse
-# tracking (?1002h/?1006h), and synchronized output (?2026h), causing Ink/TUI
-# apps (e.g. Qwen Code, Claude Code, Gemini CLI) to push repeated redraw frames
-# into the main scrollback buffer and break mouse-wheel scrolling.
-# portable-pty automatically sideloads conpty.dll from the executable directory,
-# which in turn spawns the sibling OpenConsole.exe with full VT passthrough.
+# tracking (?1002h/?1006h), and synchronized output (?2026h), causing TUI apps
+# (e.g. Textual, Qwen Code, Claude Code, Gemini CLI) to misrender cursors/frames
+# and break mouse input. win_conpty.rs sideloads conpty.dll from the executable
+# directory with PSEUDOCONSOLE_PASSTHROUGH_MODE so sibling OpenConsole.exe passes
+# VT sequences directly through to xterm3.
 set(NEXUS_CONPTY_VERSION "1.25.261109001")
 set(NEXUS_CONPTY_SHA256 "3D77F535DF848E44225C2A8912AC844FECB23F3057732B639F3034B587496F09")
 set(NEXUS_CONPTY_URL
